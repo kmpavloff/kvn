@@ -1,0 +1,85 @@
+package model
+
+import (
+	"sort"
+
+	"kvn/internal/state"
+)
+
+// View is a decoded snapshot of the live configuration records.
+type View struct {
+	ClusterName string
+	Nodes       map[string]*Node
+	Policies    map[string]*Policy
+	Clients     map[string]*Client
+	Devices     map[string]*Device
+}
+
+// Source is the subset of state.Replica a View is built from.
+type Source interface {
+	List(kind string) []state.Record
+}
+
+// NewView decodes all live entity records. Records that fail to decode are
+// skipped and reported; they stay in the replica so a newer valid version
+// can replace them.
+func NewView(src Source) (*View, []error) {
+	v := &View{
+		Nodes:    map[string]*Node{},
+		Policies: map[string]*Policy{},
+		Clients:  map[string]*Client{},
+		Devices:  map[string]*Device{},
+	}
+	var errs []error
+	for _, kind := range []string{KindCluster, KindNode, KindPolicy, KindClient, KindDevice} {
+		for _, rec := range src.List(kind) {
+			e, err := Decode(rec)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			switch x := e.(type) {
+			case *Cluster:
+				v.ClusterName = x.Name
+			case *Node:
+				v.Nodes[rec.ID] = x
+			case *Policy:
+				v.Policies[rec.ID] = x
+			case *Client:
+				v.Clients[rec.ID] = x
+			case *Device:
+				v.Devices[rec.ID] = x
+			}
+		}
+	}
+	return v, errs
+}
+
+// ClientDevices returns the IDs of a client's live devices ordered by
+// creation time, then ID. The order decides which devices fit the limit.
+func (v *View) ClientDevices(clientID string) []string {
+	var ids []string
+	for id, d := range v.Devices {
+		if d.ClientID == clientID {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := v.Devices[ids[i]], v.Devices[ids[j]]
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			return a.CreatedAt.Before(b.CreatedAt)
+		}
+		return ids[i] < ids[j]
+	})
+	return ids
+}
+
+// PolicyOf returns the client's policy. A client without a policy ID gets an
+// empty (unlimited) policy; ok is false if the referenced policy is missing.
+func (v *View) PolicyOf(c *Client) (p *Policy, ok bool) {
+	if c.PolicyID == "" {
+		return &Policy{}, true
+	}
+	p, ok = v.Policies[c.PolicyID]
+	return p, ok
+}

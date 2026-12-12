@@ -1,0 +1,7 @@
+/bin/
+*.db
+.DS_Store
+.env.test
+.env*
+.kvn-home/
+.tools/
