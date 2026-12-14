@@ -2,19 +2,15 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
-	"maps"
-	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"kvn/internal/adminops"
 	"kvn/internal/model"
-	"kvn/internal/policy"
-	"kvn/internal/state"
 )
 
 // parseSize parses "50GB", "1.5TiB", "1000000" (bytes). Decimal units are
@@ -43,22 +39,6 @@ func parseSize(s string) (uint64, error) {
 	return uint64(f * m), nil
 }
 
-// parseExpiry accepts YYYY-MM-DD (00:00 UTC of that day) or RFC 3339.
-func parseExpiry(s string) (*time.Time, error) {
-	if s == "" || s == "none" {
-		return nil, nil
-	}
-	if t, err := time.Parse("2006-01-02", s); err == nil {
-		return &t, nil
-	}
-	t, err := time.Parse(time.RFC3339, s)
-	if err != nil {
-		return nil, fmt.Errorf("bad expiry %q (want YYYY-MM-DD or RFC 3339)", s)
-	}
-	t = t.UTC()
-	return &t, nil
-}
-
 type limitFlags struct {
 	quota, expires *string
 	maxDevices     *int
@@ -72,9 +52,9 @@ func addLimitFlags(fs *flag.FlagSet) limitFlags {
 	}
 }
 
-// apply updates p from the flags that were set; it reports whether any was.
-func (l limitFlags) apply(fs *flag.FlagSet, p *model.Policy) (bool, error) {
-	set := false
+// limits converts the flags that were set.
+func (l limitFlags) limits(fs *flag.FlagSet) (adminops.Limits, error) {
+	var out adminops.Limits
 	var err error
 	fs.Visit(func(f *flag.Flag) {
 		if err != nil {
@@ -82,21 +62,24 @@ func (l limitFlags) apply(fs *flag.FlagSet, p *model.Policy) (bool, error) {
 		}
 		switch f.Name {
 		case "quota":
-			set = true
-			p.QuotaBytes, err = parseSize(*l.quota)
-			p.Period = model.PeriodMonth
+			var q uint64
+			q, err = parseSize(*l.quota)
+			out.QuotaBytes = &q
 		case "expires":
-			set = true
-			p.ExpiresAt, err = parseExpiry(*l.expires)
+			out.ExpiresAt, err = adminops.ParseExpiry(*l.expires)
+			out.ClearExpiry = out.ExpiresAt == nil
 		case "max-devices":
-			set = true
-			if *l.maxDevices < 0 {
-				err = errors.New("--max-devices must be >= 0")
+			n := *l.maxDevices
+			if n < 0 {
+				err = usageError("--max-devices must be >= 0")
 			}
-			p.MaxDevices = *l.maxDevices
+			out.MaxDevices = &n
 		}
 	})
-	return set, err
+	if err != nil {
+		return out, usageError(err.Error())
+	}
+	return out, nil
 }
 
 func cmdClientAdd(ctx context.Context, e *env, args []string) error {
@@ -109,40 +92,16 @@ func cmdClientAdd(ctx context.Context, e *env, args []string) error {
 	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
 		return usageError("client add NAME [--quota ..] [--expires ..] [--max-devices ..]")
 	}
-	c, err := e.open(ctx, true)
+	limits, err := lf.limits(fs)
 	if err != nil {
 		return err
 	}
-	defer c.Close()
-	clientID := model.NewID("c")
-	var recs []state.Record
-	pol := model.Policy{Name: pos[0]}
-	set, err := lf.apply(fs, &pol)
-	if err != nil {
-		return usageError(err.Error())
-	}
-	client := model.Client{Name: pos[0], Status: model.ClientActive}
-	if set {
-		// Each client gets its own policy record so limits can be
-		// changed per client.
-		pid := "p-" + strings.TrimPrefix(clientID, "c-")
-		rec, err := c.sign(model.KindPolicy, pid, pol, false)
-		if err != nil {
-			return err
-		}
-		recs = append(recs, rec)
-		client.PolicyID = pid
-	}
-	rec, err := c.sign(model.KindClient, clientID, client, false)
+	res, err := e.ops.ClientAdd(ctx, pos[0], limits)
 	if err != nil {
 		return err
 	}
-	recs = append(recs, rec)
-	if err := c.commit(ctx, recs...); err != nil {
-		return err
-	}
-	e.logf("client %q created", pos[0])
-	fmt.Fprintln(e.out, clientID)
+	e.logf("client %q created", res.Name)
+	fmt.Fprintln(e.out, res.ID)
 	return nil
 }
 
@@ -156,51 +115,15 @@ func cmdClientSet(ctx context.Context, e *env, args []string) error {
 	if len(pos) != 1 {
 		return usageError("client set CLIENT [--quota ..] [--expires ..] [--max-devices ..]")
 	}
-	c, err := e.open(ctx, true)
+	limits, err := lf.limits(fs)
 	if err != nil {
 		return err
 	}
-	defer c.Close()
-	v := c.view()
-	cid, client, err := findClient(v, pos[0])
+	res, err := e.ops.ClientSet(ctx, pos[0], limits)
 	if err != nil {
 		return err
 	}
-	pol := model.Policy{Name: client.Name}
-	pid := client.PolicyID
-	if pid != "" {
-		if p, ok := v.Policies[pid]; ok {
-			pol = *p
-		}
-	} else {
-		pid = "p-" + strings.TrimPrefix(cid, "c-")
-	}
-	set, err := lf.apply(fs, &pol)
-	if err != nil {
-		return usageError(err.Error())
-	}
-	if !set {
-		return usageError("client set: nothing to change")
-	}
-	var recs []state.Record
-	rec, err := c.sign(model.KindPolicy, pid, pol, false)
-	if err != nil {
-		return err
-	}
-	recs = append(recs, rec)
-	if client.PolicyID != pid {
-		nc := *client
-		nc.PolicyID = pid
-		rec, err := c.sign(model.KindClient, cid, nc, false)
-		if err != nil {
-			return err
-		}
-		recs = append(recs, rec)
-	}
-	if err := c.commit(ctx, recs...); err != nil {
-		return err
-	}
-	e.logf("limits of %q updated", client.Name)
+	e.logf("limits of %q updated", res.Name)
 	return nil
 }
 
@@ -213,68 +136,48 @@ func cmdClientStatus(ctx context.Context, e *env, action string, args []string) 
 	if len(pos) != 1 {
 		return usageError("client " + action + " CLIENT")
 	}
-	c, err := e.open(ctx, true)
+	res, err := e.ops.ClientSetStatus(ctx, pos[0], action)
 	if err != nil {
 		return err
 	}
-	defer c.Close()
-	cid, client, err := findClient(c.view(), pos[0])
-	if err != nil {
-		return err
-	}
-	want := map[string]string{"pause": model.ClientPaused, "resume": model.ClientActive, "revoke": model.ClientRevoked}[action]
-	if client.Status == model.ClientRevoked && want != model.ClientRevoked {
-		return errors.New("client is revoked; revocation is permanent, create a new client")
-	}
-	nc := *client
-	nc.Status = want
-	rec, err := c.sign(model.KindClient, cid, nc, false)
-	if err != nil {
-		return err
-	}
-	if err := c.commit(ctx, rec); err != nil {
-		return err
-	}
-	e.logf("client %q is now %s", client.Name, want)
+	e.logf("client %q is now %s", res.Name, res.Status)
 	return nil
 }
 
 func cmdClientList(ctx context.Context, e *env, args []string) error {
-	c, err := e.open(ctx, true)
+	list, err := e.ops.ClientList(ctx)
 	if err != nil {
 		return err
 	}
-	defer c.Close()
-	v := c.view()
-	usage := c.usage(ctx)
-	period := model.Period(time.Now())
-	ids := sortedKeys(v.Clients)
+	period := adminopsPeriod(list)
 	tw := tabwriter.NewWriter(e.out, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tNAME\tSTATUS\tDEVICES\tUSED ("+period+")\tQUOTA\tEXPIRES")
-	for _, id := range ids {
-		cl := v.Clients[id]
-		p, ok := v.PolicyOf(cl)
+	for _, cl := range list {
 		quota, exp, maxDev := "-", "-", ""
-		if !ok {
+		if cl.PolicyMissing {
 			quota = "policy missing"
 		} else {
-			if p.QuotaBytes > 0 {
-				quota = bytesHuman(p.QuotaBytes)
+			if cl.QuotaBytes > 0 {
+				quota = bytesHuman(cl.QuotaBytes)
 			}
-			if p.ExpiresAt != nil {
-				exp = p.ExpiresAt.Format(time.RFC3339)
+			if cl.ExpiresAt != nil {
+				exp = cl.ExpiresAt.Format(time.RFC3339)
 			}
-			if p.MaxDevices > 0 {
-				maxDev = "/" + strconv.Itoa(p.MaxDevices)
+			if cl.MaxDevices > 0 {
+				maxDev = "/" + strconv.Itoa(cl.MaxDevices)
 			}
 		}
-		used := policy.ClientUsage(v, usage, id, period)
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%d%s\t%s\t%s\t%s\n", id, cl.Name, cl.Status,
-			len(v.ClientDevices(id)), maxDev, bytesHuman(used), quota, exp)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d%s\t%s\t%s\t%s\n", cl.ID, cl.Name, cl.Status,
+			cl.Devices, maxDev, bytesHuman(cl.UsedBytes), quota, exp)
 	}
 	return tw.Flush()
 }
 
-func sortedKeys[T any](m map[string]T) []string {
-	return slices.Sorted(maps.Keys(m))
+// adminopsPeriod is the usage period of a client list (this month when
+// the list is empty).
+func adminopsPeriod(list []adminops.ClientInfo) string {
+	if len(list) > 0 {
+		return list[0].Period
+	}
+	return model.Period(time.Now())
 }

@@ -6,6 +6,7 @@ package model
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,16 +30,22 @@ const (
 // ID equal to the cluster ID (the root key's KeyID).
 type Cluster struct {
 	Name string `json:"name"`
-	// RootRecoveryDisabled turns off adding admin keys through root access
-	// to a node (docs/ARCHITECTURE.md, 5.5). The default is enabled.
-	RootRecoveryDisabled bool `json:"root_recovery_disabled,omitempty"`
-	// RecoveredAdmins lists admin keys (KeyIDs) added through root recovery
-	// that stay valid while it is disabled. Admins added that way are
-	// verified against the current setting by every replica, also one that
-	// receives them later, so disabling recovery without listing them
-	// would drop them on new replicas.
-	RecoveredAdmins []string `json:"recovered_admins,omitempty"`
+	// Enrollment is the cluster-wide enrollment user (docs/M2.md, 3.2):
+	// its credentials go into every invite link and can reach only the
+	// enrollment part of the nodes' client API. Nil: no invites yet.
+	Enrollment *Enrollment `json:"enrollment,omitempty"`
 }
+
+// Enrollment holds the enrollment user's VLESS credential. Replacing it
+// (a new cluster record) invalidates links not yet used, not enrolled
+// devices.
+type Enrollment struct {
+	VLESSUUID string `json:"vless_uuid"`
+}
+
+// EnrollmentUserID is the xray user (email) of the enrollment user on
+// every node. It is reserved: no device may have this ID.
+const EnrollmentUserID = "kvn.enroll"
 
 // Node statuses.
 const (
@@ -119,6 +126,36 @@ type Device struct {
 	CreatedAt time.Time `json:"created_at"`
 	// VLESSUUID is the device's VLESS credential, the same on every node.
 	VLESSUUID string `json:"vless_uuid"`
+	// Invite, if set, lets an app enroll as this device once with the
+	// invite token (docs/M2.md, 3.3). Devices without it (static vless://
+	// links, routers) work as before.
+	Invite *Invite `json:"invite,omitempty"`
+}
+
+// Invite is the admin-signed part of an invitation: the SHA-256 of the
+// one-time token (the token itself is only in the link) and its expiry.
+// Who used it is the node's observation, not part of the record.
+type Invite struct {
+	TokenHash []byte    `json:"token_hash"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// InviteTokenSize is the length of an invite token: 128 random bits.
+const InviteTokenSize = 16
+
+// NewInviteToken returns a fresh random invite token and its hash.
+func NewInviteToken() (token, hash []byte) {
+	token = make([]byte, InviteTokenSize)
+	if _, err := rand.Read(token); err != nil {
+		panic(err)
+	}
+	return token, InviteTokenHash(token)
+}
+
+// InviteTokenHash is what a device record stores for a token.
+func InviteTokenHash(token []byte) []byte {
+	sum := sha256.Sum256(token)
+	return sum[:]
 }
 
 var (
@@ -188,6 +225,21 @@ func (d *Device) Validate() error {
 	if !uuidRe.MatchString(d.VLESSUUID) {
 		return errors.New("device: bad vless uuid")
 	}
+	if inv := d.Invite; inv != nil {
+		if len(inv.TokenHash) != sha256.Size {
+			return errors.New("device: bad invite token hash")
+		}
+		if inv.ExpiresAt.IsZero() {
+			return errors.New("device: invite without expiry")
+		}
+	}
+	return nil
+}
+
+func (c *Cluster) Validate() error {
+	if e := c.Enrollment; e != nil && !uuidRe.MatchString(e.VLESSUUID) {
+		return errors.New("cluster: bad enrollment vless uuid")
+	}
 	return nil
 }
 
@@ -200,6 +252,9 @@ func Decode(rec state.Record) (any, error) {
 	}
 	if rec.Deleted {
 		return nil, nil
+	}
+	if rec.Kind == KindDevice && rec.ID == EnrollmentUserID {
+		return nil, fmt.Errorf("%s: id %q is reserved for the enrollment user", rec.Kind, rec.ID)
 	}
 	var v interface{ validate(id string) error }
 	switch rec.Kind {
@@ -243,7 +298,7 @@ type policyV struct{ Policy }
 type clientV struct{ Client }
 type deviceV struct{ Device }
 
-func (*clusterV) validate(string) error   { return nil }
+func (x *clusterV) validate(string) error { return x.Cluster.Validate() }
 func (x *nodeV) validate(id string) error { return x.Node.Validate(id) }
 func (x *policyV) validate(string) error  { return x.Policy.Validate() }
 func (x *clientV) validate(string) error  { return x.Client.Validate() }

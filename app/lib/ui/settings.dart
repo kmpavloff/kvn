@@ -1,0 +1,235 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../core/kvn_core.dart';
+import '../core/models.dart';
+import '../state/app_controller.dart';
+import 'accept_invite.dart';
+import 'common.dart';
+import 'create_cluster.dart';
+
+/// Language, diagnostics, versions; the "other role" entries (accept an
+/// invite on an admin device, set up a server on a client device).
+class SettingsScreen extends StatefulWidget {
+  const SettingsScreen({super.key});
+
+  @override
+  State<SettingsScreen> createState() => _SettingsScreenState();
+}
+
+class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsScreen, CoreVersion> {
+  @override
+  Future<CoreVersion> load() async => CoreVersion.fromJson(await AppScope.read(context).core.call('core.version'));
+
+  @override
+  Widget build(BuildContext context) {
+    final l = context.l;
+    final app = AppScope.of(context);
+    final info = app.info;
+    final v = data;
+    final cluster = app.cluster;
+    return Scaffold(
+      appBar: AppBar(title: Text(l.navSettings)),
+      body: ListView(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        children: [
+          Constrained(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SectionTitle(l.settingsLanguage),
+                RadioGroup<String>(
+                  groupValue: app.locale?.languageCode ?? '',
+                  onChanged: (code) => app.setLocale(code == null || code.isEmpty ? null : Locale(code)),
+                  child: Column(
+                    children: [
+                      RadioListTile<String>(key: const Key('lang.system'), value: '', title: Text(l.languageSystem)),
+                      const RadioListTile<String>(key: Key('lang.ru'), value: 'ru', title: Text('Русский')),
+                      const RadioListTile<String>(key: Key('lang.en'), value: 'en', title: Text('English')),
+                    ],
+                  ),
+                ),
+                if (app.isAdmin && cluster != null) ...[
+                  SectionTitle(l.settingsNetwork),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Column(
+                      children: [
+                        InfoRow(label: l.clusterNameLabel, value: cluster.name),
+                        InfoRow(label: l.clusterId, value: cluster.id, mono: true),
+                        InfoRow(label: l.clusterRole, value: cluster.root ? l.clusterRoleRoot : l.clusterRoleAdmin),
+                        InfoRow(label: l.xrayForServers, value: app.xrayBundled ? l.xrayBundled : l.xrayDownloaded),
+                      ],
+                    ),
+                  ),
+                ],
+                SectionTitle(l.settingsMore),
+                if (!app.isClient)
+                  ListTile(
+                    leading: const Icon(Icons.mail_outline),
+                    title: Text(l.welcomeHaveInvite),
+                    subtitle: Text(l.settingsInviteText),
+                    onTap: () =>
+                        Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AcceptInviteScreen())),
+                  ),
+                if (!app.isAdmin)
+                  ListTile(
+                    leading: const Icon(Icons.dns_outlined),
+                    title: Text(l.welcomeSetup),
+                    subtitle: Text(l.settingsSetupText),
+                    onTap: () =>
+                        Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const CreateClusterScreen())),
+                  ),
+                ListTile(
+                  key: const Key('settings.diagnostics'),
+                  leading: const Icon(Icons.bug_report_outlined),
+                  title: Text(l.diagnostics),
+                  subtitle: Text(l.diagnosticsText),
+                  onTap: () =>
+                      Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const DiagnosticsScreen())),
+                ),
+                SectionTitle(l.settingsAbout),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Column(
+                    children: [
+                      InfoRow(
+                        label: l.versionApp,
+                        value: '${info?.name ?? ''} ${info?.version ?? ''} (${info?.build ?? ''})',
+                      ),
+                      InfoRow(label: l.versionCore, value: v == null ? '…' : '${v.version} (API ${v.api})'),
+                      InfoRow(label: l.versionXrayClient, value: v?.xrayCore ?? '…'),
+                      InfoRow(label: l.versionXrayServer, value: v?.xrayNode ?? '…'),
+                      InfoRow(label: l.versionSystem, value: info?.os ?? ''),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Builds the diagnostics report from what the core offers without
+/// secrets: versions, cluster and profile state, server list and health,
+/// VPN state, recent operations and events. Not included on purpose:
+/// vpn.config, device links and invites (credentials), device and client
+/// names beyond counts.
+Future<String> buildDiagnostics(AppController app) async {
+  final core = app.core;
+  Future<Object?> safe(String method, [Map<String, Object?>? params]) async {
+    try {
+      return await core.call(method, params).timeout(const Duration(seconds: 40));
+    } on CoreException catch (e) {
+      return {'error': e.rawCode, 'message': e.message};
+    } on TimeoutException {
+      return {'error': 'timeout'};
+    }
+  }
+
+  final info = app.info;
+  final report = <String, Object?>{
+    'generated_at': DateTime.now().toUtc().toIso8601String(),
+    'app': {
+      'name': info?.name,
+      'version': info?.version,
+      'build': info?.build,
+      'platform': info?.platform,
+      'os': info?.os,
+      'device': info?.device,
+      'locale': app.locale?.languageCode ?? 'system',
+    },
+    'core': await safe('core.version'),
+    'cluster': await safe('cluster.state'),
+    if (app.isAdmin) 'servers': await safe('server.list'),
+    if (app.isAdmin) 'server_status': await safe('server.status'),
+    'profile': app.isClient ? await safe('profile.state') : null,
+    'vpn': await safe('vpn.state'),
+    'operations': await safe('operation.list'),
+    'recent_events': [
+      for (final e in app.recentEvents)
+        {'seq': e.seq, 'type': e.type, 'time': e.time?.toIso8601String(), 'data': e.data},
+    ],
+  };
+  return const JsonEncoder.withIndent('  ').convert(report);
+}
+
+/// Shows the diagnostics report before it leaves the device; save,
+/// share or copy.
+class DiagnosticsScreen extends StatefulWidget {
+  const DiagnosticsScreen({super.key});
+
+  @override
+  State<DiagnosticsScreen> createState() => _DiagnosticsScreenState();
+}
+
+class _DiagnosticsScreenState extends State<DiagnosticsScreen> with Loading<DiagnosticsScreen, String> {
+  @override
+  Future<String> load() => buildDiagnostics(AppScope.read(context));
+
+  String get _fileName {
+    final t = DateTime.now();
+    String two(int v) => v.toString().padLeft(2, '0');
+    return 'kvn-diagnostics-${t.year}${two(t.month)}${two(t.day)}-${two(t.hour)}${two(t.minute)}.json';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = context.l;
+    final platform = AppScope.read(context).platform;
+    final text = data;
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(l.diagnostics),
+        actions: [
+          IconButton(
+            tooltip: l.copy,
+            onPressed: text == null ? null : () => copyText(context, text),
+            icon: const Icon(Icons.copy),
+          ),
+          IconButton(
+            tooltip: l.share,
+            onPressed: text == null ? null : () => platform.shareText(text, subject: _fileName, title: l.share),
+            icon: const Icon(Icons.share),
+          ),
+          IconButton(
+            key: const Key('diagnostics.save'),
+            tooltip: l.save,
+            onPressed: text == null
+                ? null
+                : () async {
+                    final ok = await platform.saveText(_fileName, text, mimeType: 'application/json');
+                    if (ok && context.mounted) showMessage(context, l.saved);
+                  },
+            icon: const Icon(Icons.save_alt),
+          ),
+        ],
+      ),
+      body: loaded(
+        context,
+        (t) => ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Text(l.diagnosticsPrivacy, style: Theme.of(context).textTheme.bodyMedium),
+            const SizedBox(height: 12),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: SelectableText(
+                  t,
+                  key: const Key('diagnostics.text'),
+                  style: Theme.of(context).textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

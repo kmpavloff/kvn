@@ -58,7 +58,17 @@ func Dial(ctx context.Context, t Target, auth []ssh.AuthMethod, hostKey ssh.Host
 	} else {
 		conn.SetDeadline(time.Now().Add(30 * time.Second))
 	}
+	// The handshake does not watch ctx; close the connection if ctx ends
+	// first, so that a cancelled caller does not wait for the deadline.
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	sc, chans, reqs, err := ssh.NewClientConn(conn, t.Addr(), cfg)
+	if !stop() {
+		if err == nil {
+			sc.Close()
+		}
+		conn.Close()
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		conn.Close()
 		return nil, err

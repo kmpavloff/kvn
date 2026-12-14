@@ -1,0 +1,182 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+
+/// App and system information from the platform.
+class AppInfo {
+  const AppInfo({
+    required this.name,
+    required this.version,
+    required this.build,
+    required this.platform,
+    required this.os,
+    required this.device,
+    required this.canScanQr,
+    required this.settingsDir,
+    this.systemVpn = false,
+  });
+
+  factory AppInfo.fromMap(Map<Object?, Object?> m) => AppInfo(
+    name: m['name'] as String? ?? '',
+    version: m['version'] as String? ?? '',
+    build: m['build'] as String? ?? '',
+    platform: m['platform'] as String? ?? '',
+    os: m['os'] as String? ?? '',
+    device: m['device'] as String? ?? '',
+    canScanQr: m['canScanQr'] == true,
+    settingsDir: m['settingsDir'] as String? ?? '',
+    systemVpn: m['systemVpn'] == true,
+  );
+
+  /// The display name (kept by the platform: Android strings.xml, macOS
+  /// AppInfo.xcconfig).
+  final String name;
+  final String version;
+  final String build;
+
+  /// `android` or `macos`.
+  final String platform;
+  final String os;
+  final String device;
+
+  /// A camera QR scanner exists (Android).
+  final bool canScanQr;
+
+  /// A private directory for the UI's own settings.
+  final String settingsDir;
+
+  /// The platform has the system VPN module (Android's VpnService): the
+  /// connect button starts it. Without it (macOS until its Network
+  /// Extension exists) the button starts the engine's local proxy, the
+  /// "test mode".
+  final bool systemVpn;
+}
+
+/// Why the system VPN stopped by itself ("kvn/vpn" notice).
+class VpnNotice {
+  const VpnNotice(this.code, {this.state = '', this.reason = ''});
+
+  factory VpnNotice.fromMap(Map<Object?, Object?> m) => VpnNotice(
+    m['code'] as String? ?? '',
+    state: m['state'] as String? ?? '',
+    reason: m['reason'] as String? ?? '',
+  );
+
+  /// `access_lost` (the node says there is no access; [state] and
+  /// [reason] as in the profile), `vpn_revoked` (Android gave the VPN to
+  /// another app or the permission was withdrawn), or the error code of a
+  /// start without the UI (Always-on, restart): `not_enrolled`,
+  /// `access_denied`, `vpn_permission_denied`, ...
+  final String code;
+  final String state;
+  final String reason;
+}
+
+/// A file the user picked: text, or the content of a QR code in an image.
+class PickedFile {
+  const PickedFile(this.kind, this.text);
+
+  /// `text`, `image`, `too_large` or `error`.
+  final String kind;
+
+  /// The text, or the QR content (null if no QR code was found).
+  final String? text;
+}
+
+/// What the UI needs from the system besides the core ("kvn/platform").
+abstract class PlatformServices {
+  Future<AppInfo> appInfo();
+
+  /// Lets the user pick a file; null if cancelled.
+  Future<PickedFile?> pickFile();
+
+  /// Scans a QR code with the camera (only if [AppInfo.canScanQr]); null
+  /// if cancelled.
+  Future<String?> scanQr(String prompt);
+
+  Future<void> shareText(String text, {String? subject, String? title});
+
+  /// Lets the user save text into a file; false if cancelled or failed.
+  Future<bool> saveText(String fileName, String text, {String mimeType = 'text/plain'});
+
+  /// Takes the kvn:// link the system opened the app with, if any.
+  Future<String?> takeLink();
+
+  /// Fires when a link is waiting for [takeLink].
+  Stream<void> get linkAvailable;
+
+  /// Starts the system VPN (only if [AppInfo.systemVpn]): asks for the
+  /// permission when needed, then answers like `vpn.start` — a response
+  /// envelope (JSON) with the VPN state or an error.
+  Future<String> vpnConnect();
+
+  /// Stops the system VPN; a `vpn.stop` response envelope.
+  Future<String> vpnDisconnect();
+
+  /// The system VPN stopped by itself.
+  Stream<VpnNotice> get vpnNotices;
+}
+
+class ChannelPlatformServices implements PlatformServices {
+  ChannelPlatformServices([
+    this._channel = const MethodChannel('kvn/platform'),
+    this._vpn = const MethodChannel('kvn/vpn'),
+  ]) {
+    _channel.setMethodCallHandler((call) async {
+      if (call.method == 'linkAvailable') _links.add(null);
+      return null;
+    });
+    _vpn.setMethodCallHandler((call) async {
+      if (call.method == 'notice' && call.arguments is Map) {
+        _notices.add(VpnNotice.fromMap(call.arguments as Map<Object?, Object?>));
+      }
+      return null;
+    });
+  }
+
+  final MethodChannel _channel;
+  final MethodChannel _vpn;
+  final _links = StreamController<void>.broadcast();
+  final _notices = StreamController<VpnNotice>.broadcast();
+
+  @override
+  Future<AppInfo> appInfo() async =>
+      AppInfo.fromMap(await _channel.invokeMethod<Map<Object?, Object?>>('appInfo') ?? const {});
+
+  @override
+  Future<PickedFile?> pickFile() async {
+    final m = await _channel.invokeMethod<Map<Object?, Object?>>('pickFile');
+    if (m == null) return null;
+    return PickedFile(m['kind'] as String? ?? 'error', m['text'] as String?);
+  }
+
+  @override
+  Future<String?> scanQr(String prompt) => _channel.invokeMethod<String>('scanQr', {'prompt': prompt});
+
+  @override
+  Future<void> shareText(String text, {String? subject, String? title}) =>
+      _channel.invokeMethod('shareText', {'text': text, 'subject': subject, 'title': title});
+
+  @override
+  Future<bool> saveText(String fileName, String text, {String mimeType = 'text/plain'}) async =>
+      await _channel.invokeMethod<bool>('saveText', {'fileName': fileName, 'text': text, 'mimeType': mimeType}) ??
+      false;
+
+  @override
+  Future<String?> takeLink() => _channel.invokeMethod<String>('takeLink');
+
+  @override
+  Stream<void> get linkAvailable => _links.stream;
+
+  @override
+  Future<String> vpnConnect() async =>
+      await _vpn.invokeMethod<String>('connect') ?? '{"error":{"code":"internal","message":"empty bridge response"}}';
+
+  @override
+  Future<String> vpnDisconnect() async =>
+      await _vpn.invokeMethod<String>('disconnect') ??
+      '{"error":{"code":"internal","message":"empty bridge response"}}';
+
+  @override
+  Stream<VpnNotice> get vpnNotices => _notices.stream;
+}

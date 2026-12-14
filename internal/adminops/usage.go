@@ -1,0 +1,180 @@
+package adminops
+
+import (
+	"context"
+	"crypto/ed25519"
+	"fmt"
+	"sort"
+	"time"
+
+	"kvn/internal/model"
+	"kvn/internal/state"
+)
+
+// usage merges the traffic counters of every connected server. Counters
+// are grow-only, so merging replicated copies takes the maximum.
+func (c *cluster) usage(ctx context.Context) *state.UsageSet {
+	set := state.NewUsageSet()
+	for _, s := range c.sessions {
+		resp, err := s.API.Usage(ctx)
+		if err != nil {
+			c.logf("warning: %s: usage: %v", s.Server.Name, err)
+			continue
+		}
+		for _, u := range resp.Entries {
+			set.Merge(u.UsageKey, u.Usage)
+		}
+	}
+	return set
+}
+
+// UsageRow is the traffic of one device on one node in one period.
+type UsageRow struct {
+	Period     string `json:"period"`
+	ClientID   string `json:"client_id"`
+	ClientName string `json:"client_name"`
+	DeviceID   string `json:"device_id"`
+	DeviceName string `json:"device_name"`
+	Node       string `json:"node"`
+	Up         uint64 `json:"up"`
+	Down       uint64 `json:"down"`
+}
+
+// Usage returns the traffic of every device in period (YYYY-MM; ""
+// means this month), sorted by client name, device and node. It fails if
+// no server is reachable.
+func (a *Admin) Usage(ctx context.Context, period string) ([]UsageRow, error) {
+	if period == "" {
+		period = model.Period(time.Now())
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	c, err := a.open(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	if len(c.sessions) == 0 && len(c.servers) > 0 {
+		return nil, errorf(CodeServerUnreachable, "no server reachable")
+	}
+	v := c.view()
+	nodeName := map[string]string{}
+	for id, n := range v.Nodes {
+		nodeName[id] = n.Name
+	}
+	rows := []UsageRow{}
+	for k, u := range c.usage(ctx).Snapshot() {
+		if k.Period != period {
+			continue
+		}
+		r := UsageRow{Period: k.Period, DeviceID: k.Device, Node: k.Node, Up: u.Up, Down: u.Down}
+		if n, ok := nodeName[k.Node]; ok {
+			r.Node = n
+		}
+		if d, ok := v.Devices[k.Device]; ok {
+			r.DeviceName, r.ClientID = d.Name, d.ClientID
+			if cl, ok := v.Clients[d.ClientID]; ok {
+				r.ClientName = cl.Name
+			}
+		} else {
+			r.DeviceName = "(deleted)"
+		}
+		rows = append(rows, r)
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].ClientName != rows[j].ClientName {
+			return rows[i].ClientName < rows[j].ClientName
+		}
+		if rows[i].DeviceID != rows[j].DeviceID {
+			return rows[i].DeviceID < rows[j].DeviceID
+		}
+		return rows[i].Node < rows[j].Node
+	})
+	return rows, nil
+}
+
+// AdminInfo is an admin key of the cluster.
+type AdminInfo struct {
+	ID      string `json:"id"`
+	Root    bool   `json:"root"`
+	Revoked bool   `json:"revoked"`
+	// Self: the key of this home.
+	Self bool `json:"self"`
+}
+
+// AdminList lists the cluster's admin keys (syncs with the servers).
+func (a *Admin) AdminList(ctx context.Context) ([]AdminInfo, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	c, err := a.open(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	me := string(state.KeyIDOf(c.priv.Public().(ed25519.PublicKey)))
+	out := []AdminInfo{}
+	for _, x := range model.Admins(c.rep) {
+		out = append(out, AdminInfo{ID: x.ID, Root: x.Root, Revoked: x.Revoked, Self: x.ID == me})
+	}
+	return out, nil
+}
+
+// AdminRevokeResult lists what a revocation re-signed or dropped.
+type AdminRevokeResult struct {
+	Key     string   `json:"key"`
+	Discard bool     `json:"discard"`
+	Records []string `json:"records"`
+}
+
+// AdminRevoke revokes an admin key (needs the root key): what it signed is
+// re-signed with the root key, or dropped with discard. The key cannot be
+// granted again.
+func (a *Admin) AdminRevoke(ctx context.Context, id string, discard bool) (*AdminRevokeResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	priv, err := a.Home.AdminKey()
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := a.Home.Config()
+	if err != nil {
+		return nil, err
+	}
+	if me := string(state.KeyIDOf(priv.Public().(ed25519.PublicKey))); me != cfg.ClusterID {
+		return nil, errorf(CodeNotRoot, "revoking an admin key needs the cluster root key (%s); this home holds admin key %s", cfg.ClusterID, me)
+	}
+	if id == cfg.ClusterID {
+		return nil, errorf(CodeRootKey, "that is the cluster root key; it cannot be revoked (to exclude it, recover the servers with \"kvn admin recover\", which moves them to a new root key)")
+	}
+	c, err := a.open(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	authored := c.rep.AuthoredBy(state.KeyID(id))
+	plan, err := c.rep.PlanRevoke(c.priv, state.KeyID(id), discard)
+	if err != nil {
+		return nil, err
+	}
+	res := &AdminRevokeResult{Key: id, Discard: discard, Records: []string{}}
+	c.logf("revoking admin key %s:", id)
+	for _, r := range authored {
+		what := r.Kind + "/" + r.ID
+		if r.Deleted {
+			what = "deletion of " + what
+		}
+		res.Records = append(res.Records, what)
+		if discard {
+			c.logf("  drop %s", what)
+		} else {
+			c.logf("  re-sign %s", what)
+		}
+	}
+	if _, errs := c.rep.ApplyAll(plan); len(errs) > 0 {
+		return nil, fmt.Errorf("revocation rejected locally: %v", errs[0])
+	}
+	if err := c.commit(ctx, plan...); err != nil {
+		return nil, err
+	}
+	return res, nil
+}

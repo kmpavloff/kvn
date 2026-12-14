@@ -1,4 +1,5 @@
 /bin/
+/build/
 *.db
 .DS_Store
 .env.test

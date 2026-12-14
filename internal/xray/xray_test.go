@@ -200,3 +200,62 @@ func TestRealXray(t *testing.T) {
 		t.Fatal("Uptime succeeded with xray stopped")
 	}
 }
+
+// The client API rules come first and in order (see clientAPIRules); the
+// outbounds go to the fixed listeners only.
+func TestRenderClientAPI(t *testing.T) {
+	cfg := testConfig(t, "127.0.0.1:10085", 443)
+	cfg.ClientAPIAddr, cfg.EnrollAPIAddr = "127.0.0.1:7071", "127.0.0.1:7072"
+	b, err := Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m struct {
+		Outbounds []struct {
+			Tag      string
+			Settings struct {
+				Redirect   string
+				FinalRules []struct {
+					Action string
+					IP     []string
+					Port   string
+				}
+			}
+		}
+		Routing struct {
+			Rules []struct {
+				User        []string
+				Domain      []string
+				IP          []string
+				OutboundTag string
+			}
+		}
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	r := m.Routing.Rules
+	if len(r) != 5 ||
+		r[0].OutboundTag != TagEnrollAPI || r[0].User[0] != "kvn.enroll" || r[0].Domain[0] != "full:api.kvn.invalid" ||
+		r[1].OutboundTag != "block" || r[1].User[0] != "kvn.enroll" || len(r[1].Domain) != 0 || len(r[1].IP) != 0 ||
+		r[2].OutboundTag != TagClientAPI || len(r[2].User) != 0 ||
+		r[4].OutboundTag != "block" || len(r[4].IP) == 0 {
+		t.Fatalf("rules: %+v", r)
+	}
+	if m.Outbounds[0].Tag != "direct" {
+		t.Fatal("direct must stay the default outbound")
+	}
+	got := map[string]string{}
+	for _, o := range m.Outbounds {
+		if o.Settings.Redirect != "" {
+			fr := o.Settings.FinalRules
+			if len(fr) != 1 || fr[0].Action != "allow" || fr[0].IP[0] != "127.0.0.1/32" {
+				t.Fatalf("%s final rules: %+v", o.Tag, fr)
+			}
+			got[o.Tag] = o.Settings.Redirect + "/" + fr[0].Port
+		}
+	}
+	if got[TagClientAPI] != "127.0.0.1:7071/7071" || got[TagEnrollAPI] != "127.0.0.1:7072/7072" {
+		t.Fatalf("client API outbounds: %v", got)
+	}
+}

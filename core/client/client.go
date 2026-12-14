@@ -1,0 +1,651 @@
+// Package client is the app side of invites and profiles (docs/M2.md,
+// section 3): accept a kvn:// invite, keep the device key and the verified
+// profile, refresh it through the tunnel, and fall back to the enrollment
+// user to learn why access stopped.
+//
+// Trust: the root key comes from the invite link (and later only from a
+// root change announced by a node the app already knows, see Refresh).
+// Every record from a node is verified against it with the cluster's trust
+// rules (kvn/internal/state); a node cannot add nodes, credentials or
+// policies no admin signed. What a node says about usage and status is its
+// own observation.
+//
+// The exported surface follows package engine: plain types and JSON
+// strings, so it can be bound with gomobile. Storage is a directory owned
+// by the caller; files are 0600. The device key goes through KeyStore, the
+// seam for the platform key store (Keychain/Keystore, M2.4); FileKeyStore
+// keeps it unencrypted in the directory until then.
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"time"
+
+	"kvn/core/engine"
+	"kvn/core/profile"
+	"kvn/internal/clientapi"
+	"kvn/internal/invite"
+	"kvn/internal/model"
+	"kvn/internal/state"
+)
+
+// KeyStore keeps the device private key (an Ed25519 seed, 32 bytes). The
+// platform implementation (M2.4) encrypts it with a key from Keychain or
+// Keystore.
+type KeyStore interface {
+	// LoadDeviceKey returns the stored seed, or an empty slice if there
+	// is none yet.
+	LoadDeviceKey() ([]byte, error)
+	SaveDeviceKey(seed []byte) error
+}
+
+// FileKeyStore keeps the seed in Dir/device.key, mode 0600, unencrypted.
+type FileKeyStore struct{ Dir string }
+
+func (f *FileKeyStore) LoadDeviceKey() ([]byte, error) {
+	b, err := os.ReadFile(filepath.Join(f.Dir, "device.key"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return b, err
+}
+
+func (f *FileKeyStore) SaveDeviceKey(seed []byte) error {
+	return writeFile(f.Dir, "device.key", seed)
+}
+
+// Tunnel opens a tunnel with an engine profile (JSON) for client API
+// calls; tests replace it.
+type tunnelFunc func(profileJSON string) (dial func(ctx context.Context, network, addr string) (net.Conn, error), stop func(), err error)
+
+// SetTunnel replaces how the client opens its short-lived client API
+// tunnels (default: the embedded engine without local inbounds). For
+// tests of packages built on this one.
+func (c *Client) SetTunnel(open func(profileJSON string) (dial func(ctx context.Context, network, addr string) (net.Conn, error), stop func(), err error)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.tunnel = open
+}
+
+// engineTunnel starts the embedded engine without local inbounds.
+func engineTunnel(profileJSON string) (func(ctx context.Context, network, addr string) (net.Conn, error), func(), error) {
+	e := engine.New(nil)
+	if err := e.Start(profileJSON, &engine.Options{Mode: engine.ModeDial}); err != nil {
+		return nil, nil, err
+	}
+	return e.DialContext, func() { e.Stop() }, nil
+}
+
+// Client holds one device's enrollment.
+type Client struct {
+	dir    string
+	keys   KeyStore
+	tunnel tunnelFunc
+	now    func() time.Time
+
+	mu sync.Mutex
+}
+
+// New opens (creating if needed) the client directory dir, with the device
+// key in a FileKeyStore there.
+func New(dir string) (*Client, error) { return NewWithKeyStore(dir, &FileKeyStore{Dir: dir}) }
+
+// NewWithKeyStore opens the client directory with a platform key store.
+func NewWithKeyStore(dir string, keys KeyStore) (*Client, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	return &Client{dir: dir, keys: keys, tunnel: engineTunnel, now: time.Now}, nil
+}
+
+// callTimeout bounds one client API call, including the tunnel handshake.
+// A node that has just restarted xray needs a few seconds for the first
+// connection; this leaves room for that without retrying.
+const callTimeout = 30 * time.Second
+
+const stateFile = "state.json"
+
+// stored is what the client keeps on disk.
+type stored struct {
+	RootKey  []byte         `json:"root_key"`
+	DeviceID string         `json:"device_id"`
+	Records  []state.Record `json:"records"`
+	// RetiredRoots are roots this device left through a root change; a
+	// node can never move it back to one of them.
+	RetiredRoots [][]byte         `json:"retired_roots,omitempty"`
+	NodeID       string           `json:"node_id"`
+	Usage        clientapi.Usage  `json:"usage"`
+	Status       clientapi.Status `json:"status"`
+	UpdatedAt    time.Time        `json:"updated_at"`
+	RootChanged  *time.Time       `json:"root_changed_at,omitempty"`
+}
+
+// State is what the app shows (JSON from AcceptInvite, Refresh, State).
+// It holds no credentials.
+type State struct {
+	ClusterID   string           `json:"cluster_id"`
+	ClusterName string           `json:"cluster_name,omitempty"`
+	DeviceID    string           `json:"device_id"`
+	DeviceName  string           `json:"device_name,omitempty"`
+	ClientName  string           `json:"client_name,omitempty"`
+	Status      clientapi.Status `json:"status"`
+	Usage       clientapi.Usage  `json:"usage"`
+	QuotaBytes  uint64           `json:"quota_bytes,omitempty"`
+	ExpiresAt   *time.Time       `json:"expires_at,omitempty"`
+	Nodes       []NodeInfo       `json:"nodes"`
+	UpdatedAt   time.Time        `json:"updated_at"`
+	// RootChangedAt is when the device last followed a root change.
+	RootChangedAt *time.Time `json:"root_changed_at,omitempty"`
+	// LastError explains why the last refresh fell back to the
+	// enrollment user (the device's own credentials did not work).
+	LastError string `json:"last_error,omitempty"`
+}
+
+type NodeInfo struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Address string `json:"address"`
+}
+
+// ErrNotEnrolled: no invite accepted yet.
+var ErrNotEnrolled = errors.New("client: not enrolled; accept an invite first")
+
+// ErrAlreadyEnrolled: this app already accepted an invite.
+var ErrAlreadyEnrolled = errors.New("client: this app is already enrolled")
+
+// ErrInviteExpired: the invite's expiry time has passed (checked before
+// contacting the node; the node answers clientapi.CodeInviteExpired).
+var ErrInviteExpired = errors.New("client: the invite has expired; ask for a new one")
+
+func (c *Client) load() (*stored, error) {
+	b, err := os.ReadFile(filepath.Join(c.dir, stateFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNotEnrolled
+	} else if err != nil {
+		return nil, err
+	}
+	var s stored
+	if err := json.Unmarshal(b, &s); err != nil {
+		return nil, fmt.Errorf("client: corrupt state: %w", err)
+	}
+	return &s, nil
+}
+
+func (c *Client) save(s *stored) error {
+	b, err := json.Marshal(s)
+	if err != nil {
+		return err
+	}
+	return writeFile(c.dir, stateFile, b)
+}
+
+// deviceKey loads the device key, creating and storing it on first use.
+// An existing key is reused, so retrying an enrollment proves the same key.
+func (c *Client) deviceKey() (ed25519.PrivateKey, error) {
+	seed, err := c.keys.LoadDeviceKey()
+	if err != nil {
+		return nil, fmt.Errorf("client: load device key: %w", err)
+	}
+	if len(seed) == 0 {
+		seed = make([]byte, ed25519.SeedSize)
+		if _, err := rand.Read(seed); err != nil {
+			return nil, err
+		}
+		if err := c.keys.SaveDeviceKey(seed); err != nil {
+			return nil, fmt.Errorf("client: save device key: %w", err)
+		}
+	}
+	if len(seed) != ed25519.SeedSize {
+		return nil, errors.New("client: corrupt device key")
+	}
+	return ed25519.NewKeyFromSeed(seed), nil
+}
+
+// AcceptInvite enrolls this app as the invite's device through the
+// enrollment user and stores the verified profile. It returns State JSON.
+func (c *Client) AcceptInvite(link string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, err := c.load(); err == nil {
+		return "", ErrAlreadyEnrolled
+	} else if !errors.Is(err, ErrNotEnrolled) {
+		return "", err
+	}
+	inv, err := profile.ParseInviteLink(link)
+	if err != nil {
+		return "", err
+	}
+	if !c.now().Before(inv.ExpiresAt) {
+		return "", ErrInviteExpired
+	}
+	key, err := c.deviceKey()
+	if err != nil {
+		return "", err
+	}
+	ep, err := profile.FromInvite(inv)
+	if err != nil {
+		return "", err
+	}
+	req := clientapi.NewRequest(clientapi.MethodEnroll, inv.ClusterID(), "", inv.DeviceID, c.now())
+	req.DeviceKey = key.Public().(ed25519.PublicKey)
+	req.Token = inv.Token
+	req.Sign(key)
+	var p clientapi.Profile
+	if err := c.call(ep, clientapi.PathEnroll, req, &p); err != nil {
+		return "", fmt.Errorf("client: enroll: %w", err)
+	}
+	if p.RootChange != nil || p.ClusterID != inv.ClusterID() {
+		return "", errors.New("client: the server moved to another cluster key since the invite was made; ask for a new invite")
+	}
+	s := &stored{RootKey: inv.RootKey, DeviceID: inv.DeviceID}
+	if err := s.merge(&p, c.now()); err != nil {
+		return "", err
+	}
+	if err := c.save(s); err != nil {
+		return "", err
+	}
+	return s.stateJSON("")
+}
+
+// Refresh fetches the profile through a temporary tunnel with the
+// device's own credentials. If that fails, it asks the node for the
+// device's status through the enrollment user, so a paused or revoked
+// device learns why instead of seeing a connection error.
+func (c *Client) Refresh() (string, error) { return c.refresh(nil) }
+
+// RefreshThrough is Refresh through an engine that is already running
+// with this device's profile (the working tunnel).
+func (c *Client) RefreshThrough(e *engine.Engine) (string, error) {
+	if e == nil {
+		return c.Refresh()
+	}
+	return c.refresh(e.DialContext)
+}
+
+func (c *Client) refresh(dial func(ctx context.Context, network, addr string) (net.Conn, error)) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.load()
+	if err != nil {
+		return "", err
+	}
+	key, err := c.deviceKey()
+	if err != nil {
+		return "", err
+	}
+	rep, err := s.replica()
+	if err != nil {
+		return "", err
+	}
+	view, _ := model.NewView(rep)
+	ep, nodeIDs, err := engineProfile(view, s.DeviceID, false)
+	if err != nil {
+		return c.statusFallback(s, key, view, err)
+	}
+	req := clientapi.NewRequest(clientapi.MethodProfile, rep.ClusterID(), nodeIDs[0], s.DeviceID, c.now())
+	req.Sign(key)
+	var p clientapi.Profile
+	if dial != nil {
+		err = c.callDial(dial, clientapi.PathProfile, req, &p)
+	} else {
+		err = c.call(ep, clientapi.PathProfile, req, &p)
+	}
+	if err != nil {
+		var apiErr *clientapi.Error
+		if errors.As(err, &apiErr) {
+			// The node answered: the device credentials work; no point
+			// in asking again through the enrollment user.
+			return "", fmt.Errorf("client: profile: %w", err)
+		}
+		return c.statusFallback(s, key, view, err)
+	}
+	if p.ClusterID != rep.ClusterID() || p.RootChange != nil {
+		if err := s.acceptRootChange(view, &p, req.Nonce, c.now()); err != nil {
+			return "", err
+		}
+	} else if err := s.merge(&p, c.now()); err != nil {
+		return "", err
+	}
+	if err := c.save(s); err != nil {
+		return "", err
+	}
+	return s.stateJSON("")
+}
+
+// statusFallback asks for the status through the enrollment user after
+// the device's own tunnel failed with cause.
+func (c *Client) statusFallback(s *stored, key ed25519.PrivateKey, view *model.View, cause error) (string, error) {
+	ep, nodeIDs, err := engineProfile(view, s.DeviceID, true)
+	if err != nil {
+		return "", fmt.Errorf("client: device tunnel failed (%v) and no enrollment user to ask why: %w", cause, err)
+	}
+	req := clientapi.NewRequest(clientapi.MethodStatus, s.clusterID(), nodeIDs[0], s.DeviceID, c.now())
+	req.Sign(key)
+	var st clientapi.StatusResponse
+	if err := c.call(ep, clientapi.PathStatus, req, &st); err != nil {
+		return "", fmt.Errorf("client: device tunnel failed (%v); status through the enrollment user failed too: %w", cause, err)
+	}
+	if st.DeviceID != s.DeviceID {
+		return "", errors.New("client: status for another device")
+	}
+	s.Status, s.UpdatedAt = st.Status, c.now().UTC()
+	if err := c.save(s); err != nil {
+		return "", err
+	}
+	if st.Status.State == clientapi.StateActive {
+		// Access is on but the tunnel failed: a real connection problem.
+		return "", fmt.Errorf("client: device tunnel failed although access is active: %w", cause)
+	}
+	return s.stateJSON(cause.Error())
+}
+
+// State returns the stored state (JSON) without contacting a node.
+func (c *Client) State() (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.load()
+	if err != nil {
+		return "", err
+	}
+	return s.stateJSON("")
+}
+
+// EngineProfile returns the engine profile (JSON, see package profile)
+// with the device's credentials, from the verified records.
+func (c *Client) EngineProfile() (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.load()
+	if err != nil {
+		return "", err
+	}
+	rep, err := s.replica()
+	if err != nil {
+		return "", err
+	}
+	view, _ := model.NewView(rep)
+	p, _, err := engineProfile(view, s.DeviceID, false)
+	if err != nil {
+		return "", err
+	}
+	b, err := p.JSON()
+	return string(b), err
+}
+
+func (s *stored) clusterID() string { return string(state.KeyIDOf(s.RootKey)) }
+
+// replica re-verifies the stored records under the stored root.
+func (s *stored) replica() (*state.Replica, error) {
+	if len(s.RootKey) != ed25519.PublicKeySize {
+		return nil, errors.New("client: corrupt state: root key")
+	}
+	rep := state.NewReplica(s.RootKey)
+	if _, errs := rep.ApplyAll(s.Records); len(errs) > 0 {
+		return nil, fmt.Errorf("client: stored records do not verify: %v", errs[0])
+	}
+	return rep, nil
+}
+
+// merge verifies a profile under the stored root and folds it into the
+// stored records. Records merge last-writer-wins, so a node cannot roll a
+// record back to an older signed version this device has seen.
+func (s *stored) merge(p *clientapi.Profile, now time.Time) error {
+	if p.ClusterID != s.clusterID() || !bytes.Equal(p.RootKey, s.RootKey) {
+		return errors.New("client: profile for another cluster")
+	}
+	rep, err := s.replica()
+	if err != nil {
+		return err
+	}
+	if _, errs := rep.ApplyAll(p.Records); len(errs) > 0 {
+		return fmt.Errorf("client: profile record does not verify: %v", errs[0])
+	}
+	return s.adopt(rep, p, now)
+}
+
+// adopt takes the verified replica and the node's observations.
+func (s *stored) adopt(rep *state.Replica, p *clientapi.Profile, now time.Time) error {
+	if p.DeviceID != s.DeviceID {
+		return errors.New("client: profile for another device")
+	}
+	view, _ := model.NewView(rep)
+	if _, ok := view.Nodes[p.NodeID]; !ok {
+		return errors.New("client: profile served by a node no admin signed")
+	}
+	if _, ok := view.Devices[s.DeviceID]; !ok {
+		if d, ok := rep.Get(model.KindDevice, s.DeviceID); !ok || !d.Deleted {
+			return errors.New("client: profile lacks the device record")
+		}
+	}
+	s.Records = rep.Records()
+	s.NodeID, s.Usage, s.Status, s.UpdatedAt = p.NodeID, p.Usage, p.Status, now.UTC()
+	return nil
+}
+
+// acceptRootChange follows a node to a new root key (root recovery,
+// docs/ARCHITECTURE.md 5.5). The statement must be signed by the node key
+// of the serving node as known from records verified under the current
+// root, cover this request's nonce, name a root this device never left,
+// and the new records must keep that node with the same key and this
+// device. Profiles signed by the old root fail afterwards: the old root is
+// retired.
+func (s *stored) acceptRootChange(known *model.View, p *clientapi.Profile, nonce []byte, now time.Time) error {
+	rc := p.RootChange
+	if rc == nil {
+		return errors.New("client: profile for another cluster without a root change")
+	}
+	node, ok := known.Nodes[rc.NodeID]
+	if !ok || rc.NodeID != p.NodeID {
+		return errors.New("client: root change from an unknown node")
+	}
+	if !rc.Verify(node.NodeKey, nonce) {
+		return errors.New("client: root change signature does not verify")
+	}
+	if !bytes.Equal(rc.RootKey, p.RootKey) || string(state.KeyIDOf(rc.RootKey)) != p.ClusterID {
+		return errors.New("client: root change does not match the profile")
+	}
+	if bytes.Equal(rc.RootKey, s.RootKey) {
+		return errors.New("client: root change to the current root")
+	}
+	for _, r := range s.RetiredRoots {
+		if bytes.Equal(r, rc.RootKey) {
+			return errors.New("client: root change back to a retired root")
+		}
+	}
+	rep := state.NewReplica(rc.RootKey)
+	if _, errs := rep.ApplyAll(p.Records); len(errs) > 0 {
+		return fmt.Errorf("client: record under the new root does not verify: %v", errs[0])
+	}
+	view, _ := model.NewView(rep)
+	if n, ok := view.Nodes[rc.NodeID]; !ok || !bytes.Equal(n.NodeKey, node.NodeKey) {
+		return errors.New("client: the new root does not keep the announcing node")
+	}
+	if _, ok := view.Devices[s.DeviceID]; !ok {
+		return errors.New("client: the new root does not keep this device")
+	}
+	s.RetiredRoots = append(s.RetiredRoots, s.RootKey)
+	s.RootKey = append([]byte{}, rc.RootKey...)
+	t := now.UTC()
+	s.RootChanged = &t
+	return s.adopt(rep, p, now)
+}
+
+func (s *stored) stateJSON(lastErr string) (string, error) {
+	rep, err := s.replica()
+	if err != nil {
+		return "", err
+	}
+	v, _ := model.NewView(rep)
+	st := State{ClusterID: rep.ClusterID(), ClusterName: v.ClusterName, DeviceID: s.DeviceID, Status: s.Status,
+		Usage: s.Usage, UpdatedAt: s.UpdatedAt, RootChangedAt: s.RootChanged, LastError: lastErr, Nodes: []NodeInfo{}}
+	if d := v.Devices[s.DeviceID]; d != nil {
+		st.DeviceName = d.Name
+		if cl := v.Clients[d.ClientID]; cl != nil {
+			st.ClientName = cl.Name
+			if pol, ok := v.PolicyOf(cl); ok {
+				st.QuotaBytes, st.ExpiresAt = pol.QuotaBytes, pol.ExpiresAt
+			}
+		}
+	}
+	for _, id := range sortedNodes(v) {
+		n := v.Nodes[id]
+		st.Nodes = append(st.Nodes, NodeInfo{ID: id, Name: n.Name, Address: n.Address})
+	}
+	b, err := json.Marshal(st)
+	return string(b), err
+}
+
+func sortedNodes(v *model.View) []string {
+	var ids []string
+	for id := range v.Nodes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// engineProfile builds the engine profile from verified records: active
+// nodes first, then retiring ones (excluded nodes are not handed out),
+// with the device's credential or, with enroll, the enrollment user's. It
+// returns the node ID of each server, in order.
+func engineProfile(v *model.View, deviceID string, enroll bool) (*profile.Profile, []string, error) {
+	var uuid string
+	if enroll {
+		if v.Cluster == nil || v.Cluster.Enrollment == nil {
+			return nil, nil, errors.New("client: the cluster has no enrollment user")
+		}
+		uuid = v.Cluster.Enrollment.VLESSUUID
+	} else {
+		d := v.Devices[deviceID]
+		if d == nil {
+			return nil, nil, errors.New("client: the device is revoked")
+		}
+		uuid = d.VLESSUUID
+	}
+	p := &profile.Profile{Version: profile.Version, Name: v.ClusterName}
+	var ids []string
+	for _, status := range []string{model.NodeActive, model.NodeRetiring} {
+		for _, id := range sortedNodes(v) {
+			n := v.Nodes[id]
+			if n.Status != status || n.VLESS == nil {
+				continue
+			}
+			fp := n.VLESS.Fingerprint
+			if fp == "" {
+				fp = invite.DefaultFingerprint
+			}
+			p.Servers = append(p.Servers, profile.Server{ID: "vless:" + id, Name: n.Name, Protocol: profile.ProtocolVLESS,
+				VLESS: &profile.VLESS{Address: n.Address, Port: n.VLESS.Port, UUID: uuid, Flow: profile.FlowVision,
+					SNI: n.VLESS.SNI, Fingerprint: fp, PublicKey: n.VLESS.PublicKey, ShortID: n.VLESS.ShortIDs[0]}})
+			ids = append(ids, id)
+		}
+	}
+	if len(p.Servers) == 0 {
+		return nil, nil, errors.New("client: no server to connect to")
+	}
+	if err := p.Validate(); err != nil {
+		return nil, nil, err
+	}
+	return p, ids, nil
+}
+
+// call opens a tunnel with the engine profile, makes one client API call
+// through it and closes it. The engine connects to the profile's first
+// server, the node the request names.
+func (c *Client) call(ep *profile.Profile, path string, req, out any) error {
+	pj, err := ep.JSON()
+	if err != nil {
+		return err
+	}
+	dial, stop, err := c.tunnel(string(pj))
+	if err != nil {
+		return err
+	}
+	defer stop()
+	return c.callDial(dial, path, req, out)
+}
+
+func (c *Client) callDial(dial func(ctx context.Context, network, addr string) (net.Conn, error), path string, req, out any) error {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	hc := &http.Client{Transport: &http.Transport{
+		// Always the service name through the tunnel, never a local
+		// resolution.
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dial(ctx, network, clientapi.ServiceAddr)
+		},
+		DisableKeepAlives: true,
+		Proxy:             nil,
+	}}
+	hr, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+clientapi.ServiceHost+path, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	hr.Header.Set("Content-Type", "application/json")
+	resp, err := hc.Do(hr)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, clientapi.MaxResponseBody+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > clientapi.MaxResponseBody {
+		return errors.New("response too large")
+	}
+	if resp.StatusCode != http.StatusOK {
+		var e clientapi.Error
+		if json.Unmarshal(data, &e) != nil || e.Code == "" {
+			return fmt.Errorf("unexpected answer: %s", resp.Status)
+		}
+		return &e
+	}
+	return clientapi.DecodeStrict(bytes.NewReader(data), out)
+}
+
+// writeFile writes dir/name atomically with mode 0600.
+func writeFile(dir, name string, data []byte) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, "."+name+".*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, name))
+}

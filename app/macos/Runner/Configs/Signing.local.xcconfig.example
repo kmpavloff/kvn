@@ -1,0 +1,5 @@
+// Copy to Signing.local.xcconfig (gitignored) and fill in the team ID of
+// your "Apple Development" certificate (security find-identity -p codesigning;
+// the team ID is the OU of the certificate).
+CODE_SIGN_IDENTITY = Apple Development
+DEVELOPMENT_TEAM = XXXXXXXXXX

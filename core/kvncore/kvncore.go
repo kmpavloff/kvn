@@ -1,0 +1,241 @@
+// Package kvncore is the kvn core as the app sees it (docs/M2.md, section
+// 4): one call entry point, Call(method, requestJSON) returning a JSON
+// envelope, and one stream of JSON events. It covers the admin side
+// (cluster, servers over SSH, clients, devices, invites, usage, admin
+// keys), the client side (accept an invite, refresh the profile) and the
+// VPN engine (start/stop in the app process: Android and proxy mode).
+//
+// On Apple the engine runs in the Network Extension process; there use
+// package kvntunnel (engine only, much smaller), feeding it the profile
+// from vpn.config.
+//
+// Every method, its request and response, events and error codes:
+// docs/CORE-API.md.
+//
+// Threads: Call blocks until the method finishes (long methods start an
+// operation and return its ID at once), so call it off the UI thread; it
+// is safe to call concurrently. Events arrive in order on one goroutine
+// that is not the main thread.
+//
+// Storage: everything lives in base_dir (the app's private directory).
+// The private keys (admin key, cluster SSH key, device key) are sealed
+// with the 32-byte storage key the platform keeps in Keychain/Keystore and
+// passes to Open (package kvn/internal/secret). The SSH password of
+// server.add is used for the login only: never stored, logged, put into
+// events or error messages.
+package kvncore
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"time"
+
+	"kvn/core/client"
+	"kvn/core/engine"
+	"kvn/core/internal/callapi"
+	"kvn/core/internal/vpnhost"
+	"kvn/internal/admin"
+	"kvn/internal/adminops"
+	"kvn/internal/clientapi"
+	"kvn/internal/secret"
+	"kvn/internal/version"
+	"kvn/internal/xraydist"
+)
+
+// EventListener receives events as JSON strings
+// ({"seq":..,"type":..,"time":..,"data":{..}}), in order, from one
+// goroutine (not the main thread). It must not call Close.
+type EventListener interface {
+	OnEvent(eventJSON string)
+}
+
+// SocketProtector keeps the engine's sockets out of the VPN (Android:
+// VpnService.protect).
+type SocketProtector interface {
+	Protect(fd int32) bool
+}
+
+// Core error codes, besides those of the call machinery (callapi), the
+// admin library (adminops) and the VPN host (vpnhost).
+const (
+	CodeWrongStorageKey = "wrong_storage_key"
+	CodeNotEnrolled     = "not_enrolled"
+	CodeAlreadyEnrolled = "already_enrolled"
+	CodeInviteInvalid   = clientapi.CodeInviteInvalid
+	CodeInviteExpired   = clientapi.CodeInviteExpired
+	CodeInviteUsed      = clientapi.CodeInviteUsed
+	CodeRateLimited     = clientapi.CodeRateLimited
+	// CodeNodeRefused: the node refused a signed device request
+	// (unauthorized, wrong node).
+	CodeNodeRefused = "node_refused"
+	// CodeStorage: base_dir cannot be used.
+	CodeStorage = "storage"
+)
+
+// config is the JSON passed to Open (docs/CORE-API.md).
+type config struct {
+	// BaseDir is the app's private directory (absolute).
+	BaseDir string `json:"base_dir"`
+	// AgentDir holds kvn-agent-linux-{amd64,arm64} (or .gz) for server.add.
+	AgentDir string `json:"agent_dir,omitempty"`
+	// XrayDir holds the node's pinned xray release archives
+	// (Xray-linux-64.zip, Xray-linux-arm64-v8a.zip), e.g. bundled with
+	// the app; read only, like KVN_XRAY_CACHE.
+	XrayDir string `json:"xray_dir,omitempty"`
+	// XrayDownload allows downloading a missing archive from GitHub into
+	// base_dir/cache (default true); false: only xray_dir is used.
+	XrayDownload *bool `json:"xray_download,omitempty"`
+}
+
+// Core is an opened kvn core.
+type Core struct {
+	cfg    config
+	d      *callapi.Dispatcher
+	admin  *adminops.Admin
+	client *client.Client
+	vpn    *vpnhost.Host
+}
+
+const checkFile = "storage.check"
+
+var checkValue = []byte("kvn storage key check v1")
+
+// openError is an Open failure; its message is the error JSON.
+type openError struct{ e callapi.Error }
+
+func (o *openError) Error() string { b, _ := json.Marshal(o.e); return string(b) }
+
+func openErr(code, msg string) error { return &openError{callapi.Error{Code: code, Message: msg}} }
+
+// Open opens (creating if needed) the core in the directory configJSON
+// names, with the platform's storage key (32 bytes). The error's message
+// is the same error JSON as in responses ({"code":..,"message":..}); a
+// key that does not open the existing storage gives "wrong_storage_key".
+// listener may be nil.
+func Open(configJSON string, storageKey []byte, listener EventListener) (*Core, error) {
+	var cfg config
+	if err := callapi.Decode([]byte(configJSON), &cfg); err != nil {
+		return nil, openErr(callapi.CodeBadRequest, err.Error())
+	}
+	var deliver func(string)
+	if listener != nil {
+		deliver = listener.OnEvent
+	}
+	return open(cfg, storageKey, deliver)
+}
+
+func open(cfg config, storageKey []byte, deliver func(string)) (*Core, error) {
+	if cfg.BaseDir == "" || !filepath.IsAbs(cfg.BaseDir) {
+		return nil, openErr(callapi.CodeBadRequest, "base_dir must be an absolute path")
+	}
+	sealed, err := secret.NewSealed(storageKey)
+	if err != nil {
+		return nil, openErr(callapi.CodeBadRequest, err.Error())
+	}
+	if err := os.MkdirAll(cfg.BaseDir, 0o700); err != nil {
+		return nil, openErr(CodeStorage, err.Error())
+	}
+	check := filepath.Join(cfg.BaseDir, checkFile)
+	switch v, err := sealed.Read(check); {
+	case err == nil && string(v) == string(checkValue):
+	case errors.Is(err, os.ErrNotExist):
+		if err := sealed.Write(check, checkValue); err != nil {
+			return nil, openErr(CodeStorage, err.Error())
+		}
+	case err == nil || errors.Is(err, secret.ErrDecrypt):
+		return nil, openErr(CodeWrongStorageKey, "the storage key does not open this app's data")
+	default:
+		return nil, openErr(CodeStorage, err.Error())
+	}
+	cl, err := client.NewWithKeyStore(filepath.Join(cfg.BaseDir, "client"), &sealedKeyStore{s: sealed, path: filepath.Join(cfg.BaseDir, "client", "device.key")})
+	if err != nil {
+		return nil, openErr(CodeStorage, err.Error())
+	}
+	home := &admin.Home{Dir: filepath.Join(cfg.BaseDir, "admin"), Secrets: sealed}
+	xray := &xraydist.Source{Override: cfg.XrayDir, Cache: xraydist.CacheDir(cfg.BaseDir)}
+	if cfg.XrayDownload != nil && !*cfg.XrayDownload {
+		xray.Cache = "" // only xray_dir: no cache, no download
+	}
+	ops := adminops.New(home)
+	ops.Xray = xray
+	ops.AgentBinary = func(goarch string) ([]byte, error) {
+		if cfg.AgentDir == "" {
+			return nil, &adminops.Error{Code: adminops.CodeAgentBinary, Err: errors.New("no agent_dir configured: the kvn-agent binaries are needed to set up a server")}
+		}
+		return adminops.AgentBinaryFromDir(cfg.AgentDir, goarch)
+	}
+	c := &Core{cfg: cfg, admin: ops, client: cl}
+	c.d = callapi.NewDispatcher(deliver, classify)
+	c.vpn = vpnhost.New(c.d.Emit)
+	c.vpn.Register(c.d, c.vpnProfile)
+	c.register()
+	return c, nil
+}
+
+// Call runs a method and returns the JSON response envelope:
+// {"result": ...} or {"error": {"code": ..., "message": ...}}, with an
+// optional "log" array. It never fails otherwise.
+func (c *Core) Call(method, requestJSON string) string { return c.d.Call(method, requestJSON) }
+
+// SetSocketProtector sets the protector for the engine's sockets (Android;
+// call before vpn.start). nil removes it.
+func (c *Core) SetSocketProtector(p SocketProtector) {
+	if p == nil {
+		engine.SetSocketProtector(nil)
+		return
+	}
+	engine.SetSocketProtector(p)
+}
+
+// Close stops the VPN, cancels running operations (waiting up to 10 s for
+// them), delivers the remaining events and releases the core.
+func (c *Core) Close() {
+	c.vpn.Stop()
+	c.d.Close(10 * time.Second)
+}
+
+// Version is the kvn version.
+func Version() string { return version.Version }
+
+// sealedKeyStore keeps the device key sealed (client.KeyStore).
+type sealedKeyStore struct {
+	s    *secret.Sealed
+	path string
+}
+
+func (k *sealedKeyStore) LoadDeviceKey() ([]byte, error) {
+	b, err := k.s.Read(k.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return b, err
+}
+
+func (k *sealedKeyStore) SaveDeviceKey(seed []byte) error { return k.s.Write(k.path, seed) }
+
+// classify maps errors of the libraries to codes.
+func classify(err error) string {
+	if code := adminops.CodeOf(err); code != "" {
+		return code
+	}
+	var ce *clientapi.Error
+	switch {
+	case errors.Is(err, secret.ErrDecrypt):
+		return CodeWrongStorageKey
+	case errors.Is(err, client.ErrNotEnrolled):
+		return CodeNotEnrolled
+	case errors.Is(err, client.ErrAlreadyEnrolled):
+		return CodeAlreadyEnrolled
+	case errors.Is(err, client.ErrInviteExpired):
+		return CodeInviteExpired
+	case errors.As(err, &ce):
+		switch ce.Code {
+		case clientapi.CodeInviteInvalid, clientapi.CodeInviteExpired, clientapi.CodeInviteUsed, clientapi.CodeRateLimited:
+			return ce.Code
+		}
+		return CodeNodeRefused
+	}
+	return ""
+}

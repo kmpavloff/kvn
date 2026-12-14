@@ -1,0 +1,558 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kvn_app/app.dart';
+import 'package:kvn_app/core/kvn_core.dart';
+import 'package:kvn_app/platform.dart';
+import 'package:kvn_app/state/app_controller.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'fakes.dart';
+
+/// Starts the app over fake core methods, in English.
+Future<(FakeTransport, FakePlatform, AppController)> pumpApp(
+  WidgetTester tester,
+  Map<String, FakeMethod> methods, {
+  FakePlatform? platform,
+}) async {
+  final t = FakeTransport({
+    'vpn.state': (_) => {'state': 'stopped'},
+    'core.version': (_) => {'version': '0.1.0-dev', 'xray_core': '26.11.9', 'xray_node': '26.11.9', 'api': 1},
+    ...methods,
+  });
+  final p = platform ?? FakePlatform();
+  final c = AppController(core: KvnCore(t), platform: p);
+  await c.start();
+  c.localeValue.value = const Locale('en');
+  await tester.pumpWidget(KvnApp(controller: c));
+  await tester.pumpAndSettle();
+  return (t, p, c);
+}
+
+/// Scrolls a widget into view and taps it.
+Future<void> tapKey(WidgetTester tester, String key) async {
+  final f = find.byKey(Key(key));
+  await tester.ensureVisible(f);
+  await tester.pump();
+  await tester.tap(f);
+}
+
+Map<String, Object?> notEnrolled(Map<String, dynamic> _) => throw FakeError('not_enrolled', 'no invite accepted');
+
+void main() {
+  group('first launch and invite', () {
+    Map<String, FakeMethod> clientMethods(FakeTransport Function() t) => {
+      'cluster.state': (_) => clusterJson(),
+      'profile.state': notEnrolled,
+      'profile.inspect': (r) => {
+        'cluster_id': 'c1',
+        'device_id': 'd-1',
+        'expires_at': DateTime.now().add(const Duration(days: 3)).toUtc().toIso8601String(),
+        'expired': false,
+        'nodes': [
+          {'address': '203.0.113.5', 'port': 443, 'sni': 'www.samsung.com'},
+        ],
+      },
+      'profile.accept': (r) {
+        t().emit('profile.changed', {'state': profileJson()});
+        return profileJson();
+      },
+    };
+
+    testWidgets('welcome → accept invite → client screen states', (tester) async {
+      late FakeTransport transport;
+      final (t, _, _) = await pumpApp(tester, clientMethods(() => transport));
+      transport = t;
+
+      expect(find.text('I have an invite'), findsOneWidget);
+      expect(find.text('Set up my own server'), findsOneWidget);
+      // A family member never sees admin screens.
+      expect(find.text('Servers'), findsNothing);
+
+      await tapKey(tester, 'welcome.invite');
+      await tester.pumpAndSettle();
+      // A pasted message with the link inside it.
+      await tester.enterText(find.byKey(const Key('invite.link')), 'Hi! Your invite: $testInvite see you');
+      await tapKey(tester, 'invite.continue');
+      await tester.pumpAndSettle();
+      expect(t.requestsOf('profile.inspect').single['link'], testInvite);
+      expect(find.text('Connect this device?'), findsOneWidget);
+      expect(find.text('203.0.113.5'), findsOneWidget);
+
+      await tapKey(tester, 'invite.accept');
+      await tester.pumpAndSettle();
+      expect(t.requestsOf('profile.accept').single['link'], testInvite);
+      expect(find.text('Access is on'), findsOneWidget);
+      expect(find.text('Family'), findsOneWidget);
+      expect(find.text('1.5 GB of 50 GB'), findsOneWidget);
+      expect(find.text('Servers'), findsOneWidget); // the label of the servers row, not a tab
+      expect(find.byType(NavigationRail), findsNothing);
+
+      // The administrator pauses the person: the reason in plain words,
+      // and nothing to connect.
+      t.emit('profile.changed', {'state': profileJson(state: 'paused', reason: 'client_paused')});
+      await tester.pumpAndSettle();
+      expect(find.text('No access'), findsOneWidget);
+      expect(find.text('The administrator has paused your access for now.'), findsOneWidget);
+      expect(tester.widget<ButtonStyleButton>(find.byKey(const Key('connection.toggle'))).onPressed, isNull);
+
+      t.emit('profile.changed', {
+        'state': profileJson(state: 'over_quota', reason: 'quota_exceeded', used: 60000000000),
+      });
+      await tester.pumpAndSettle();
+      expect(find.textContaining('traffic limit for this month is used up'), findsOneWidget);
+    });
+
+    testWidgets('refresh asks the node', (tester) async {
+      late FakeTransport transport;
+      final (t, _, _) = await pumpApp(tester, {
+        'cluster.state': (_) => clusterJson(),
+        'profile.state': (_) => profileJson(),
+        'profile.refresh': (_) => profileJson(state: 'revoked', reason: 'device_revoked'),
+      });
+      transport = t;
+      expect(find.text('Access is on'), findsOneWidget);
+      await tapKey(tester, 'connection.refresh');
+      await tester.pumpAndSettle();
+      expect(transport.requestsOf('profile.refresh'), hasLength(1));
+      expect(find.text('This device has been removed by the administrator.'), findsOneWidget);
+    });
+
+    testWidgets('a used invite is explained', (tester) async {
+      late FakeTransport transport;
+      final methods = clientMethods(() => transport)
+        ..['profile.accept'] = (_) => throw FakeError('invite_used', 'invite already used');
+      final (t, _, _) = await pumpApp(tester, methods);
+      transport = t;
+      await tapKey(tester, 'welcome.invite');
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('invite.link')), testInvite);
+      await tapKey(tester, 'invite.continue');
+      await tester.pumpAndSettle();
+      await tapKey(tester, 'invite.accept');
+      await tester.pumpAndSettle();
+      expect(find.text('This invite has already been used. Ask for a new one.'), findsOneWidget);
+      expect(find.text('invite already used'), findsNothing); // technical detail stays folded
+    });
+
+    testWidgets('a kvn:// link from the system opens the invite', (tester) async {
+      late FakeTransport transport;
+      final platform = FakePlatform()..link = testInvite;
+      final (t, _, _) = await pumpApp(tester, clientMethods(() => transport), platform: platform);
+      transport = t;
+      expect(find.text('Connect this device?'), findsOneWidget);
+      expect(t.requestsOf('profile.inspect').single['link'], testInvite);
+    });
+
+    testWidgets('test proxy starts and shows counters', (tester) async {
+      late FakeTransport transport;
+      final (t, _, _) = await pumpApp(tester, {
+        'cluster.state': (_) => clusterJson(),
+        'profile.state': (_) => profileJson(),
+        'vpn.start': (r) {
+          transport.emit('vpn.state', {'state': 'running'});
+          return {
+            'state': 'running',
+            'mode': 'proxy',
+            'stats': {'uplink': 0, 'downlink': 0},
+          };
+        },
+      });
+      transport = t;
+      await tapKey(tester, 'connection.toggle');
+      await tester.pumpAndSettle();
+      final req = t.requestsOf('vpn.start').single;
+      expect(req['mode'], 'proxy');
+      expect(req['socks_listen'], '127.0.0.1:10808');
+      t.emit('vpn.stats', {'uplink': 2500, 'downlink': 3000000});
+      await tester.pumpAndSettle();
+      expect(find.text('↑ 2.5 KB   ↓ 3 MB'), findsOneWidget);
+      expect(find.text('Stop proxy'), findsOneWidget);
+      expect(find.text('Test mode'), findsOneWidget);
+    });
+
+    group('system VPN (Android)', () {
+      Map<String, FakeMethod> methods() => {
+        'cluster.state': (_) => clusterJson(),
+        'profile.state': (_) => profileJson(),
+      };
+
+      testWidgets('connect starts the system VPN, not the proxy', (tester) async {
+        final platform = FakePlatform(systemVpn: true);
+        final (t, _, c) = await pumpApp(tester, methods(), platform: platform);
+        expect(find.text('Test mode'), findsNothing);
+        expect(find.textContaining('Android asks you to allow the VPN'), findsOneWidget);
+        await tapKey(tester, 'connection.toggle');
+        await tester.pumpAndSettle();
+        expect(platform.vpnConnects, 1);
+        expect(t.requestsOf('vpn.start'), isEmpty);
+        expect(c.vpn.mode, 'tun');
+        expect(find.text('Disconnect'), findsOneWidget);
+        expect(find.text('SOCKS5'), findsNothing);
+        expect(find.textContaining('all traffic of this device goes through the server'), findsOneWidget);
+        t.emit('vpn.stats', {'uplink': 1000, 'downlink': 2000000});
+        await tester.pumpAndSettle();
+        expect(find.text('↑ 1 KB   ↓ 2 MB'), findsOneWidget);
+
+        await tapKey(tester, 'connection.toggle');
+        await tester.pumpAndSettle();
+        expect(platform.vpnDisconnects, 1);
+        expect(t.requestsOf('vpn.stop'), isEmpty);
+        expect(find.descendant(of: find.byKey(const Key('connection.toggle')), matching: find.text('Connect')), findsOneWidget);
+      });
+
+      testWidgets('a denied permission is explained', (tester) async {
+        final platform = FakePlatform(systemVpn: true)
+          ..onVpnConnect = () => '{"error":{"code":"vpn_permission_denied","message":"the user did not allow the VPN"}}';
+        final (_, _, c) = await pumpApp(tester, methods(), platform: platform);
+        await tapKey(tester, 'connection.toggle');
+        await tester.pumpAndSettle();
+        expect(find.text('Android did not allow the VPN. Tap Connect again and allow it.'), findsOneWidget);
+        expect(c.vpn.state, 'stopped');
+        expect(find.descendant(of: find.byKey(const Key('connection.toggle')), matching: find.text('Connect')), findsOneWidget);
+      });
+
+      testWidgets('no access at connect shows the reason', (tester) async {
+        late FakeTransport transport;
+        final platform = FakePlatform(systemVpn: true)
+          ..onVpnConnect = () {
+            // The service re-checked with the node: paused.
+            transport.emit('profile.changed', {'state': profileJson(state: 'paused', reason: 'client_paused')});
+            return '{"error":{"code":"access_denied","message":"access is paused"}}';
+          };
+        final (t, _, _) = await pumpApp(tester, methods(), platform: platform);
+        transport = t;
+        await tapKey(tester, 'connection.toggle');
+        await tester.pumpAndSettle();
+        expect(find.text('Cannot connect: there is no access now (the reason is above).'), findsOneWidget);
+        expect(find.text('The administrator has paused your access for now.'), findsOneWidget);
+      });
+
+      testWidgets('access lost while connected: off, with the reason', (tester) async {
+        final platform = FakePlatform(systemVpn: true);
+        final (t, _, c) = await pumpApp(tester, methods(), platform: platform);
+        await tapKey(tester, 'connection.toggle');
+        await tester.pumpAndSettle();
+        expect(find.text('Disconnect'), findsOneWidget);
+        // The service learns from the node that access is paused and stops.
+        t.emit('profile.changed', {'state': profileJson(state: 'paused', reason: 'client_paused')});
+        t.emit('vpn.state', {'state': 'stopping'});
+        t.emit('vpn.state', {'state': 'stopped'});
+        platform.notice(const VpnNotice('access_lost', state: 'paused', reason: 'client_paused'));
+        await tester.pumpAndSettle();
+        expect(c.vpn.state, 'stopped');
+        expect(find.text('No access'), findsOneWidget);
+        expect(find.text('The administrator has paused your access for now.'), findsOneWidget);
+        expect(find.text('The VPN was turned off: there is no access (the reason is above).'), findsOneWidget);
+        expect(find.text('Disconnect'), findsNothing);
+      });
+
+      testWidgets('revoked by the system is said plainly', (tester) async {
+        final platform = FakePlatform(systemVpn: true);
+        final (t, _, _) = await pumpApp(tester, methods(), platform: platform);
+        await tapKey(tester, 'connection.toggle');
+        await tester.pumpAndSettle();
+        t.emit('vpn.state', {'state': 'stopped'});
+        platform.notice(const VpnNotice('vpn_revoked'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('another VPN app took over'), findsOneWidget);
+        // The next connect clears the notice.
+        await tapKey(tester, 'connection.toggle');
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('connection.notice')), findsNothing);
+      });
+    });
+  });
+
+  testWidgets('an admin who accepts an invite lands on the connection screen', (tester) async {
+    late FakeTransport transport;
+    final (t, _, _) = await pumpApp(tester, {
+      'cluster.state': (_) => clusterJson(initialized: true, servers: 1),
+      'profile.state': notEnrolled,
+      'client.list': (_) => {'clients': []},
+      'server.list': (_) => {'servers': []},
+      'profile.inspect': (_) => {
+        'cluster_id': 'c1',
+        'device_id': 'd-1',
+        'expires_at': DateTime.now().add(const Duration(days: 1)).toUtc().toIso8601String(),
+        'expired': false,
+        'nodes': [
+          {'address': '203.0.113.5', 'port': 443, 'sni': 'x'},
+        ],
+      },
+      'profile.accept': (_) {
+        transport.emit('profile.changed', {'state': profileJson()});
+        return profileJson();
+      },
+    });
+    transport = t;
+    await tester.tap(find.text('Settings'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('I have an invite'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('invite.link')), testInvite);
+    await tapKey(tester, 'invite.continue');
+    await tester.pumpAndSettle();
+    await tapKey(tester, 'invite.accept');
+    await tester.pumpAndSettle();
+    expect(find.text('Access is on'), findsOneWidget);
+    expect(find.text('Connection'), findsOneWidget); // the new tab, selected
+  });
+
+  group('add server wizard', () {
+    Map<String, FakeMethod> adminMethods() => {
+      'cluster.state': (_) => clusterJson(initialized: true),
+      'profile.state': notEnrolled,
+      'client.list': (_) => {'clients': []},
+      'server.list': (_) => {'servers': []},
+      'server.add': (r) => {'operation_id': r['operation_id']},
+    };
+
+    Future<String> startSetup(WidgetTester tester, FakeTransport t) async {
+      await tester.tap(find.text('Servers'));
+      await tester.pumpAndSettle();
+      expect(find.text('No servers yet'), findsOneWidget);
+      await tapKey(tester, 'servers.addFirst');
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('server.host')), '203.0.113.5');
+      await tester.enterText(find.byKey(const Key('server.password')), 'hunter2-secret');
+      await tapKey(tester, 'server.start');
+      await tester.pump();
+      await tester.pump();
+      return t.requestsOf('server.add').single['operation_id'] as String;
+    }
+
+    void step(FakeTransport t, String id, String step, String status, [String message = '']) =>
+        t.emit('operation.progress', {
+          'operation_id': id,
+          'step': {'step': step, 'title': step, 'status': status, 'message': message},
+        });
+
+    testWidgets('steps live, host key, failure, retry without the password', (tester) async {
+      final (t, _, _) = await pumpApp(tester, adminMethods());
+      final id = await startSetup(tester, t);
+      final req = t.requestsOf('server.add').single;
+      expect(req['host'], '203.0.113.5');
+      expect(req['user'], 'root');
+      expect(req['port'], 22);
+      expect(req['password'], 'hunter2-secret');
+
+      t.emit('operation.started', {'operation_id': id, 'method': 'server.add'});
+      step(t, id, 'connect', 'running');
+      t.emit('operation.progress', {'operation_id': id, 'log': 'trusting host key SHA256:AbCdEf0123 on first use'});
+      step(t, id, 'connect', 'done', 'connected as root');
+      step(t, id, 'root-access', 'done');
+      step(t, id, 'os', 'done', 'Debian GNU/Linux 12 (bookworm), amd64');
+      step(t, id, 'packages', 'running');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('Setting up the server'), findsOneWidget);
+      expect(find.text('Connecting to the server'), findsOneWidget);
+      expect(find.text('connected as root'), findsOneWidget);
+      expect(find.text('Debian GNU/Linux 12 (bookworm), amd64'), findsOneWidget);
+      expect(find.textContaining('SHA256:AbCdEf0123'), findsOneWidget);
+      expect(find.text('hunter2-secret'), findsNothing);
+
+      t.emit('operation.failed', {
+        'operation_id': id,
+        'method': 'server.add',
+        'error': {'code': 'ssh_auth_failed', 'message': 'ssh: handshake failed'},
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('The server did not accept the user name, password or key.'), findsOneWidget);
+
+      await tapKey(tester, 'server.retry');
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<TextField>(
+              find.descendant(of: find.byKey(const Key('server.host')), matching: find.byType(TextField)),
+            )
+            .controller!
+            .text,
+        '203.0.113.5',
+      );
+      expect(
+        tester
+            .widget<TextField>(
+              find.descendant(of: find.byKey(const Key('server.password')), matching: find.byType(TextField)),
+            )
+            .controller!
+            .text,
+        isEmpty,
+      );
+    });
+
+    testWidgets('success', (tester) async {
+      var servers = 0;
+      final methods = adminMethods()..['cluster.state'] = (_) => clusterJson(initialized: true, servers: servers);
+      final (t, _, c) = await pumpApp(tester, methods);
+      final id = await startSetup(tester, t);
+      step(t, id, 'self-check', 'done', 'ok');
+      servers = 1;
+      t.emit('operation.done', {
+        'operation_id': id,
+        'method': 'server.add',
+        'result': {
+          'name': '203.0.113.5',
+          'os': 'Debian GNU/Linux 12',
+          'arch': 'amd64',
+          'existing': false,
+          'warnings': [],
+          'host_key': 'SHA256:x',
+        },
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('The server is ready'), findsOneWidget);
+      expect(c.cluster!.servers, 1);
+    });
+
+    testWidgets('cancel', (tester) async {
+      late FakeTransport transport;
+      final methods = adminMethods()
+        ..['operation.cancel'] = (r) {
+          transport.emit('operation.failed', {
+            'operation_id': r['operation_id'],
+            'method': 'server.add',
+            'error': {'code': 'cancelled', 'message': 'cancelled'},
+          });
+          return {'operation_id': r['operation_id'], 'cancelling': true};
+        };
+      final (t, _, _) = await pumpApp(tester, methods);
+      transport = t;
+      final id = await startSetup(tester, t);
+      step(t, id, 'connect', 'running');
+      await tester.pump(const Duration(milliseconds: 100));
+      await tapKey(tester, 'server.cancel');
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Stop the setup?'), findsOneWidget);
+      await tester.tap(find.text('Stop'));
+      await tester.pumpAndSettle();
+      expect(t.requestsOf('operation.cancel').single['operation_id'], id);
+      expect(find.text('Stopped.'), findsOneWidget);
+    });
+  });
+
+  group('people', () {
+    testWidgets('list, card, pause, resume, new device invite', (tester) async {
+      var status = 'active';
+      Map<String, Object?> alice() => {
+        'id': 'c-1',
+        'name': 'alice',
+        'status': status,
+        'devices': 1,
+        'max_devices': 3,
+        'quota_bytes': 50000000000,
+        'expires_at': null,
+        'policy_missing': false,
+        'used_bytes': 1200000000,
+        'period': '2026-12',
+      };
+      final (t, p, _) = await pumpApp(tester, {
+        'cluster.state': (_) => clusterJson(initialized: true, servers: 1),
+        'profile.state': notEnrolled,
+        'client.list': (_) => {
+          'clients': [alice()],
+        },
+        'device.list': (_) => {
+          'devices': [
+            {
+              'id': 'd-1',
+              'name': 'phone',
+              'client_id': 'c-1',
+              'client_name': 'alice',
+              'type': 'app',
+              'created_at': '2026-12-01T00:00:00Z',
+              'enrolled_at': '2026-12-02T00:00:00Z',
+              'allowed': status == 'active',
+              'block_reason': status == 'active' ? '' : 'client paused',
+            },
+          ],
+        },
+        'usage.list': (_) => {
+          'period': '2026-12',
+          'rows': [
+            {'client_id': 'c-1', 'device_id': 'd-1', 'node': 'vps1', 'up': 200000000, 'down': 1000000000},
+          ],
+        },
+        'client.pause': (_) {
+          status = 'paused';
+          return {'id': 'c-1', 'name': 'alice', 'status': 'paused'};
+        },
+        'client.resume': (_) {
+          status = 'active';
+          return {'id': 'c-1', 'name': 'alice', 'status': 'active'};
+        },
+        'device.add': (r) => {
+          'device_id': 'd-2',
+          'name': r['name'],
+          'client_id': 'c-1',
+          'client': 'alice',
+          'type': 'app',
+          'links': [],
+          'invite': {'device_id': 'd-2', 'link': testInvite, 'expires_at': '2026-12-17T10:00:00Z'},
+        },
+      });
+
+      expect(find.text('alice'), findsOneWidget);
+      expect(find.text('1 device · 1.2 GB of 50 GB'), findsOneWidget);
+      await tapKey(tester, 'client.alice');
+      await tester.pumpAndSettle();
+      expect(find.textContaining('1.2 GB this month'), findsOneWidget);
+
+      await tapKey(tester, 'client.pause');
+      await tester.pumpAndSettle();
+      expect(find.text('Pause access for alice?'), findsOneWidget);
+      await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('Pause')));
+      await tester.pumpAndSettle();
+      expect(t.requestsOf('client.pause').single['client'], 'c-1');
+      expect(
+        find.descendant(of: find.byKey(const Key('client.status')), matching: find.text('Paused')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('access paused'), findsOneWidget); // the device line
+      await tapKey(tester, 'client.resume');
+      await tester.pumpAndSettle();
+      expect(
+        find.descendant(of: find.byKey(const Key('client.status')), matching: find.text('Active')),
+        findsOneWidget,
+      );
+
+      await tapKey(tester, 'device.add');
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('device.name')), 'laptop');
+      await tapKey(tester, 'device.create');
+      await tester.pumpAndSettle();
+      final req = t.requestsOf('device.add').single;
+      expect(req, containsPair('invite', true));
+      expect(req, containsPair('type', 'app'));
+      expect(req, containsPair('invite_ttl_sec', 72 * 3600));
+      expect(find.byKey(const Key('invite.qr')), findsOneWidget);
+      expect(find.text(testInvite), findsOneWidget);
+      await tapKey(tester, 'invite.share');
+      await tester.pump();
+      expect(p.shared.single, contains(testInvite));
+    });
+
+    testWidgets('revoke is confirmed as destructive', (tester) async {
+      final (t, _, _) = await pumpApp(tester, {
+        'cluster.state': (_) => clusterJson(initialized: true, servers: 1),
+        'profile.state': notEnrolled,
+        'client.list': (_) => {
+          'clients': [
+            {'id': 'c-1', 'name': 'bob', 'status': 'active', 'devices': 0, 'used_bytes': 0, 'period': '2026-12'},
+          ],
+        },
+        'device.list': (_) => {'devices': []},
+        'usage.list': (_) => throw FakeError('server_unreachable', 'no server answered'),
+        'client.revoke': (_) => {'id': 'c-1', 'name': 'bob', 'status': 'revoked'},
+      });
+      await tapKey(tester, 'client.bob');
+      await tester.pumpAndSettle();
+      expect(find.text('No devices yet. Add one to get an invite.'), findsOneWidget);
+      await tapKey(tester, 'client.revoke');
+      await tester.pumpAndSettle();
+      expect(find.text('Turn off bob for good?'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(t.requestsOf('client.revoke'), isEmpty);
+    });
+  });
+}

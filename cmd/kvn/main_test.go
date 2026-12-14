@@ -5,14 +5,24 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"kvn/internal/admin"
+	"kvn/internal/adminops"
+	"kvn/internal/agent"
+	"kvn/internal/invite"
 	"kvn/internal/model"
 	"kvn/internal/state"
+	"kvn/internal/store"
+
+	"rsc.io/qr"
 )
 
 // kvn runs the CLI in-process against a temporary home.
@@ -102,6 +112,26 @@ func TestQR(t *testing.T) {
 	}
 }
 
+// grantAdmin adds an admin key granted by the home's root key, as a second
+// admin device would have, and returns its keys.
+func grantAdmin(t *testing.T, h *admin.Home) (ed25519.PublicKey, ed25519.PrivateKey, *state.Replica) {
+	t.Helper()
+	root, _ := h.AdminKey()
+	rep, err := h.Replica()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	grant, err := rep.SignGrant(root, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rep.Apply(grant); err != nil {
+		t.Fatal(err)
+	}
+	return pub, priv, rep
+}
+
 func TestAdminCommandsOffline(t *testing.T) {
 	home := t.TempDir()
 	if _, e, code := kvn(t, home, "", "init", "--name", "fam"); code != 0 {
@@ -109,19 +139,12 @@ func TestAdminCommandsOffline(t *testing.T) {
 	}
 	h := &admin.Home{Dir: home}
 	cfg, _ := h.Config()
-	// A delegated admin key, as a second admin device would have.
-	priv, _ := h.AdminKey()
-	rep, _ := h.Replica()
-	pub2, _, _ := ed25519.GenerateKey(rand.Reader)
+	pub2, _, rep := grantAdmin(t, h)
 	id2 := string(state.KeyIDOf(pub2))
-	if _, err := admin.SignRaw(rep, priv, state.KindAdmin, id2, pub2, false); err != nil {
-		t.Fatal(err)
-	}
 	h.SaveReplica(rep)
 
 	out, e, code := kvn(t, home, "", "admin", "list")
-	if code != 0 || !strings.Contains(out, cfg.ClusterID) || !strings.Contains(out, "root (cannot be revoked)") ||
-		!strings.Contains(out, "this home") || !strings.Contains(out, id2) || !strings.Contains(out, "root recovery: enabled") {
+	if code != 0 || !strings.Contains(out, cfg.ClusterID+"  root") || !strings.Contains(out, "this home") || !strings.Contains(out, id2) {
 		t.Fatalf("admin list (%d, %s):\n%s", code, e, out)
 	}
 	if _, e, code := kvn(t, home, "", "admin", "revoke", cfg.ClusterID); code == 0 || !strings.Contains(e, "cannot be revoked") {
@@ -133,83 +156,253 @@ func TestAdminCommandsOffline(t *testing.T) {
 	if _, e, code := kvn(t, home, "", "admin", "revoke", id2); code == 0 || !strings.Contains(e, "already revoked") {
 		t.Fatalf("second revoke: %s", e)
 	}
-	if _, e, code := kvn(t, home, "", "admin", "root-recovery", "disable"); code != 0 {
-		t.Fatal(e)
-	}
 	out, _, _ = kvn(t, home, "", "admin", "list")
-	if !strings.Contains(out, "root recovery: disabled") || !strings.Contains(out, "revoked") {
-		t.Fatalf("admin list after changes:\n%s", out)
-	}
-	rep, _ = h.Replica()
-	set, err := model.ClusterSettings(rep.Get, cfg.ClusterID)
-	if err != nil || !set.RootRecoveryDisabled || set.Name != "fam" {
-		t.Fatalf("cluster settings = %+v, %v", set, err)
-	}
-	if _, e, code := kvn(t, home, "", "admin", "root-recovery", "enable"); code != 0 {
-		t.Fatal(e)
+	if !strings.Contains(out, id2+"  admin  revoked") {
+		t.Fatalf("admin list after revoke:\n%s", out)
 	}
 	if _, e, code := kvn(t, home, "", "admin", "recover", "--host", "127.0.0.1"); code == 0 || !strings.Contains(e, "already initialized") {
 		t.Fatalf("recover into initialized home: %s", e)
 	}
+	for _, gone := range [][]string{{"admin", "root-recovery", "disable"}, {"server", "remove", "x", "--revoke-vouched"}} {
+		if _, _, code := kvn(t, home, "", gone...); code == 0 {
+			t.Fatalf("%v still accepted", gone)
+		}
+	}
 }
 
-// "server remove" keeps (default) or revokes the admins that server added
-// through root recovery, so replicas agree after the node's tombstone.
-func TestServerRemoveVouchedAdmins(t *testing.T) {
-	for _, revoke := range []bool{false, true} {
+// "admin revoke" re-signs with the root key what the revoked key signed,
+// or with --discard drops it; it needs the root key; the revoked key
+// cannot be granted again.
+func TestAdminRevoke(t *testing.T) {
+	for _, discard := range []bool{false, true} {
 		home := t.TempDir()
 		if _, e, code := kvn(t, home, "", "init"); code != 0 {
 			t.Fatal(e)
 		}
 		h := &admin.Home{Dir: home}
-		priv, _ := h.AdminKey()
-		rep, _ := h.Replica()
-		nodePub, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
-		nid := string(state.KeyIDOf(nodePub))
-		cert, err := admin.Sign(rep, priv, model.KindNode, nid, model.Node{Name: "n1", Address: "127.0.0.1", NodeKey: nodePub, Status: model.NodeActive}, false)
-		if err != nil {
-			t.Fatal(err)
+		root, _ := h.AdminKey()
+		rootID := state.KeyIDOf(root.Public().(ed25519.PublicKey))
+		aPub, aPriv, rep := grantAdmin(t, h)
+		aID := string(state.KeyIDOf(aPub))
+		for _, x := range []struct {
+			priv ed25519.PrivateKey
+			id   string
+		}{{aPriv, "c-a"}, {root, "c-r"}} {
+			if _, err := admin.Sign(rep, x.priv, model.KindClient, x.id, model.Client{Name: x.id, Status: model.ClientActive}, false); err != nil {
+				t.Fatal(err)
+			}
 		}
-		rPub, _, _ := ed25519.GenerateKey(rand.Reader)
-		v, _ := model.VouchAdmin(cert, nodePriv, rPub, rep.Clock.Now())
-		if _, err := rep.Apply(v); err != nil {
+		if _, err := admin.Sign(rep, aPriv, model.KindDevice, "d-a", nil, true); err != nil {
 			t.Fatal(err)
 		}
 		h.SaveReplica(rep)
-		h.PutServer(admin.Server{Name: "n1", Host: "127.0.0.1", SSHPort: 1, HostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl", NodeID: nid})
 
-		args := []string{"server", "remove", "n1"}
-		if revoke {
-			args = append(args, "--revoke-vouched")
+		args := []string{"admin", "revoke", aID}
+		if discard {
+			args = append(args, "--discard")
 		}
 		_, e, code := kvn(t, home, "", args...)
 		if code != 0 {
-			t.Fatalf("server remove: %s", e)
+			t.Fatalf("revoke: %s", e)
 		}
-		rid := string(state.KeyIDOf(rPub))
-		if revoke != strings.Contains(e, "revoking admin key "+rid) || revoke == strings.Contains(e, "keeping admin key "+rid) {
-			t.Fatalf("revoke=%v, output:\n%s", revoke, e)
+		verb := "re-sign"
+		if discard {
+			verb = "drop"
 		}
-		rep, err = h.Replica() // re-verifies everything from scratch
+		if !strings.Contains(e, verb+" client/c-a") || !strings.Contains(e, verb+" deletion of device/d-a") || strings.Contains(e, "c-r") {
+			t.Fatalf("discard=%v: output:\n%s", discard, e)
+		}
+		rep, err := h.Replica() // re-verifies everything from scratch
 		if err != nil {
 			t.Fatal(err)
 		}
-		a, ok := rep.Get(state.KindAdmin, rid)
-		if !ok || a.Deleted != revoke {
-			t.Fatalf("revoke=%v: admin record ok=%v deleted=%v", revoke, ok, a.Deleted)
+		c, ok := rep.Get(model.KindClient, "c-a")
+		if ok == discard || ok && c.Author != rootID {
+			t.Fatalf("discard=%v: c-a present=%v author=%s", discard, ok, c.Author)
 		}
-		if n, _ := rep.Get(model.KindNode, nid); !n.Deleted {
-			t.Fatal("node not removed")
+		if _, ok := rep.Get(model.KindClient, "c-r"); !ok {
+			t.Fatal("record of the root lost")
 		}
-		set, _ := model.ClusterSettings(rep.Get, rep.ClusterID())
-		if revoke == slices.Contains(set.RecoveredAdmins, rid) {
-			t.Fatalf("revoke=%v: recovered admins %v", revoke, set.RecoveredAdmins)
+		if rep.Granted(state.KeyID(aID)) || len(rep.AuthoredBy(state.KeyID(aID))) != 0 {
+			t.Fatal("revoked key still in effect")
 		}
-		// The removed node cannot vouch any more.
-		p, _, _ := ed25519.GenerateKey(rand.Reader)
-		v2, _ := model.VouchAdmin(cert, nodePriv, p, rep.Clock.Now())
-		if _, err := rep.Apply(v2); !errors.Is(err, model.ErrVoucherRemoved) {
-			t.Fatalf("vouch by removed node: %v", err)
+		if _, err := rep.SignGrant(root, aPub); !errors.Is(err, state.ErrRevoked) {
+			t.Fatalf("re-grant of a revoked key: %v", err)
 		}
+	}
+
+	// A home whose key is not the root key cannot revoke.
+	home := t.TempDir()
+	if _, e, code := kvn(t, home, "", "init"); code != 0 {
+		t.Fatal(e)
+	}
+	h := &admin.Home{Dir: home}
+	cfg, _ := h.Config()
+	root, _ := h.Replica()
+	aPub, aPriv, rep := grantAdmin(t, h)
+	h.SaveReplica(rep)
+	cfg.RootKey, _ = h.RootKey()
+	b, _ := json.Marshal(cfg)
+	os.WriteFile(filepath.Join(home, "config.json"), b, 0o600)
+	os.WriteFile(filepath.Join(home, "admin.key"), aPriv.Seed(), 0o600)
+	if r, _ := h.Replica(); r.ClusterID() != root.ClusterID() {
+		t.Fatal("home setup")
+	}
+	if _, e, code := kvn(t, home, "", "admin", "revoke", string(state.KeyIDOf(aPub))); code == 0 || !strings.Contains(e, "needs the cluster root key") {
+		t.Fatalf("revoke from a non-root home: %s", e)
+	}
+}
+
+// The offline part of "admin recover": records read from a node are
+// re-signed with a new root key and the node's database is re-rooted;
+// the restarted agent serves the same devices with the same usage and
+// refuses the old root key.
+func TestRecoverResign(t *testing.T) {
+	oldPub, oldPriv, _ := ed25519.GenerateKey(rand.Reader)
+	dir := t.TempDir()
+	st, err := store.Open(filepath.Join(dir, "kvn.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	id, err := agent.Init(st, oldPub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _ := id.Public()
+	old := state.NewReplica(oldPub)
+	sign := func(priv ed25519.PrivateKey, kind, rid string, payload any) state.Record {
+		t.Helper()
+		r, err := admin.Sign(old, priv, kind, rid, payload, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	aPub, aPriv, _ := ed25519.GenerateKey(rand.Reader)
+	grant, _ := old.SignGrant(oldPriv, aPub)
+	old.Apply(grant)
+	recs := []state.Record{grant,
+		sign(oldPriv, model.KindNode, id.NodeID(), model.Node{Name: "vps1", Address: "203.0.113.1", NodeKey: pub.NodeKey, Status: model.NodeActive,
+			VLESS: &model.VLESS{Port: 443, SNI: "a.example", Dest: "a.example:443", PublicKey: pub.RealityPublicKey, ShortIDs: []string{"01"}}}),
+		sign(oldPriv, model.KindCluster, old.ClusterID(), model.Cluster{Name: "fam"}),
+		sign(aPriv, model.KindClient, "c-1", model.Client{Name: "alice", Status: model.ClientActive}),
+		sign(oldPriv, model.KindDevice, "d-1", model.Device{ClientID: "c-1", Name: "laptop", Type: model.DeviceThird, VLESSUUID: model.NewUUID()}),
+	}
+	k := state.UsageKey{Node: id.NodeID(), Device: "d-1", Period: "2026-12"}
+	if err := st.SavePoll(map[state.UsageKey]state.Usage{k: {Up: 1, Down: 2}}, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ReplaceRecords(recs, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	newPub, newPriv, _ := ed25519.GenerateKey(rand.Reader)
+	carry, dropped, err := adminops.ResignForReroot(old, newPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(dropped, []string{string(state.KeyIDOf(aPub))}) || len(carry) != 4 {
+		t.Fatalf("dropped %v, carry %d", dropped, len(carry))
+	}
+	if _, err := agent.Reroot(st, filepath.Join(dir, "bak"), agent.RerootRequest{RootKey: newPub, Records: carry}); err != nil {
+		t.Fatal(err)
+	}
+	a, err := agent.New(agent.Options{Store: st})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, _ := model.NewView(a.Replica())
+	d := v.Devices["d-1"]
+	if a.Replica().ClusterID() != string(state.KeyIDOf(newPub)) || v.ClusterName != "fam" || d == nil {
+		t.Fatalf("after re-root: cluster %s name %q device %+v", a.Replica().ClusterID(), v.ClusterName, d)
+	}
+	if old, _ := model.NewView(old); old.Devices["d-1"].VLESSUUID != d.VLESSUUID || v.Clients["c-1"] == nil {
+		t.Fatal("device credentials or client changed")
+	}
+	if u := a.Usage().Total("d-1", "2026-12"); u.Up+u.Down != 3 {
+		t.Fatalf("usage = %+v", u)
+	}
+	r := state.Record{Kind: model.KindClient, ID: "c-1", Version: state.HLC{Wall: 1 << 50}, Payload: []byte(`{"name":"x","status":"paused"}`)}
+	r.Sign(oldPriv)
+	if resp := a.Apply([]state.Record{r}); len(resp.Rejected) != 1 {
+		t.Fatalf("record by the old root key accepted: %+v", resp)
+	}
+}
+
+// Invites offline: the link carries the root key, the enrollment user,
+// the node and the token whose hash is in the signed device record, and no
+// device credentials; "device invite" replaces the token.
+func TestInviteOffline(t *testing.T) {
+	home := t.TempDir()
+	if _, e, code := kvn(t, home, "", "init", "--name", "fam"); code != 0 {
+		t.Fatal(e)
+	}
+	kvn(t, home, "", "client", "add", "alice")
+	if _, e, code := kvn(t, home, "", "device", "add", "alice", "--invite"); code == 0 || !strings.Contains(e, "no servers") {
+		t.Fatalf("invite without servers: %s", e)
+	}
+	// A node record, as "server add" would sign it.
+	h := &admin.Home{Dir: home}
+	rep, _ := h.Replica()
+	priv, _ := h.AdminKey()
+	nodePub, _, _ := ed25519.GenerateKey(rand.Reader)
+	nid := string(state.KeyIDOf(nodePub))
+	if _, err := admin.Sign(rep, priv, model.KindNode, nid, model.Node{Name: "n1", Address: "203.0.113.5", NodeKey: nodePub,
+		Status: model.NodeActive, VLESS: &model.VLESS{Port: 443, SNI: "www.example.com", Dest: "www.example.com:443",
+			PublicKey: "rq4eK3n2EfXyOhWtd8bA0eC7mKlZ-4OxH0WvP9QcNkA", ShortIDs: []string{"0123456789abcdef"}, Fingerprint: "chrome"}}, false); err != nil {
+		t.Fatal(err)
+	}
+	h.SaveReplica(rep)
+
+	out, e, code := kvn(t, home, "", "device", "add", "alice", "--name", "phone", "--invite", "--invite-ttl", "2h")
+	if code != 0 {
+		t.Fatalf("device add --invite: %s", e)
+	}
+	link := strings.TrimSpace(out)
+	inv, err := invite.Parse(link)
+	if err != nil {
+		t.Fatalf("%v: %q", err, link)
+	}
+	if code, err := qr.Encode(link, qr.L); err != nil || code.Size > 53 {
+		t.Fatalf("invite QR: %v", err)
+	} else {
+		t.Logf("invite link: %d chars, QR %dx%d modules", len(link), code.Size, code.Size)
+	}
+	rep, _ = h.Replica()
+	v, _ := model.NewView(rep)
+	d := v.Devices[inv.DeviceID]
+	if d == nil || d.Type != model.DeviceApp || d.Invite == nil || !bytes.Equal(d.Invite.TokenHash, model.InviteTokenHash(inv.Token)) ||
+		!d.Invite.ExpiresAt.Equal(inv.ExpiresAt) {
+		t.Fatalf("device record vs link: %+v %+v", d, inv)
+	}
+	if v.Cluster == nil || v.Cluster.Enrollment == nil || v.Cluster.Enrollment.VLESSUUID != inv.EnrollUUID || v.ClusterName != "fam" {
+		t.Fatalf("cluster record: %+v", v.Cluster)
+	}
+	if inv.ClusterID() != rep.ClusterID() || len(inv.Nodes) != 1 || inv.Nodes[0].Address != "203.0.113.5" || inv.Nodes[0].Fingerprint != "" {
+		t.Fatalf("link content: %+v", inv)
+	}
+	if strings.Contains(link, d.VLESSUUID) || bytes.Contains([]byte(link), []byte(strings.ReplaceAll(d.VLESSUUID, "-", ""))) {
+		t.Fatal("device credentials in the link")
+	}
+	if left := time.Until(d.Invite.ExpiresAt); left > 2*time.Hour || left < 2*time.Hour-time.Minute {
+		t.Fatalf("ttl: %s", left)
+	}
+	if out, _, _ := kvn(t, home, "", "device", "list"); !strings.Contains(out, "invited until") {
+		t.Fatalf("device list:\n%s", out)
+	}
+	// Re-issue: a new token, the old hash is gone; same enrollment user.
+	out, e, code = kvn(t, home, "", "device", "invite", "phone")
+	if code != 0 {
+		t.Fatalf("device invite: %s", e)
+	}
+	inv2, err := invite.Parse(strings.TrimSpace(out))
+	if err != nil || bytes.Equal(inv2.Token, inv.Token) || inv2.EnrollUUID != inv.EnrollUUID || inv2.DeviceID != inv.DeviceID {
+		t.Fatalf("re-issued invite: %v %+v", err, inv2)
+	}
+	rep, _ = h.Replica()
+	v, _ = model.NewView(rep)
+	if !bytes.Equal(v.Devices[inv.DeviceID].Invite.TokenHash, model.InviteTokenHash(inv2.Token)) {
+		t.Fatal("record not updated")
 	}
 }

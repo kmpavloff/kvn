@@ -1,0 +1,483 @@
+package adminops
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"golang.org/x/crypto/ssh"
+
+	"kvn/internal/admin"
+	"kvn/internal/agentapi"
+	"kvn/internal/model"
+	"kvn/internal/provision"
+	"kvn/internal/sshx"
+	"kvn/internal/state"
+	"kvn/internal/version"
+)
+
+// DefaultSNI is the default Reality camouflage server name.
+const DefaultSNI = "www.samsung.com"
+
+// ServerAddRequest provisions a server over SSH.
+type ServerAddRequest struct {
+	LoginRequest
+	// Name of the server (default: Host).
+	Name string
+	// Address clients connect to (default: Host).
+	Address string
+	// VLESSPort (default 443), SNI (default DefaultSNI), Dest (default
+	// SNI:443) configure VLESS + Reality.
+	VLESSPort int
+	SNI       string
+	Dest      string
+	// SkipUpgrade skips apt-get upgrade (tests).
+	SkipUpgrade bool
+}
+
+// ServerAddResult describes a provisioned server.
+type ServerAddResult struct {
+	Name   string `json:"name"`
+	NodeID string `json:"node_id"`
+	OS     string `json:"os"`
+	Arch   string `json:"arch"`
+	// Existing: an installation of this cluster was found and kept
+	// (re-adoption).
+	Existing bool     `json:"existing"`
+	Warnings []string `json:"warnings"`
+	// HostKey is the pinned SSH host key fingerprint.
+	HostKey string `json:"host_key"`
+}
+
+func (r *ServerAddRequest) defaults() {
+	r.LoginRequest.defaults()
+	if r.Name == "" {
+		r.Name = r.Host
+	}
+	if r.Address == "" {
+		r.Address = r.Host
+	}
+	if r.VLESSPort == 0 {
+		r.VLESSPort = 443
+	}
+	if r.SNI == "" {
+		r.SNI = DefaultSNI
+	}
+	if r.Dest == "" {
+		r.Dest = net.JoinHostPort(r.SNI, "443")
+	}
+}
+
+// ServerAddKey identifies the target of a server add: concurrent adds of
+// the same target are refused by the app core.
+func (r ServerAddRequest) Key() string {
+	r.defaults()
+	return net.JoinHostPort(r.Host, fmt.Sprint(r.Port))
+}
+
+// ServerAdd provisions a server and adds it to the cluster (kvn server
+// add). Step events go to the reporter's Step. Takes minutes; the home is
+// locked only around its local changes.
+func (a *Admin) ServerAdd(ctx context.Context, req ServerAddRequest) (*ServerAddResult, error) {
+	req.defaults()
+	if req.Host == "" {
+		return nil, errorf(CodeBadRequest, "server add: --host is required")
+	}
+	if !model.ValidID(req.Name) {
+		return nil, errorf(CodeBadRequest, "server add: name may contain only letters, digits, '.', '_' and '-'")
+	}
+	if a.AgentBinary == nil {
+		return nil, errorf(CodeAgentBinary, "no kvn-agent binaries configured")
+	}
+
+	a.mu.Lock()
+	cfg, signer, authorized, rootKey, pinned, err := a.serverAddSetup(req)
+	a.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	// Host key: the pinned key of a known server, else the given
+	// fingerprint, else trust on first use. All connections of this run
+	// must present the same key.
+	hostKey, pinnedKey := hostKeyCallback(ctx, pinned, req.HostKeyFingerprint, "host key mismatch")
+
+	nodeRecords := func(id agentapi.Public) ([]state.Record, error) {
+		if id.ClusterID != cfg.ClusterID {
+			return nil, fmt.Errorf("node is in cluster %s, not %s", id.ClusterID, cfg.ClusterID)
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		// Reloaded: other operations may have changed the home since the
+		// run started.
+		c, err := a.open(ctx, false)
+		if err != nil {
+			return nil, err
+		}
+		v := c.view()
+		shortIDs := []string{model.NewShortID()}
+		if old, ok := v.Nodes[id.NodeID]; ok && old.VLESS != nil && len(old.VLESS.ShortIDs) > 0 {
+			shortIDs = old.VLESS.ShortIDs
+		}
+		node := model.Node{
+			Name:    req.Name,
+			Address: req.Address,
+			NodeKey: id.NodeKey,
+			Status:  model.NodeActive,
+			VLESS: &model.VLESS{
+				Port:        req.VLESSPort,
+				SNI:         req.SNI,
+				Dest:        req.Dest,
+				PublicKey:   id.RealityPublicKey,
+				ShortIDs:    shortIDs,
+				Fingerprint: "chrome",
+			},
+		}
+		if err := node.Validate(id.NodeID); err != nil {
+			return nil, err
+		}
+		if _, ok := v.Nodes[id.NodeID]; !ok || !sameNode(v.Nodes[id.NodeID], &node) {
+			if _, err := c.sign(model.KindNode, id.NodeID, node, false); err != nil {
+				return nil, err
+			}
+		}
+		if v.Cluster == nil || v.Cluster.Enrollment == nil {
+			// The cluster settings, with the enrollment user for
+			// invites, travel to the node with its first records.
+			if _, err := a.ensureEnrollment(c); err != nil {
+				return nil, err
+			}
+		}
+		if err := a.Home.SaveReplica(c.rep); err != nil {
+			return nil, err
+		}
+		return c.rep.Missing(nil), nil
+	}
+
+	xray := a.xray()
+	run := a.Provision
+	if run == nil {
+		run = provision.Run
+	}
+	rep := reporter(ctx)
+	res, err := run(ctx, provision.Config{
+		Target:        sshx.Target{Host: req.Host, Port: req.Port, User: req.User},
+		Password:      req.Password,
+		LoginKeys:     req.LoginKeys,
+		ClusterKey:    signer,
+		AuthorizedKey: authorized,
+		HostKey:       hostKey,
+		RootKey:       rootKey,
+		AgentBinary:   a.AgentBinary,
+		XrayBinary: func(ctx context.Context, goarch string, progress func(string)) ([]byte, error) {
+			src := *xray
+			src.Bytes = rep.Download
+			b, err := src.NodeBinary(ctx, goarch, progress)
+			if err != nil && ctx.Err() == nil {
+				return nil, &Error{Code: CodeXrayUnavailable, Err: err}
+			}
+			return b, err
+		},
+		VLESSPort:   req.VLESSPort,
+		Records:     nodeRecords,
+		SNI:         req.SNI,
+		SkipUpgrade: req.SkipUpgrade,
+		Progress:    rep.Step,
+	})
+	req.Password = ""
+	if err != nil {
+		return nil, err
+	}
+	// Servers are always managed as root with the cluster key (see
+	// connect), whatever user was used for the initial login.
+	key := pinnedKey()
+	srv := admin.Server{
+		Name:    req.Name,
+		Host:    req.Host,
+		SSHPort: req.Port,
+		HostKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))),
+		NodeID:  res.Identity.NodeID,
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.Home.PutServer(srv); err != nil {
+		return nil, err
+	}
+	c, err := a.open(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	// Pull whatever the node already had (re-adoption).
+	if s, err := a.connect(ctx, srv); err == nil {
+		if err := c.sync(ctx, s); err != nil {
+			logf(ctx, "warning: sync: %v", err)
+		}
+		s.Close()
+	}
+	if err := a.Home.SaveReplica(c.rep); err != nil {
+		return nil, err
+	}
+	warnings := res.Warnings
+	if warnings == nil {
+		warnings = []string{}
+	}
+	return &ServerAddResult{Name: req.Name, NodeID: res.Identity.NodeID, OS: res.OS, Arch: res.Arch,
+		Existing: res.Existing, Warnings: warnings, HostKey: sshx.Fingerprint(key)}, nil
+}
+
+func (a *Admin) serverAddSetup(req ServerAddRequest) (cfg *admin.Config, signer ssh.Signer, authorized []byte,
+	rootKey []byte, pinned ssh.PublicKey, err error) {
+	if cfg, err = a.Home.Config(); err != nil {
+		return
+	}
+	if signer, authorized, err = a.Home.ClusterSSH(); err != nil {
+		return
+	}
+	if rootKey, err = a.Home.RootKey(); err != nil {
+		return
+	}
+	if _, err = a.Home.Replica(); err != nil {
+		return
+	}
+	servers, err := a.Home.Servers()
+	if err != nil {
+		return
+	}
+	for _, s := range servers {
+		if s.Host == req.Host && s.SSHPort == req.Port {
+			if pinned, _, _, _, err = ssh.ParseAuthorizedKey([]byte(s.HostKey)); err != nil {
+				return
+			}
+		}
+	}
+	return
+}
+
+func sameNode(a, b *model.Node) bool {
+	if a.Name != b.Name || a.Address != b.Address || a.Status != b.Status || !bytes.Equal(a.NodeKey, b.NodeKey) {
+		return false
+	}
+	if (a.VLESS == nil) != (b.VLESS == nil) {
+		return false
+	}
+	if a.VLESS == nil {
+		return true
+	}
+	x, y := a.VLESS, b.VLESS
+	return x.Port == y.Port && x.SNI == y.SNI && x.Dest == y.Dest && x.PublicKey == y.PublicKey &&
+		x.Fingerprint == y.Fingerprint && strings.Join(x.ShortIDs, ",") == strings.Join(y.ShortIDs, ",")
+}
+
+// AgentBinaryName is the file name of the agent for linux/goarch.
+func AgentBinaryName(goarch string) string { return "kvn-agent-linux-" + goarch }
+
+// maxAgentBinary caps a decompressed agent binary.
+const maxAgentBinary = 128 << 20
+
+// AgentBinaryFromDir loads kvn-agent-linux-<goarch> from dir, or the
+// gzip-compressed kvn-agent-linux-<goarch>.gz (smaller in an app bundle).
+func AgentBinaryFromDir(dir, goarch string) ([]byte, error) {
+	p := filepath.Join(dir, AgentBinaryName(goarch))
+	b, err := os.ReadFile(p)
+	if err == nil {
+		return b, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	f, gerr := os.Open(p + ".gz")
+	if errors.Is(gerr, os.ErrNotExist) {
+		return nil, &Error{Code: CodeAgentBinary, Err: fmt.Errorf("agent binary for linux/%s: %w", goarch, err)}
+	} else if gerr != nil {
+		return nil, gerr
+	}
+	defer f.Close()
+	zr, err := gzip.NewReader(f)
+	if err != nil {
+		return nil, fmt.Errorf("%s.gz: %w", p, err)
+	}
+	b, err = io.ReadAll(io.LimitReader(zr, maxAgentBinary+1))
+	if err != nil {
+		return nil, fmt.Errorf("%s.gz: %w", p, err)
+	}
+	if len(b) > maxAgentBinary {
+		return nil, fmt.Errorf("%s.gz: too large", p)
+	}
+	return b, nil
+}
+
+// ServerInfo is a known server with its node record.
+type ServerInfo struct {
+	Name   string `json:"name"`
+	Host   string `json:"host"`
+	Port   int    `json:"ssh_port"`
+	NodeID string `json:"node_id"`
+	// Status is the node record's status (active, retiring, excluded) or
+	// "missing record".
+	Status    string `json:"status"`
+	Address   string `json:"address,omitempty"`
+	VLESSPort int    `json:"vless_port,omitempty"`
+	SNI       string `json:"sni,omitempty"`
+	// HostKey is the pinned SSH host key fingerprint.
+	HostKey string `json:"host_key"`
+}
+
+// ServerList lists the known servers (local state only).
+func (a *Admin) ServerList(ctx context.Context) ([]ServerInfo, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	c, err := a.open(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	v := c.view()
+	out := []ServerInfo{}
+	for _, s := range c.servers {
+		si := ServerInfo{Name: s.Name, Host: s.Host, Port: s.SSHPort, NodeID: s.NodeID, Status: "missing record"}
+		if hk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(s.HostKey)); err == nil {
+			si.HostKey = sshx.Fingerprint(hk)
+		}
+		if n, ok := v.Nodes[s.NodeID]; ok {
+			si.Status = n.Status
+			if n.VLESS != nil {
+				si.Address, si.VLESSPort, si.SNI = n.Address, n.VLESS.Port, n.VLESS.SNI
+			}
+		}
+		out = append(out, si)
+	}
+	return out, nil
+}
+
+// ServerStatus is the health of one server.
+type ServerStatus struct {
+	Name string `json:"name"`
+	// Problem is "" (healthy), "unreachable" or "agent_error"; Error
+	// explains it.
+	Problem string           `json:"problem,omitempty"`
+	Error   string           `json:"error,omitempty"`
+	Health  *agentapi.Health `json:"health,omitempty"`
+}
+
+// ServerStatus connects to each known server (or only the one named) and
+// reads its health. Unreachable servers are reported, not returned as
+// errors.
+func (a *Admin) ServerStatus(ctx context.Context, name string) ([]ServerStatus, error) {
+	list, err := a.Home.Servers()
+	if err != nil {
+		return nil, err
+	}
+	out := []ServerStatus{}
+	for _, srv := range list {
+		if name != "" && srv.Name != name {
+			continue
+		}
+		st := ServerStatus{Name: srv.Name}
+		s, err := a.connect(ctx, srv)
+		if err != nil {
+			st.Problem, st.Error = "unreachable", err.Error()
+			out = append(out, st)
+			continue
+		}
+		h, err := s.API.Health(ctx)
+		s.Close()
+		if err != nil {
+			st.Problem, st.Error = "agent_error", err.Error()
+		} else {
+			st.Health = h
+		}
+		out = append(out, st)
+	}
+	return out, nil
+}
+
+// ServerRemove removes a server from the cluster: a node tombstone is
+// signed and delivered, and with uninstall kvn is removed from the server.
+func (a *Admin) ServerRemove(ctx context.Context, name string, uninstall bool) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	srv, err := a.findServer(name)
+	if err != nil {
+		return err
+	}
+	c, err := a.open(ctx, true)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	rec, err := c.sign(model.KindNode, srv.NodeID, nil, true)
+	if err != nil {
+		return err
+	}
+	if err := c.commit(ctx, rec); err != nil {
+		c.logf("warning: %v", err)
+	}
+	if uninstall {
+		var sess *Session
+		for _, s := range c.sessions {
+			if s.Server.Name == srv.Name {
+				sess = s
+			}
+		}
+		if sess == nil || sess.Run == nil {
+			return errorf(CodeServerUnreachable, "server %s unreachable; not uninstalled, kept in the server list", srv.Name)
+		}
+		err := sess.Run(ctx, "systemctl disable --now kvn-agent.service kvn-xray.service kvn-firewall.service 2>/dev/null; "+
+			"rm -f /etc/systemd/system/kvn-agent.service /etc/systemd/system/kvn-xray.service /etc/systemd/system/kvn-firewall.service; "+
+			"systemctl daemon-reload; rm -rf /usr/local/lib/kvn /etc/kvn /var/lib/kvn")
+		if err != nil {
+			return fmt.Errorf("uninstall: %w", err)
+		}
+		c.logf("kvn removed from %s (SSH hardening, fail2ban and the cluster SSH key were left in place)", srv.Name)
+	}
+	return a.Home.RemoveServer(srv.Name)
+}
+
+func (a *Admin) findServer(name string) (admin.Server, error) {
+	list, err := a.Home.Servers()
+	if err != nil {
+		return admin.Server{}, err
+	}
+	for _, s := range list {
+		if s.Name == name {
+			return s, nil
+		}
+	}
+	return admin.Server{}, errorf(CodeNotFound, "no server %q", name)
+}
+
+// XrayAsset is a node xray archive that is available.
+type XrayAsset struct {
+	Arch string `json:"arch"`
+	Name string `json:"name"`
+}
+
+// PrepareXray makes the pinned xray archives for the given node
+// architectures available (from the override directory, the cache, or a
+// download into the cache), reporting download progress, so that a later
+// server add needs no download.
+func (a *Admin) PrepareXray(ctx context.Context, arches []string) ([]XrayAsset, error) {
+	rep := reporter(ctx)
+	src := *a.xray()
+	src.Bytes = rep.Download
+	out := []XrayAsset{}
+	for _, arch := range arches {
+		asset, ok := version.XrayAssets[arch]
+		if !ok {
+			return nil, errorf(CodeBadRequest, "no pinned xray build for linux/%s", arch)
+		}
+		if _, err := src.NodeBinary(ctx, arch, rep.Log); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, &Error{Code: CodeXrayUnavailable, Err: err}
+		}
+		out = append(out, XrayAsset{Arch: arch, Name: asset.Name})
+	}
+	return out, nil
+}

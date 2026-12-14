@@ -1,7 +1,9 @@
 // Package admin manages the admin-side files: the admin signing key, the
 // cluster SSH key, the list of known servers and a local copy of the
 // signed records. Everything lives in one directory (KVN_HOME) with 0600
-// files; it is the admin's equivalent of a node's replica.
+// files; it is the admin's equivalent of a node's replica. The private
+// keys go through a secret.Store: plain files for the CLI, sealed with a
+// platform key in the app.
 package admin
 
 import (
@@ -16,7 +18,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"kvn/internal/model"
+	"kvn/internal/secret"
 	"kvn/internal/sshx"
 	"kvn/internal/state"
 )
@@ -36,6 +38,9 @@ const (
 // ErrNotInitialized means "kvn init" has not been run for this home.
 var ErrNotInitialized = errors.New("admin: not initialized; run \"kvn init\"")
 
+// ErrAlreadyInitialized means the home already has an admin key.
+var ErrAlreadyInitialized = errors.New("already initialized")
+
 // DefaultDir returns $KVN_HOME, or <user config dir>/kvn.
 func DefaultDir() (string, error) {
 	if d := os.Getenv("KVN_HOME"); d != "" {
@@ -51,6 +56,25 @@ func DefaultDir() (string, error) {
 // Home is an admin home directory.
 type Home struct {
 	Dir string
+	// Secrets stores the private keys (admin key, cluster SSH key,
+	// recovery key); nil means plain 0600 files.
+	Secrets secret.Store
+}
+
+func (h *Home) secrets() secret.Store {
+	if h.Secrets == nil {
+		return secret.Plain{}
+	}
+	return h.Secrets
+}
+
+func (h *Home) readSecret(name string) ([]byte, error) { return h.secrets().Read(h.path(name)) }
+
+func (h *Home) writeSecret(name string, data []byte) error {
+	if err := os.MkdirAll(h.Dir, 0o700); err != nil {
+		return err
+	}
+	return h.secrets().Write(h.path(name), data)
 }
 
 // Config is the cluster-level admin configuration.
@@ -58,8 +82,8 @@ type Config struct {
 	ClusterName string `json:"cluster_name"`
 	ClusterID   string `json:"cluster_id"`
 	// RootKey is the cluster root public key when the admin key is not
-	// the root key (a home made by root recovery). Empty: the admin key
-	// is the root key.
+	// the root key (a granted admin key). Empty: the admin key is the root
+	// key.
 	RootKey []byte `json:"root_key,omitempty"`
 }
 
@@ -130,7 +154,7 @@ func (h *Home) Initialized() bool {
 // overwrite an existing admin key.
 func (h *Home) Init(clusterName string) (*Config, error) {
 	if h.Initialized() {
-		return nil, fmt.Errorf("admin: %s already initialized", h.Dir)
+		return nil, fmt.Errorf("admin: %s %w", h.Dir, ErrAlreadyInitialized)
 	}
 	if err := os.MkdirAll(h.Dir, 0o700); err != nil {
 		return nil, err
@@ -146,7 +170,7 @@ func (h *Home) Init(clusterName string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := h.writeFile(fileClusterSSH, privPEM); err != nil {
+	if err := h.writeSecret(fileClusterSSH, privPEM); err != nil {
 		return nil, err
 	}
 	if err := h.writeFile(fileClusterPub, append(authorized, '\n')); err != nil {
@@ -157,7 +181,7 @@ func (h *Home) Init(clusterName string) (*Config, error) {
 		return nil, err
 	}
 	// The admin key goes last: its presence marks a complete init.
-	if err := h.writeFile(fileAdminKey, priv.Seed()); err != nil {
+	if err := h.writeSecret(fileAdminKey, priv.Seed()); err != nil {
 		return nil, err
 	}
 	return cfg, nil
@@ -173,7 +197,7 @@ func (h *Home) Config() (*Config, error) {
 
 // AdminKey returns the root admin private key.
 func (h *Home) AdminKey() (ed25519.PrivateKey, error) {
-	seed, err := os.ReadFile(h.path(fileAdminKey))
+	seed, err := h.readSecret(fileAdminKey)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrNotInitialized
 	} else if err != nil {
@@ -187,7 +211,7 @@ func (h *Home) AdminKey() (ed25519.PrivateKey, error) {
 
 // ClusterSSH returns the cluster SSH signer and its authorized_keys line.
 func (h *Home) ClusterSSH() (ssh.Signer, []byte, error) {
-	pemBytes, err := os.ReadFile(h.path(fileClusterSSH))
+	pemBytes, err := h.readSecret(fileClusterSSH)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil, ErrNotInitialized
 	} else if err != nil {
@@ -263,21 +287,13 @@ func (h *Home) RootKey() (ed25519.PublicKey, error) {
 	return priv.Public().(ed25519.PublicKey), nil
 }
 
-// NewReplica returns an empty replica for the given root key with the
-// rules every kvn replica uses.
-func NewReplica(root ed25519.PublicKey) *state.Replica {
-	rep := state.NewReplica(root)
-	rep.Voucher = model.Recovery{}
-	return rep
-}
-
 // Replica loads the local copy of the cluster records, re-verifying them.
 func (h *Home) Replica() (*state.Replica, error) {
 	root, err := h.RootKey()
 	if err != nil {
 		return nil, err
 	}
-	rep := NewReplica(root)
+	rep := state.NewReplica(root)
 	var recs []state.Record
 	err = h.readJSON(fileRecords, &recs)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -328,13 +344,14 @@ func SignRaw(rep *state.Replica, priv ed25519.PrivateKey, kind, id string, body 
 }
 
 // PrepareRecovery returns the keys of a home being made by root recovery
-// (docs/ARCHITECTURE.md, 5.5): a new admin key and a new cluster SSH key.
-// They are written before the server is contacted, so an interrupted
-// recovery reuses them instead of leaving keys on the server that nobody
-// has. The home counts as initialized only after CompleteRecovery.
+// (docs/ARCHITECTURE.md, 5.5): a new root key (a new cluster identity) and
+// a new cluster SSH key. They are written before the server is contacted,
+// so an interrupted recovery reuses them instead of leaving keys on the
+// server that nobody has. The home counts as initialized only after
+// CompleteRecovery.
 func (h *Home) PrepareRecovery() (ed25519.PrivateKey, ssh.Signer, []byte, error) {
 	if h.Initialized() {
-		return nil, nil, nil, fmt.Errorf("admin: %s is already initialized; recover into a new home", h.Dir)
+		return nil, nil, nil, fmt.Errorf("admin: %s is %w; recover into a new home", h.Dir, ErrAlreadyInitialized)
 	}
 	if err := os.MkdirAll(h.Dir, 0o700); err != nil {
 		return nil, nil, nil, err
@@ -343,7 +360,7 @@ func (h *Home) PrepareRecovery() (ed25519.PrivateKey, ssh.Signer, []byte, error)
 		return nil, nil, nil, err
 	}
 	var priv ed25519.PrivateKey
-	switch seed, err := os.ReadFile(h.path(fileRecoveryKey)); {
+	switch seed, err := h.readSecret(fileRecoveryKey); {
 	case err == nil && len(seed) == ed25519.SeedSize:
 		priv = ed25519.NewKeyFromSeed(seed)
 	case err == nil:
@@ -354,7 +371,7 @@ func (h *Home) PrepareRecovery() (ed25519.PrivateKey, ssh.Signer, []byte, error)
 		}
 		// A new admin key needs a new SSH key too.
 		os.Remove(h.path(fileClusterSSH))
-		if err := h.writeFile(fileRecoveryKey, priv.Seed()); err != nil {
+		if err := h.writeSecret(fileRecoveryKey, priv.Seed()); err != nil {
 			return nil, nil, nil, err
 		}
 	default:
@@ -369,7 +386,7 @@ func (h *Home) PrepareRecovery() (ed25519.PrivateKey, ssh.Signer, []byte, error)
 		if err := h.writeFile(fileClusterPub, append(authorized, '\n')); err != nil {
 			return nil, nil, nil, err
 		}
-		if err := h.writeFile(fileClusterSSH, privPEM); err != nil {
+		if err := h.writeSecret(fileClusterSSH, privPEM); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -381,11 +398,18 @@ func (h *Home) PrepareRecovery() (ed25519.PrivateKey, ssh.Signer, []byte, error)
 }
 
 // CompleteRecovery writes the configuration, servers and records of a
-// recovered home and then makes the recovery key its admin key.
+// recovered home and then makes the recovery key its admin key, which is
+// the root key of cfg.ClusterID.
 func (h *Home) CompleteRecovery(cfg Config, servers []Server, rep *state.Replica) error {
-	if len(cfg.RootKey) != ed25519.PublicKeySize || string(state.KeyIDOf(cfg.RootKey)) != cfg.ClusterID {
-		return errors.New("admin: recovery config lacks a matching root key")
+	seed, err := h.readSecret(fileRecoveryKey)
+	if err != nil {
+		return err
 	}
+	if len(seed) != ed25519.SeedSize || string(state.KeyIDOf(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey))) != cfg.ClusterID ||
+		rep.ClusterID() != cfg.ClusterID {
+		return errors.New("admin: the recovery key is not the root key of the recovered cluster")
+	}
+	cfg.RootKey = nil
 	if err := h.writeJSON(fileConfig, cfg); err != nil {
 		return err
 	}
@@ -395,5 +419,12 @@ func (h *Home) CompleteRecovery(cfg Config, servers []Server, rep *state.Replica
 	if err := h.SaveReplica(rep); err != nil {
 		return err
 	}
-	return os.Rename(h.path(fileRecoveryKey), h.path(fileAdminKey))
+	if h.Secrets == nil {
+		return os.Rename(h.path(fileRecoveryKey), h.path(fileAdminKey))
+	}
+	// A sealed file is bound to its name: re-seal it under the new one.
+	if err := h.writeSecret(fileAdminKey, seed); err != nil {
+		return err
+	}
+	return os.Remove(h.path(fileRecoveryKey))
 }

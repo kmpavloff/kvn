@@ -9,10 +9,12 @@ import (
 // View is a decoded snapshot of the live configuration records.
 type View struct {
 	ClusterName string
-	Nodes       map[string]*Node
-	Policies    map[string]*Policy
-	Clients     map[string]*Client
-	Devices     map[string]*Device
+	// Cluster is the cluster settings record (nil before the first one).
+	Cluster  *Cluster
+	Nodes    map[string]*Node
+	Policies map[string]*Policy
+	Clients  map[string]*Client
+	Devices  map[string]*Device
 }
 
 // Source is the subset of state.Replica a View is built from.
@@ -41,6 +43,7 @@ func NewView(src Source) (*View, []error) {
 			switch x := e.(type) {
 			case *Cluster:
 				v.ClusterName = x.Name
+				v.Cluster = x
 			case *Node:
 				v.Nodes[rec.ID] = x
 			case *Policy:

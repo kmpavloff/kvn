@@ -1,0 +1,534 @@
+package kvncore
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"golang.org/x/crypto/ssh"
+
+	"kvn/core/engine"
+	"kvn/core/internal/callapi"
+	"kvn/core/internal/vpnhost"
+	"kvn/core/profile"
+	"kvn/internal/adminops"
+	"kvn/internal/provision"
+	"kvn/internal/version"
+)
+
+// reporter adapts a call's reporter to adminops.
+type reporter struct{ r *callapi.Reporter }
+
+func (x reporter) Log(msg string)          { x.r.Log(msg) }
+func (x reporter) Step(ev provision.Event) { x.r.Progress("step", ev) }
+func (x reporter) Download(asset string, done, total int64) {
+	x.r.Progress("download", map[string]any{"asset": asset, "done": done, "total": total})
+}
+
+func withReporter(ctx context.Context, r *callapi.Reporter) context.Context {
+	return adminops.WithReporter(ctx, reporter{r})
+}
+
+// method builds a synchronous method from a request type and a function.
+func method[Req any](fn func(ctx context.Context, req *Req) (any, error)) callapi.Method {
+	return callapi.Method{Prepare: func(raw []byte) (*callapi.Prepared, error) {
+		req := new(Req)
+		if err := callapi.Decode(raw, req); err != nil {
+			return nil, err
+		}
+		return &callapi.Prepared{Run: func(ctx context.Context, r *callapi.Reporter) (any, error) {
+			return fn(withReporter(ctx, r), req)
+		}}, nil
+	}}
+}
+
+// longMethod builds an operation: validate checks the request and returns
+// its exclusivity key.
+func longMethod[Req any](opID func(*Req) string, validate func(*Req) (string, error), fn func(ctx context.Context, req *Req) (any, error)) callapi.Method {
+	return callapi.Method{Long: true, Prepare: func(raw []byte) (*callapi.Prepared, error) {
+		req := new(Req)
+		if err := callapi.Decode(raw, req); err != nil {
+			return nil, err
+		}
+		key, err := validate(req)
+		if err != nil {
+			return nil, err
+		}
+		return &callapi.Prepared{Key: key, OperationID: opID(req), Run: func(ctx context.Context, r *callapi.Reporter) (any, error) {
+			return fn(withReporter(ctx, r), req)
+		}}, nil
+	}}
+}
+
+func badRequest(format string, a ...any) error {
+	return callapi.Errorf(callapi.CodeBadRequest, format, a...)
+}
+
+type empty struct{}
+
+// Requests. Field names are the JSON API (docs/CORE-API.md).
+
+type clusterCreateReq struct {
+	Name string `json:"name"`
+}
+
+// loginReq is how server.add and cluster.recover log in.
+type loginReq struct {
+	Host string `json:"host"`
+	Port int    `json:"port,omitempty"`
+	User string `json:"user,omitempty"`
+	// Password for SSH and sudo; used once, never stored or reported.
+	Password string `json:"password,omitempty"`
+	// IdentityPEM is an unencrypted OpenSSH/PEM private key for the login.
+	IdentityPEM string `json:"identity_pem,omitempty"`
+	// HostKey is the expected host key fingerprint (SHA256:...).
+	HostKey string `json:"host_key,omitempty"`
+}
+
+func (l *loginReq) validate() error {
+	if strings.TrimSpace(l.Host) == "" {
+		return badRequest("host is required")
+	}
+	if l.Port < 0 || l.Port > 65535 {
+		return badRequest("port out of range")
+	}
+	if l.Password == "" && l.IdentityPEM == "" {
+		// A re-run after the password was disabled works with the cluster
+		// key alone; that is allowed.
+		return nil
+	}
+	if l.IdentityPEM != "" {
+		if _, err := l.signer(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (l *loginReq) signer() (ssh.Signer, error) {
+	k, err := ssh.ParsePrivateKey([]byte(l.IdentityPEM))
+	if err != nil {
+		// The parser's message is not echoed: it is about secret input.
+		var pm *ssh.PassphraseMissingError
+		if errors.As(err, &pm) {
+			return nil, badRequest("identity_pem is encrypted; pass an unencrypted key")
+		}
+		return nil, badRequest("identity_pem is not a valid SSH private key")
+	}
+	return k, nil
+}
+
+// login converts and forgets the secrets of the request.
+func (l *loginReq) login() (adminops.LoginRequest, error) {
+	out := adminops.LoginRequest{Host: l.Host, Port: l.Port, User: l.User, Password: l.Password, HostKeyFingerprint: l.HostKey}
+	if l.IdentityPEM != "" {
+		k, err := l.signer()
+		if err != nil {
+			return out, err
+		}
+		out.LoginKeys = []ssh.Signer{k}
+	}
+	l.Password, l.IdentityPEM = "", ""
+	return out, nil
+}
+
+type serverAddReq struct {
+	callapi.OpField
+	loginReq
+	Name        string `json:"name,omitempty"`
+	Address     string `json:"address,omitempty"`
+	VLESSPort   int    `json:"vless_port,omitempty"`
+	SNI         string `json:"sni,omitempty"`
+	Dest        string `json:"dest,omitempty"`
+	SkipUpgrade bool   `json:"skip_upgrade,omitempty"`
+}
+
+type recoverReq struct {
+	callapi.OpField
+	loginReq
+	Name           string `json:"name,omitempty"`
+	KeepOldSSHKeys bool   `json:"keep_old_ssh_keys,omitempty"`
+}
+
+type nameReq struct {
+	Name string `json:"name"`
+}
+
+type serverStatusReq struct {
+	Name string `json:"name,omitempty"`
+}
+
+type serverRemoveReq struct {
+	Name      string `json:"name"`
+	Uninstall bool   `json:"uninstall,omitempty"`
+}
+
+type limitsReq struct {
+	// QuotaBytes per month (0: unlimited).
+	QuotaBytes *uint64 `json:"quota_bytes,omitempty"`
+	// ExpiresAt: YYYY-MM-DD (00:00 UTC) or RFC 3339; "" or "none": never.
+	ExpiresAt *string `json:"expires_at,omitempty"`
+	// MaxDevices (0: unlimited).
+	MaxDevices *int `json:"max_devices,omitempty"`
+}
+
+func (l *limitsReq) limits() (adminops.Limits, error) {
+	out := adminops.Limits{QuotaBytes: l.QuotaBytes, MaxDevices: l.MaxDevices}
+	if l.ExpiresAt != nil {
+		t, err := adminops.ParseExpiry(*l.ExpiresAt)
+		if err != nil {
+			return out, err
+		}
+		out.ExpiresAt, out.ClearExpiry = t, t == nil
+	}
+	if l.MaxDevices != nil && *l.MaxDevices < 0 {
+		return out, badRequest("max_devices must be >= 0")
+	}
+	return out, nil
+}
+
+type clientAddReq struct {
+	Name string `json:"name"`
+	limitsReq
+}
+
+type clientSetReq struct {
+	Client string `json:"client"`
+	limitsReq
+}
+
+type clientReq struct {
+	Client string `json:"client"`
+}
+
+type deviceAddReq struct {
+	Client       string `json:"client"`
+	Name         string `json:"name,omitempty"`
+	Type         string `json:"type,omitempty"`
+	Invite       bool   `json:"invite,omitempty"`
+	InviteTTLSec int64  `json:"invite_ttl_sec,omitempty"`
+}
+
+type deviceReq struct {
+	Device string `json:"device"`
+}
+
+type deviceInviteReq struct {
+	Device string `json:"device"`
+	TTLSec int64  `json:"ttl_sec,omitempty"`
+}
+
+type deviceListReq struct {
+	Client string `json:"client,omitempty"`
+}
+
+type usageReq struct {
+	Period string `json:"period,omitempty"`
+}
+
+type adminRevokeReq struct {
+	Key     string `json:"key"`
+	Discard bool   `json:"discard,omitempty"`
+}
+
+type xrayPrepareReq struct {
+	callapi.OpField
+	// Arch: node architectures (amd64, arm64); default both.
+	Arch []string `json:"arch,omitempty"`
+}
+
+type linkReq struct {
+	Link string `json:"link"`
+}
+
+func required(field, v string) error {
+	if strings.TrimSpace(v) == "" {
+		return badRequest("%s is required", field)
+	}
+	return nil
+}
+
+func (c *Core) register() {
+	d, a := c.d, c.admin
+	d.Register("core.version", callapi.SimpleMethod(func() (any, error) {
+		return map[string]any{"version": version.Version, "xray_core": engine.CoreVersion(), "xray_node": version.Xray,
+			"api": callapi.APIVersion, "surface": "full"}, nil
+	}))
+	d.Register("core.methods", callapi.SimpleMethod(func() (any, error) {
+		return map[string]any{"methods": d.Methods()}, nil
+	}))
+
+	// cluster
+	d.Register("cluster.create", method(func(ctx context.Context, r *clusterCreateReq) (any, error) {
+		if err := required("name", r.Name); err != nil {
+			return nil, err
+		}
+		return a.CreateCluster(ctx, strings.TrimSpace(r.Name))
+	}))
+	d.Register("cluster.state", method(func(ctx context.Context, _ *empty) (any, error) { return a.ClusterState(ctx) }))
+	d.Register("cluster.recover", longMethod(func(r *recoverReq) string { return r.OperationID },
+		func(r *recoverReq) (string, error) {
+			if a.Home.Initialized() {
+				return "", callapi.Errorf(adminops.CodeAlreadyInitialized, "this app already has a cluster; recovery makes a new one")
+			}
+			return "cluster.recover", r.validate()
+		},
+		func(ctx context.Context, r *recoverReq) (any, error) {
+			login, err := r.login()
+			if err != nil {
+				return nil, err
+			}
+			return a.Recover(ctx, adminops.RecoverRequest{LoginRequest: login, Name: r.Name, KeepOldSSHKeys: r.KeepOldSSHKeys})
+		}))
+
+	// server
+	d.Register("server.add", longMethod(func(r *serverAddReq) string { return r.OperationID },
+		func(r *serverAddReq) (string, error) {
+			if err := r.validate(); err != nil {
+				return "", err
+			}
+			if !a.Home.Initialized() {
+				return "", callapi.Errorf(adminops.CodeNotInitialized, "no cluster yet: create one first")
+			}
+			return "server.add:" + adminops.ServerAddRequest{LoginRequest: adminops.LoginRequest{Host: r.Host, Port: r.Port}}.Key(), nil
+		},
+		func(ctx context.Context, r *serverAddReq) (any, error) {
+			login, err := r.login()
+			if err != nil {
+				return nil, err
+			}
+			return a.ServerAdd(ctx, adminops.ServerAddRequest{LoginRequest: login, Name: r.Name, Address: r.Address,
+				VLESSPort: r.VLESSPort, SNI: r.SNI, Dest: r.Dest, SkipUpgrade: r.SkipUpgrade})
+		}))
+	d.Register("server.list", method(func(ctx context.Context, _ *empty) (any, error) {
+		l, err := a.ServerList(ctx)
+		return wrap("servers", l, err)
+	}))
+	d.Register("server.status", method(func(ctx context.Context, r *serverStatusReq) (any, error) {
+		l, err := a.ServerStatus(ctx, r.Name)
+		return wrap("servers", l, err)
+	}))
+	d.Register("server.remove", method(func(ctx context.Context, r *serverRemoveReq) (any, error) {
+		if err := required("name", r.Name); err != nil {
+			return nil, err
+		}
+		return empty{}, a.ServerRemove(ctx, r.Name, r.Uninstall)
+	}))
+
+	// client
+	d.Register("client.add", method(func(ctx context.Context, r *clientAddReq) (any, error) {
+		if err := required("name", r.Name); err != nil {
+			return nil, err
+		}
+		l, err := r.limits()
+		if err != nil {
+			return nil, err
+		}
+		return a.ClientAdd(ctx, r.Name, l)
+	}))
+	d.Register("client.set", method(func(ctx context.Context, r *clientSetReq) (any, error) {
+		if err := required("client", r.Client); err != nil {
+			return nil, err
+		}
+		l, err := r.limits()
+		if err != nil {
+			return nil, err
+		}
+		return a.ClientSet(ctx, r.Client, l)
+	}))
+	d.Register("client.list", method(func(ctx context.Context, _ *empty) (any, error) {
+		l, err := a.ClientList(ctx)
+		return wrap("clients", l, err)
+	}))
+	for _, action := range []string{adminops.ActionPause, adminops.ActionResume, adminops.ActionRevoke} {
+		d.Register("client."+action, method(func(ctx context.Context, r *clientReq) (any, error) {
+			if err := required("client", r.Client); err != nil {
+				return nil, err
+			}
+			return a.ClientSetStatus(ctx, r.Client, action)
+		}))
+	}
+
+	// device
+	d.Register("device.add", method(func(ctx context.Context, r *deviceAddReq) (any, error) {
+		if err := required("client", r.Client); err != nil {
+			return nil, err
+		}
+		if r.InviteTTLSec < 0 {
+			return nil, badRequest("invite_ttl_sec must be positive")
+		}
+		return a.DeviceAdd(ctx, adminops.DeviceAddRequest{Client: r.Client, Name: r.Name, Type: r.Type, Invite: r.Invite,
+			InviteTTL: time.Duration(r.InviteTTLSec) * time.Second})
+	}))
+	d.Register("device.invite", method(func(ctx context.Context, r *deviceInviteReq) (any, error) {
+		if err := required("device", r.Device); err != nil {
+			return nil, err
+		}
+		if r.TTLSec < 0 {
+			return nil, badRequest("ttl_sec must be positive")
+		}
+		return a.DeviceInvite(ctx, r.Device, time.Duration(r.TTLSec)*time.Second)
+	}))
+	d.Register("device.list", method(func(ctx context.Context, r *deviceListReq) (any, error) {
+		l, err := a.DeviceList(ctx, r.Client)
+		return wrap("devices", l, err)
+	}))
+	d.Register("device.links", method(func(ctx context.Context, r *deviceReq) (any, error) {
+		if err := required("device", r.Device); err != nil {
+			return nil, err
+		}
+		id, links, err := a.DeviceLinks(ctx, r.Device)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"device_id": id, "links": links}, nil
+	}))
+	d.Register("device.revoke", method(func(ctx context.Context, r *deviceReq) (any, error) {
+		if err := required("device", r.Device); err != nil {
+			return nil, err
+		}
+		id, name, err := a.DeviceRevoke(ctx, r.Device)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]string{"device_id": id, "name": name}, nil
+	}))
+
+	// usage
+	d.Register("usage.list", method(func(ctx context.Context, r *usageReq) (any, error) {
+		if r.Period == "" {
+			r.Period = time.Now().UTC().Format("2006-01")
+		} else if _, err := time.Parse("2006-01", r.Period); err != nil {
+			return nil, badRequest("period must be YYYY-MM")
+		}
+		rows, err := a.Usage(ctx, r.Period)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"period": r.Period, "rows": rows}, nil
+	}))
+
+	// admin keys
+	d.Register("admin.list", method(func(ctx context.Context, _ *empty) (any, error) {
+		l, err := a.AdminList(ctx)
+		return wrap("admins", l, err)
+	}))
+	d.Register("admin.revoke", method(func(ctx context.Context, r *adminRevokeReq) (any, error) {
+		if err := required("key", r.Key); err != nil {
+			return nil, err
+		}
+		return a.AdminRevoke(ctx, r.Key, r.Discard)
+	}))
+
+	// xray for servers
+	d.Register("xray.prepare", longMethod(func(r *xrayPrepareReq) string { return r.OperationID },
+		func(r *xrayPrepareReq) (string, error) {
+			if len(r.Arch) == 0 {
+				r.Arch = []string{"amd64", "arm64"}
+			}
+			for _, arch := range r.Arch {
+				if _, ok := version.XrayAssets[arch]; !ok {
+					return "", badRequest("no pinned xray build for linux/%s", arch)
+				}
+			}
+			return "xray.prepare", nil
+		},
+		func(ctx context.Context, r *xrayPrepareReq) (any, error) {
+			l, err := a.PrepareXray(ctx, r.Arch)
+			return wrap("assets", l, err)
+		}))
+
+	// profile (client side)
+	d.Register("profile.inspect", method(func(ctx context.Context, r *linkReq) (any, error) { return inspectInvite(r.Link) }))
+	d.Register("profile.accept", method(func(ctx context.Context, r *linkReq) (any, error) {
+		if _, err := profile.ParseInviteLink(strings.TrimSpace(r.Link)); err != nil {
+			return nil, callapi.Errorf(CodeInviteInvalid, "not a valid kvn invite link: %v", err)
+		}
+		return c.profileResult(c.client.AcceptInvite(strings.TrimSpace(r.Link)))
+	}))
+	d.Register("profile.refresh", method(func(ctx context.Context, _ *empty) (any, error) {
+		if e := c.vpn.RunningWith(vpnhost.SourceEnrolled); e != nil {
+			return c.profileResult(c.client.RefreshThrough(e))
+		}
+		return c.profileResult(c.client.Refresh())
+	}))
+	d.Register("profile.state", method(func(ctx context.Context, _ *empty) (any, error) {
+		s, err := c.client.State()
+		if err != nil {
+			return nil, err
+		}
+		return json.RawMessage(s), nil
+	}))
+
+	// vpn (vpn.start, vpn.stop, vpn.state are registered by vpnhost)
+	d.Register("vpn.config", method(func(ctx context.Context, _ *empty) (any, error) {
+		p, err := c.client.EngineProfile()
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"profile": json.RawMessage(p)}, nil
+	}))
+}
+
+func wrap[T any](key string, list []T, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	if list == nil {
+		list = []T{}
+	}
+	return map[string]any{key: list}, nil
+}
+
+// profileResult emits profile.changed with a new client state.
+func (c *Core) profileResult(stateJSON string, err error) (any, error) {
+	if err != nil {
+		return nil, err
+	}
+	st := json.RawMessage(stateJSON)
+	c.d.Emit("profile.changed", map[string]any{"state": st})
+	return st, nil
+}
+
+// vpnProfile picks the profile for vpn.start: the request's, else the
+// enrolled device's.
+func (c *Core) vpnProfile(req *vpnhost.StartRequest) (string, string, error) {
+	if len(req.Profile) > 0 {
+		return string(req.Profile), vpnhost.SourceRequest, nil
+	}
+	p, err := c.client.EngineProfile()
+	if err != nil {
+		return "", "", err
+	}
+	return p, vpnhost.SourceEnrolled, nil
+}
+
+// inviteInfo is what an invite link says, for showing before accepting.
+type inviteInfo struct {
+	ClusterID string       `json:"cluster_id"`
+	DeviceID  string       `json:"device_id"`
+	ExpiresAt time.Time    `json:"expires_at"`
+	Expired   bool         `json:"expired"`
+	Nodes     []inviteNode `json:"nodes"`
+}
+
+type inviteNode struct {
+	Address string `json:"address"`
+	Port    int    `json:"port"`
+	SNI     string `json:"sni"`
+}
+
+func inspectInvite(link string) (any, error) {
+	inv, err := profile.ParseInviteLink(strings.TrimSpace(link))
+	if err != nil {
+		return nil, callapi.Errorf(CodeInviteInvalid, "not a valid kvn invite link: %v", err)
+	}
+	out := inviteInfo{ClusterID: inv.ClusterID(), DeviceID: inv.DeviceID, ExpiresAt: inv.ExpiresAt,
+		Expired: !time.Now().Before(inv.ExpiresAt), Nodes: []inviteNode{}}
+	for _, n := range inv.Nodes {
+		out.Nodes = append(out.Nodes, inviteNode{Address: n.Address, Port: n.Port, SNI: n.SNI})
+	}
+	return out, nil
+}

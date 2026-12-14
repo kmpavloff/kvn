@@ -4,12 +4,14 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -748,87 +750,299 @@ func TestCutSurvivesDeferredRestart(t *testing.T) {
 	}
 }
 
-// Root recovery: the node vouches for a new admin key, which the agent
-// then accepts changes from; the cluster setting is enforced, also for a
-// record made without the agent's command, and survives an agent restart.
-func TestRootRecovery(t *testing.T) {
+// rerootRecords re-signs the records of rep for a new root key, as the
+// admin CLI does (cmd/kvn resignForReroot).
+func rerootRecords(t *testing.T, rep *state.Replica, priv ed25519.PrivateKey) []state.Record {
+	t.Helper()
+	carry, _ := model.Reroot(rep.Records(), rep.ClusterID(), string(state.KeyIDOf(priv.Public().(ed25519.PublicKey))))
+	clock := state.NewClock()
+	for i := range carry {
+		carry[i].Version = clock.Now()
+		carry[i].Sign(priv)
+	}
+	return carry
+}
+
+// Root recovery: the node moves to a new root key. Its own keys, the
+// devices and their usage stay; the old root key loses all power; a copy
+// of the old database is kept. A bad request changes nothing.
+func TestReroot(t *testing.T) {
 	h := newHarness(t)
 	now := h.clock.Now()
-	cid := h.a.Replica().ClusterID()
-	h.apply(h.nodeRecord(),
-		h.sign(model.KindCluster, cid, model.Cluster{Name: "c"}, false),
+	oldCID := h.a.Replica().ClusterID()
+	aPub, aPriv, _ := ed25519.GenerateKey(rand.Reader)
+	grant, _ := h.rep.SignGrant(h.priv, aPub)
+	h.rep.Apply(grant)
+	byA := state.Record{Kind: model.KindClient, ID: "c-2", Version: h.rep.Clock.Now(), Payload: []byte(`{"name":"bob","status":"active"}`)}
+	byA.Sign(aPriv)
+	h.apply(h.nodeRecord(), grant, byA,
+		h.sign(model.KindCluster, oldCID, model.Cluster{Name: "fam"}, false),
 		h.sign(model.KindClient, "c-1", model.Client{Name: "alice", Status: model.ClientActive}, false),
-		h.sign(model.KindDevice, "d-1", device("c-1", now), false))
+		h.sign(model.KindDevice, "d-1", device("c-1", now), false),
+		h.sign(model.KindDevice, "d-0", nil, true))
 	h.tick()
-
+	h.xr.traffic("d-1", 5, 50)
+	h.clock.Advance(10 * time.Second)
+	h.tick()
+	uuid := h.xr.users["d-1"]
+	if uuid == "" || h.total("d-1") != 55 {
+		t.Fatal("device not loaded")
+	}
 	newPub, newPriv, _ := ed25519.GenerateKey(rand.Reader)
-	rec, err := RecoverAdmin(h.st, newPub)
+	newCID := string(state.KeyIDOf(newPub))
+	recs := rerootRecords(t, h.a.Replica(), newPriv)
+	h.stop()
+
+	st, err := store.Open(filepath.Join(h.dir, "kvn.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rec.NodeID != h.nodeID || rec.ClusterID != cid || string(rec.RootKey) != string(h.a.Identity().RootKey) {
-		t.Fatalf("recovered = %+v", rec)
+	bad := func(what string, req RerootRequest) {
+		t.Helper()
+		if _, err := Reroot(st, filepath.Join(h.dir, "bak-"+what), req); err == nil {
+			t.Fatalf("%s: accepted", what)
+		}
+		if _, err := os.Stat(filepath.Join(h.dir, "bak-"+what)); err == nil {
+			t.Fatalf("%s: backup written", what)
+		}
 	}
-	h.apply(rec.Record)
-	// The new admin pauses alice; the agent accepts it.
-	adm := state.NewReplica(h.a.Identity().RootKey)
-	adm.Voucher = model.Recovery{}
-	if _, errs := adm.ApplyAll(h.a.Replica().Missing(nil)); len(errs) != 0 {
-		t.Fatal(errs)
+	var noNode []state.Record
+	for _, r := range recs {
+		if r.Kind != model.KindNode {
+			noNode = append(noNode, r)
+		}
 	}
-	signAs := func(priv ed25519.PrivateKey, kind, id string, payload any) state.Record {
-		b, _ := json.Marshal(payload)
-		r := state.Record{Kind: kind, ID: id, Version: adm.Clock.Now(), Payload: b}
+	bad("no-node", RerootRequest{RootKey: newPub, Records: noNode})
+	bad("old-signature", RerootRequest{RootKey: newPub, Records: append(append([]state.Record{}, recs...), grant)})
+	bad("bad-key", RerootRequest{RootKey: newPub[:5], Records: recs})
+	backup := filepath.Join(h.dir, "kvn.db.bak")
+	res, err := Reroot(st, backup, RerootRequest{RootKey: newPub, Records: recs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.OldClusterID != oldCID || res.ClusterID != newCID || res.NodeID != h.nodeID || res.Records != len(recs) {
+		t.Fatalf("result = %+v", res)
+	}
+	st.Close()
+
+	h.start()
+	rep := h.a.Replica()
+	if rep.ClusterID() != newCID || h.a.Identity().NodeID() != h.nodeID {
+		t.Fatalf("cluster %s node %s", rep.ClusterID(), h.a.Identity().NodeID())
+	}
+	if _, ok := rep.Get(model.KindCluster, newCID); !ok {
+		t.Fatal("cluster record not moved to the new cluster id")
+	}
+	if c, ok := rep.Get(model.KindClient, "c-2"); !ok || c.Author != state.KeyID(newCID) {
+		t.Fatal("record of an old admin not carried over")
+	}
+	if _, ok := rep.Get(state.KindAdmin, string(state.KeyIDOf(aPub))); ok {
+		t.Fatal("old admin carried over")
+	}
+	if _, ok := rep.Get(model.KindDevice, "d-0"); ok {
+		t.Fatal("tombstone carried over")
+	}
+	h.tick()
+	if h.xr.users["d-1"] != uuid || h.total("d-1") != 55 {
+		t.Fatalf("device after re-root: uuid %q usage %d", h.xr.users["d-1"], h.total("d-1"))
+	}
+	// The old root key and the old admin have no power any more.
+	resp := h.a.Apply([]state.Record{h.sign(model.KindClient, "c-1", model.Client{Name: "alice", Status: model.ClientPaused}, false)})
+	if len(resp.Rejected) != 1 || !strings.Contains(resp.Rejected[0].Error, state.ErrUnknownAuthor.Error()) {
+		t.Fatalf("record by the old root: %+v", resp)
+	}
+	h.tick()
+	if !h.xr.hasUser("d-1") {
+		t.Fatal("old root paused the client")
+	}
+	// The backup is the old database.
+	b, err := store.Open(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if id, err := LoadIdentity(b); err != nil || string(state.KeyIDOf(id.RootKey)) != oldCID {
+		t.Fatalf("backup identity: %v", err)
+	}
+}
+
+// An agent upgraded in place over an M1 database (schema of d3eda2c, an
+// admin vouched for by the node) keeps its keys, records and usage; the
+// vouched admin and what it signed are dropped from the database.
+func TestUpgradeFromM1Database(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "kvn.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The M1 schema, verbatim.
+	if _, err := db.Exec(`
+CREATE TABLE IF NOT EXISTS meta (
+	key   TEXT PRIMARY KEY,
+	value BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS records (
+	kind TEXT NOT NULL,
+	id   TEXT NOT NULL,
+	data BLOB NOT NULL,
+	PRIMARY KEY (kind, id)
+);
+CREATE TABLE IF NOT EXISTS usage (
+	node   TEXT NOT NULL,
+	device TEXT NOT NULL,
+	period TEXT NOT NULL,
+	up     INTEGER NOT NULL,
+	down   INTEGER NOT NULL,
+	PRIMARY KEY (node, device, period)
+);
+CREATE TABLE IF NOT EXISTS baselines (
+	email TEXT PRIMARY KEY,
+	up    INTEGER NOT NULL,
+	down  INTEGER NOT NULL
+);`); err != nil {
+		t.Fatal(err)
+	}
+	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
+	nodePub, nodePriv, _ := ed25519.GenerateKey(rand.Reader)
+	realityPriv, realityPub, _ := vless.GenerateRealityKey()
+	nodeID := string(state.KeyIDOf(nodePub))
+	for k, v := range map[string][]byte{"root_key": rootPub, "node_key": nodePriv, "reality_key": []byte(realityPriv), "xray_start": []byte("1")} {
+		db.Exec(`INSERT INTO meta (key, value) VALUES (?, ?)`, k, v)
+	}
+	clock := state.NewClock()
+	mk := func(priv ed25519.PrivateKey, kind, id string, payload []byte) state.Record {
+		r := state.Record{Kind: kind, ID: id, Version: clock.Now(), Payload: payload}
 		r.Sign(priv)
-		if _, err := adm.Apply(r); err != nil {
+		data, _ := json.Marshal(r)
+		if _, err := db.Exec(`INSERT INTO records (kind, id, data) VALUES (?, ?, ?)`, kind, id, data); err != nil {
 			t.Fatal(err)
 		}
 		return r
 	}
-	h.apply(signAs(newPriv, model.KindClient, "c-1", model.Client{Name: "alice", Status: model.ClientPaused}))
-	h.tick()
-	if h.xr.hasUser("d-1") {
-		t.Fatal("pause by the recovered admin not enforced")
-	}
+	nodeBody, _ := json.Marshal(model.Node{Name: "n1", Address: "203.0.113.1", NodeKey: nodePub, Status: model.NodeActive,
+		VLESS: &model.VLESS{Port: 443, SNI: "www.example.com", Dest: "www.example.com:443", PublicKey: realityPub, ShortIDs: []string{"01"}}})
+	nodeRec := mk(rootPriv, model.KindNode, nodeID, nodeBody)
+	mk(rootPriv, model.KindClient, "c-1", []byte(`{"name":"alice","status":"active"}`))
+	dev, _ := json.Marshal(device("c-1", time.Now()))
+	mk(rootPriv, model.KindDevice, "d-1", dev)
+	// M1 root recovery: an admin record signed by the node key, embedding
+	// the node record, and a record of that admin.
+	vPub, vPriv, _ := ed25519.GenerateKey(rand.Reader)
+	cert, _ := json.Marshal(nodeRec)
+	mk(nodePriv, state.KindAdmin, string(state.KeyIDOf(vPub)), append(append([]byte{}, vPub...), cert...))
+	mk(vPriv, model.KindClient, "c-v", []byte(`{"name":"v","status":"active"}`))
+	db.Exec(`INSERT INTO usage (node, device, period, up, down) VALUES (?, 'd-1', '2026-12', 100, 900)`, nodeID)
+	db.Close()
 
-	// Disable recovery, keeping the recovered admin.
-	newID := string(state.KeyIDOf(newPub))
-	h.apply(signAs(newPriv, model.KindCluster, cid, model.Cluster{Name: "c", RootRecoveryDisabled: true, RecoveredAdmins: []string{newID}}))
-	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
-	if _, err := RecoverAdmin(h.st, otherPub); !errors.Is(err, model.ErrRootRecoveryDisabled) {
-		t.Fatalf("recovery while disabled: %v", err)
-	}
-	// Bypassing the command (root can read the node key) does not help.
-	cert, _ := h.a.Replica().Get(model.KindNode, h.nodeID)
-	forged, err := model.VouchAdmin(cert, h.a.Identity().NodeKey, otherPub, adm.Clock.Now())
+	st, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp := h.a.Apply([]state.Record{forged}); len(resp.Rejected) != 1 ||
-		!strings.Contains(resp.Rejected[0].Error, model.ErrRootRecoveryDisabled.Error()) {
-		t.Fatalf("vouched record accepted while disabled: %+v", resp)
+	defer st.Close()
+	a, err := New(Options{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	// After an agent restart the stored records verify the same way.
-	h.stop()
-	h.start()
-	if _, ok := h.a.Replica().Get(state.KindAdmin, newID); !ok {
-		t.Fatal("recovered admin lost after restart")
+	if a.Identity().NodeID() != nodeID || a.Replica().ClusterID() != string(state.KeyIDOf(rootPub)) {
+		t.Fatal("identity changed")
 	}
-	h.apply(signAs(newPriv, model.KindClient, "c-1", model.Client{Name: "alice", Status: model.ClientActive}))
-	h.tick()
-	if !h.xr.hasUser("d-1") {
-		t.Fatal("resume by the recovered admin not enforced after restart")
+	if got := a.Usage().Total("d-1", "2026-12"); got.Up+got.Down != 1000 {
+		t.Fatalf("usage = %+v", got)
+	}
+	stored, err := st.LoadRecords()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept []string
+	for _, r := range stored {
+		kept = append(kept, r.Kind+"/"+r.ID)
+	}
+	slices.Sort(kept)
+	if want := []string{"client/c-1", "device/d-1", "node/" + nodeID}; !slices.Equal(kept, want) {
+		t.Fatalf("stored records %v, want %v", kept, want)
 	}
 }
 
-func TestRecoverAdminNeedsCertificate(t *testing.T) {
-	h := newHarness(t)
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	if _, err := RecoverAdmin(h.st, pub); !errors.Is(err, ErrNoCertificate) {
-		t.Fatalf("got %v", err)
-	}
-	if _, err := RecoverAdmin(h.st, h.a.Identity().RootKey); err == nil {
-		t.Fatal("recovering the root key itself accepted")
+// Revoking an admin drops what it signed from the replica, the database
+// and xray; a device of the revoked admin loses access and its open
+// connection is cut. Records the revoker re-signed stay.
+func TestRevokedAdminRecordsDropped(t *testing.T) {
+	for _, resign := range []bool{false, true} {
+		h := newHarness(t)
+		now := h.clock.Now()
+		aPub, aPriv, _ := ed25519.GenerateKey(rand.Reader)
+		grant, err := h.rep.SignGrant(h.priv, aPub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.rep.Apply(grant)
+		byA := func(kind, id string, payload any) state.Record {
+			body, _ := json.Marshal(payload)
+			rec := state.Record{Kind: kind, ID: id, Version: h.rep.Clock.Now(), Payload: body}
+			rec.Sign(aPriv)
+			if _, err := h.rep.Apply(rec); err != nil {
+				t.Fatal(err)
+			}
+			return rec
+		}
+		h.apply(h.nodeRecord(), grant,
+			byA(model.KindClient, "c-1", model.Client{Name: "alice", Status: model.ClientActive}),
+			byA(model.KindDevice, "d-1", device("c-1", now)),
+			h.sign(model.KindClient, "c-2", model.Client{Name: "bob", Status: model.ClientActive}, false),
+			h.sign(model.KindDevice, "d-2", device("c-2", now), false))
+		h.tick()
+		if !h.xr.hasUser("d-1") || !h.xr.hasUser("d-2") || !h.xr.open("d-1") {
+			t.Fatal("devices not loaded")
+		}
+		h.xr.connTraffic("d-1", 10, 1000)
+		h.clock.Advance(10 * time.Second)
+		h.tick()
+		restarts := h.xr.restarts
+
+		var recs []state.Record
+		if resign {
+			if recs, err = h.rep.PlanRevoke(h.priv, state.KeyIDOf(aPub), false); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			tomb := state.Record{Kind: state.KindAdmin, ID: string(state.KeyIDOf(aPub)), Version: h.rep.Clock.Now(), Deleted: true, Payload: aPub}
+			tomb.Sign(h.priv)
+			recs = []state.Record{tomb}
+		}
+		h.xr.connTraffic("d-1", 1, 100)
+		h.apply(recs...)
+		h.a.reconcileNow(context.Background())
+
+		stored, err := h.st.LoadRecords()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range stored {
+			if r.Author == state.KeyIDOf(aPub) {
+				t.Fatalf("resign=%v: record %s/%s of the revoked admin still in the database", resign, r.Kind, r.ID)
+			}
+		}
+		_, inDB := h.a.Replica().Get(model.KindDevice, "d-1")
+		if inDB != resign || h.xr.hasUser("d-1") != resign {
+			t.Fatalf("resign=%v: device in replica=%v in xray=%v", resign, inDB, h.xr.hasUser("d-1"))
+		}
+		if !h.xr.hasUser("d-2") {
+			t.Fatal("unrelated device lost")
+		}
+		if resign {
+			if h.xr.restarts != restarts || !h.xr.connTraffic("d-1", 1, 1) {
+				t.Fatal("re-signed device disturbed")
+			}
+		} else if h.xr.restarts != restarts+1 || h.xr.connTraffic("d-1", 1, 1) {
+			t.Fatalf("dropped device's connection not cut: restarts %d -> %d", restarts, h.xr.restarts)
+		}
+		// The same after an agent restart.
+		h.stop()
+		h.start()
+		h.tick()
+		if _, ok := h.a.Replica().Get(model.KindDevice, "d-1"); ok != resign || h.xr.hasUser("d-1") != resign {
+			t.Fatalf("resign=%v after restart: device %v", resign, ok)
+		}
 	}
 }

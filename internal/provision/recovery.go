@@ -1,49 +1,53 @@
 package provision
 
 import (
+	"bytes"
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 
-	"kvn/internal/agent"
-	"kvn/internal/model"
+	"kvn/internal/agentapi"
 	"kvn/internal/sshx"
 )
 
 // Root recovery (docs/ARCHITECTURE.md, 5.5), remote side. The caller is
 // logged in as root (Login).
 
-// RecoverAdmin runs "kvn-agent recover-admin" on the node: the node adds
-// admin key pub, vouched for by its own key. It fails with
-// model.ErrRootRecoveryDisabled if the cluster settings forbid it.
-func RecoverAdmin(ctx context.Context, c runner, pub ed25519.PublicKey) (*agent.Recovered, error) {
-	out, err := c.Run(ctx, agentBin+" recover-admin --data "+dataDir+" --key "+base64.StdEncoding.EncodeToString(pub), nil)
+// ErrAgentTooOld means the node's agent has no "reroot" command.
+var ErrAgentTooOld = errors.New("the kvn agent on this server is too old for root recovery (no \"reroot\" command)")
+
+// Reroot runs "kvn-agent reroot" on the node: the node replaces its root
+// key and records with req, keeping its own keys, devices and counters.
+func Reroot(ctx context.Context, c runner, req agentapi.RerootRequest) (*agentapi.Rerooted, error) {
+	in, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	out, err := c.Run(ctx, agentBin+" reroot --data "+dataDir+" --unit "+agentUnit, bytes.NewReader(in))
 	var ee *sshx.ExitError
 	if errors.As(err, &ee) {
 		msg := lastLine(ee.Stderr)
 		switch ee.Status {
-		case 5:
-			return nil, fmt.Errorf("%w (%s)", model.ErrRootRecoveryDisabled, msg)
+		case 2:
+			return nil, ErrAgentTooOld
 		case 3:
 			return nil, fmt.Errorf("the kvn agent on this server is not initialized: %s", msg)
 		case 126, 127:
 			return nil, errors.New("no kvn agent installed on this server")
 		}
-		return nil, fmt.Errorf("kvn-agent recover-admin: %s", msg)
+		return nil, fmt.Errorf("kvn-agent reroot: %s", msg)
 	}
 	if err != nil {
 		return nil, err
 	}
-	var rec agent.Recovered
-	if err := json.Unmarshal([]byte(out), &rec); err != nil {
-		return nil, fmt.Errorf("parse kvn-agent recover-admin output: %w", err)
+	var res agentapi.Rerooted
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		return nil, fmt.Errorf("parse kvn-agent reroot output: %w", err)
 	}
-	return &rec, nil
+	return &res, nil
 }
 
 // RemoveOtherClusterKeys deletes every kvn cluster SSH key (comment

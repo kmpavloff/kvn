@@ -7,7 +7,7 @@ import (
 	"testing"
 )
 
-func genKey(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
+func genKey(t testing.TB) (ed25519.PublicKey, ed25519.PrivateKey) {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -91,38 +91,55 @@ func TestLastWriterWinsConverges(t *testing.T) {
 	}
 }
 
-func TestAdminDelegationOutOfOrder(t *testing.T) {
+// Only the root key grants admin keys; a granted key's records may arrive
+// before the grant within a batch.
+func TestAdminGrantOutOfOrder(t *testing.T) {
 	rootPub, rootPriv := genKey(t)
 	pub2, priv2 := genKey(t)
 	pub3, priv3 := genKey(t)
 
-	// root -> admin2 -> admin3 -> record, delivered in reverse order.
-	batch := []Record{
-		signed(priv3, "client", "c1", HLC{Wall: 30}, "alice", false),
-		adminRec(priv2, pub3, HLC{Wall: 20}, false),
-		adminRec(rootPriv, pub2, HLC{Wall: 10}, false),
-	}
+	rec2 := signed(priv2, "client", "c1", HLC{Wall: 30}, "alice", false)
+	grant2 := adminRec(rootPriv, pub2, HLC{Wall: 10}, false)
 	rep := NewReplica(rootPub)
-	applied, errs := rep.ApplyAll(batch)
-	if applied != 3 || len(errs) != 0 {
+	if _, err := rep.Apply(rec2); !errors.Is(err, ErrUnknownAuthor) {
+		t.Fatalf("record before its grant: %v", err)
+	}
+	applied, errs := rep.ApplyAll([]Record{rec2, grant2})
+	if applied != 2 || len(errs) != 0 {
 		t.Fatalf("applied=%d errs=%v", applied, errs)
 	}
 
-	// A self-issued admin record from an unknown key is rejected.
-	pubX, privX := genKey(t)
-	applied, errs = rep.ApplyAll([]Record{adminRec(privX, pubX, HLC{Wall: 40}, false)})
-	if applied != 0 || len(errs) != 1 || !errors.Is(errs[0], ErrUnknownAuthor) {
-		t.Fatalf("self-issued admin: applied=%d errs=%v", applied, errs)
+	// An admin cannot grant another key, and that key's records are refused.
+	byAdmin := adminRec(priv2, pub3, HLC{Wall: 20}, false)
+	applied, errs = rep.ApplyAll([]Record{signed(priv3, "client", "c3", HLC{Wall: 40}, "x", false), byAdmin})
+	if applied != 0 || len(errs) != 2 || !errors.Is(errs[0], ErrBadAdmin) || !errors.Is(errs[1], ErrUnknownAuthor) {
+		t.Fatalf("grant by admin: applied=%d errs=%v", applied, errs)
 	}
-
-	// An admin record whose ID does not match its key is rejected.
-	bad := Record{Kind: KindAdmin, ID: "deadbeef", Version: HLC{Wall: 50}, Payload: pubX}
+	// Nor revoke one.
+	if _, err := rep.Apply(adminRec(priv2, pub2, HLC{Wall: 50}, true)); !errors.Is(err, ErrBadAdmin) {
+		t.Fatalf("revocation by admin: %v", err)
+	}
+	// A self-issued admin record is rejected.
+	if _, err := rep.Apply(adminRec(priv3, pub3, HLC{Wall: 40}, false)); !errors.Is(err, ErrBadAdmin) {
+		t.Fatalf("self-issued admin: %v", err)
+	}
+	// An admin record whose ID does not match its key, or that names the
+	// root key, is rejected.
+	bad := Record{Kind: KindAdmin, ID: "deadbeef", Version: HLC{Wall: 50}, Payload: pub3}
 	bad.Sign(rootPriv)
 	if _, err := rep.Apply(bad); !errors.Is(err, ErrBadAdmin) {
 		t.Fatalf("mismatched admin record: got %v", err)
 	}
+	if _, err := rep.Apply(adminRec(rootPriv, rootPub, HLC{Wall: 60}, false)); !errors.Is(err, ErrBadAdmin) {
+		t.Fatalf("grant of the root key: got %v", err)
+	}
+	if !rep.Granted(KeyIDOf(pub2)) || rep.Granted(KeyIDOf(pub3)) || !rep.Granted(KeyIDOf(rootPub)) {
+		t.Fatal("wrong grants")
+	}
 }
 
+// Nothing a revoked admin signed is in effect, whatever its version, and a
+// revocation beats any grant of the key.
 func TestRevokedAdmin(t *testing.T) {
 	rootPub, rootPriv := genKey(t)
 	pub2, priv2 := genKey(t)
@@ -130,21 +147,40 @@ func TestRevokedAdmin(t *testing.T) {
 	after := signed(priv2, "client", "c2", HLC{Wall: 25}, "after", false)
 	grant := adminRec(rootPriv, pub2, HLC{Wall: 10}, false)
 	revoke := adminRec(rootPriv, pub2, HLC{Wall: 20}, true)
+	regrant := adminRec(rootPriv, pub2, HLC{Wall: 30}, false)
 
-	// A replica that only ever sees the revocation must still accept the
-	// admin's earlier records and reject later ones.
 	rep := NewReplica(rootPub)
-	applied, errs := rep.ApplyAll([]Record{after, before, revoke})
-	if applied != 2 || len(errs) != 1 || !errors.Is(errs[0], ErrRevoked) {
-		t.Fatalf("applied=%d errs=%v", applied, errs)
+	// The key is revoked in the same batch: its records are refused.
+	_, errs := rep.ApplyAll([]Record{after, before, grant, revoke})
+	if len(errs) != 2 {
+		t.Fatalf("errs=%v", errs)
 	}
-	if _, ok := rep.Get("client", "c1"); !ok {
-		t.Fatal("pre-revocation record rejected")
+	for _, err := range errs {
+		if !errors.Is(err, ErrRevoked) {
+			t.Fatalf("errs=%v", errs)
+		}
 	}
-	// The older grant must not resurrect the admin.
-	rep.Apply(grant)
-	if _, err := rep.Apply(after); !errors.Is(err, ErrRevoked) {
-		t.Fatalf("revoked admin resurrected: %v", err)
+	if got := rep.Records(); len(got) != 1 || !got[0].Deleted {
+		t.Fatalf("records = %s", dump(got))
+	}
+	// A replica that accepted the admin's records drops them on revocation.
+	old := NewReplica(rootPub)
+	old.ApplyAll([]Record{grant, before, after})
+	if len(old.Records()) != 3 {
+		t.Fatalf("records = %s", dump(old.Records()))
+	}
+	if n, err := old.Apply(revoke); !n || err != nil {
+		t.Fatalf("revoke: %v %v", n, err)
+	}
+	sameState(t, "after revocation", rep, old)
+	// A newer grant does not resurrect the admin.
+	for _, r := range []*Replica{rep, old} {
+		if _, err := r.Apply(regrant); !errors.Is(err, ErrRevoked) {
+			t.Fatalf("re-grant: %v", err)
+		}
+		if _, err := r.Apply(after); !errors.Is(err, ErrRevoked) {
+			t.Fatalf("revoked admin resurrected: %v", err)
+		}
 	}
 }
 
@@ -176,6 +212,26 @@ func TestDigestSync(t *testing.T) {
 	if len(b.List("client")) != 2 || len(b.List(KindAdmin)) != 1 {
 		t.Fatal("b is missing records")
 	}
+}
+
+// Two different records with the same version and author (a signer
+// reusing a version) are told apart by the stamp, so replicas converge.
+func TestSameVersionDifferentContent(t *testing.T) {
+	rootPub, rootPriv := genKey(t)
+	x := signed(rootPriv, "client", "c1", HLC{Wall: 7}, "x", false)
+	y := signed(rootPriv, "client", "c1", HLC{Wall: 7}, "y", false)
+	a, b := NewReplica(rootPub), NewReplica(rootPub)
+	a.Apply(x)
+	b.Apply(y)
+	if a.Digest()["client/c1"] == b.Digest()["client/c1"] {
+		t.Fatal("stamps of different records are equal")
+	}
+	syncAll(t, []*Replica{a, b})
+	sameState(t, "after sync", a, b)
+	c := NewReplica(rootPub)
+	c.Apply(y)
+	c.Apply(x)
+	sameState(t, "other order", a, c)
 }
 
 func TestUsageMerge(t *testing.T) {

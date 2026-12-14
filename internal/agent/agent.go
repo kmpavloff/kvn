@@ -39,6 +39,11 @@ type Options struct {
 	// group xray runs as); the file is then 0640, otherwise 0600.
 	XrayConfigGID int
 	XrayAPIAddr   string
+	// ClientAPIAddr and EnrollAPIAddr are the loopback listeners of the
+	// client API for devices and for the enrollment user; the xray config
+	// routes the service name to them (empty: not routed).
+	ClientAPIAddr string
+	EnrollAPIAddr string
 	AgentVersion  string
 	PollInterval  time.Duration    // default 10s
 	Now           func() time.Time // default time.Now
@@ -57,6 +62,8 @@ type Agent struct {
 	kick  chan struct{}
 
 	applyMu sync.Mutex // serializes Apply (device limit check + apply)
+
+	cs clientState // client API (client.go)
 
 	mu            sync.Mutex // serializes poll/reconcile and guards the fields below
 	meter         *meter
@@ -105,16 +112,20 @@ func New(opt Options) (*Agent, error) {
 
 		lastActive: map[string]time.Time{},
 	}
-	a.rep.Voucher = model.Recovery{}
 	recs, err := opt.Store.LoadRecords()
 	if err != nil {
 		return nil, fmt.Errorf("agent: load records: %w", err)
 	}
 	if _, errs := a.rep.ApplyAll(recs); len(errs) > 0 {
 		// A stored record that no longer verifies means the database was
-		// tampered with or corrupted; keep running on the valid ones.
+		// tampered with or written by an agent with other trust rules (M1
+		// accepted admins vouched for by a node); drop it and keep running
+		// on the valid ones.
 		for _, e := range errs {
 			opt.Log.Warn("stored record rejected", "err", e)
+		}
+		if err := opt.Store.ReplaceRecords(a.rep.Records(), nil); err != nil {
+			return nil, fmt.Errorf("agent: drop rejected records: %w", err)
 		}
 	}
 	usage, err := opt.Store.LoadUsage()
@@ -133,6 +144,9 @@ func New(opt Options) (*Agent, error) {
 		startWall, _ = strconv.ParseInt(string(v), 10, 64)
 	}
 	a.meter = newMeter(baselines, startWall)
+	if err := a.loadEnrollments(); err != nil {
+		return nil, fmt.Errorf("agent: load enrollments: %w", err)
+	}
 	return a, nil
 }
 
@@ -214,7 +228,8 @@ func (a *Agent) poll(ctx context.Context) error {
 	nodeID := a.id.NodeID()
 	touched := map[state.UsageKey]bool{}
 	for email, d := range deltas {
-		if !model.ValidID(email) {
+		// The enrollment user is no device: nothing to account.
+		if !model.ValidID(email) || email == model.EnrollmentUserID {
 			continue
 		}
 		a.lastActive[email] = now
@@ -255,7 +270,7 @@ func (a *Agent) desired() (xray.ServerConfig, map[string]policy.Decision) {
 		a.opt.Log.Debug("undecodable record", "err", e)
 	}
 	decisions := policy.Evaluate(view, a.usage, a.opt.Now())
-	cfg := xray.ServerConfig{APIAddr: a.opt.XrayAPIAddr}
+	cfg := xray.ServerConfig{APIAddr: a.opt.XrayAPIAddr, ClientAPIAddr: a.opt.ClientAPIAddr, EnrollAPIAddr: a.opt.EnrollAPIAddr}
 	self := view.Nodes[a.id.NodeID()]
 	if self == nil || self.VLESS == nil {
 		return cfg, decisions
@@ -275,6 +290,11 @@ func (a *Agent) desired() (xray.ServerConfig, map[string]policy.Decision) {
 		if d.Allowed {
 			in.Users = append(in.Users, xray.User{Email: id, UUID: view.Devices[id].VLESSUUID})
 		}
+	}
+	// The enrollment user reaches only the enrollment listener (xray
+	// routing, see xray.Render).
+	if c := view.Cluster; c != nil && c.Enrollment != nil {
+		in.Users = append(in.Users, xray.User{Email: model.EnrollmentUserID, UUID: c.Enrollment.VLESSUUID})
 	}
 	cfg.Inbound = in
 	return cfg, decisions
@@ -508,6 +528,9 @@ var ErrDeviceLimit = errors.New("device limit reached or client unknown")
 // Apply verifies and applies signed records, persists them and triggers a
 // reconcile. A record that fails signature verification, payload
 // validation or the device limit is rejected; the others are applied.
+// Records of an admin the batch revokes are dropped, and the reconcile
+// removes them from xray, cutting their connections like any loss of
+// access.
 func (a *Agent) Apply(recs []state.Record) agentapi.ApplyResponse {
 	a.applyMu.Lock()
 	defer a.applyMu.Unlock()
@@ -557,21 +580,9 @@ func (a *Agent) Apply(recs []state.Record) agentapi.ApplyResponse {
 			resp.Applied++
 		}
 	}
-	// Persist the replica's current version of every key in the batch;
-	// this also repairs a previous persist failure on retry.
-	var save []state.Record
-	seen := map[string]bool{}
-	for _, r := range recs {
-		k := r.Kind + "/" + r.ID
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		if cur, ok := a.rep.Get(r.Kind, r.ID); ok {
-			save = append(save, cur)
-		}
-	}
-	if err := a.opt.Store.SaveRecords(save); err != nil {
+	// Persist every record: records a revocation dropped leave the
+	// database. This also repairs a previous persist failure on retry.
+	if err := a.opt.Store.ReplaceRecords(a.rep.Records(), nil); err != nil {
 		a.opt.Log.Error("persist records", "err", err)
 		resp.Rejected = append(resp.Rejected, agentapi.Rejection{Error: "persist: " + err.Error()})
 	}
@@ -588,7 +599,12 @@ func (a *Agent) Status() agentapi.StatusResponse {
 	out := agentapi.StatusResponse{Devices: map[string]agentapi.DeviceStatus{}}
 	for id, d := range a.decisions {
 		_, loaded := a.loaded[id]
-		out.Devices[id] = agentapi.DeviceStatus{Allowed: d.Allowed, Reason: d.Reason, Loaded: loaded}
+		ds := agentapi.DeviceStatus{Allowed: d.Allowed, Reason: d.Reason, Loaded: loaded}
+		if e, ok := a.enrollment(id); ok {
+			t := e.EnrolledAt
+			ds.EnrolledAt = &t
+		}
+		out.Devices[id] = ds
 	}
 	return out
 }
@@ -607,6 +623,7 @@ func (a *Agent) Info() (agentapi.Info, error) {
 		NodeKey:          pub.NodeKey,
 		RealityPublicKey: pub.RealityPublicKey,
 		ClusterID:        pub.ClusterID,
+		RootKey:          pub.RootKey,
 		AgentVersion:     a.opt.AgentVersion,
 		XrayVersion:      xv,
 	}, nil

@@ -3,8 +3,6 @@ package provision
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"errors"
 	"io"
 	"os"
@@ -13,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"kvn/internal/model"
+	"kvn/internal/agent"
 	"kvn/internal/sshx"
 )
 
@@ -81,18 +79,25 @@ func TestRemoveOtherClusterKeys(t *testing.T) {
 	}
 }
 
-func TestRecoverAdminExitCodes(t *testing.T) {
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
-	for status, want := range map[int]string{5: model.ErrRootRecoveryDisabled.Error(), 3: "not initialized", 127: "no kvn agent installed"} {
+func TestRerootCommand(t *testing.T) {
+	for status, want := range map[int]string{2: "too old", 3: "not initialized", 127: "no kvn agent installed", 1: "something"} {
 		f := &fakeRunner{answer: func(cmd, _ string) (string, error) {
 			return "", &sshx.ExitError{Cmd: cmd, Status: status, Stderr: "kvn-agent: something\n"}
 		}}
-		_, err := RecoverAdmin(context.Background(), f, pub)
+		_, err := Reroot(context.Background(), f, agent.RerootRequest{})
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("exit %d: %v", status, err)
 		}
-		if status == 5 && !errors.Is(err, model.ErrRootRecoveryDisabled) {
-			t.Errorf("exit 5 not ErrRootRecoveryDisabled: %v", err)
-		}
+	}
+	// The request goes on stdin, not into the command.
+	f := &fakeRunner{answer: func(cmd, stdin string) (string, error) {
+		return `{"old_cluster_id":"a","cluster_id":"b","node_id":"n","backup":"/x","records":3}`, nil
+	}}
+	res, err := Reroot(context.Background(), f, agent.RerootRequest{RootKey: []byte{1, 2}})
+	if err != nil || res.ClusterID != "b" || res.Records != 3 {
+		t.Fatalf("reroot: %+v %v", res, err)
+	}
+	if !strings.Contains(f.cmds[0], " reroot ") || strings.Contains(f.cmds[0], "root_key") || !strings.Contains(f.stdins[0], `"root_key":"AQI="`) {
+		t.Fatalf("command %q stdin %q", f.cmds[0], f.stdins[0])
 	}
 }

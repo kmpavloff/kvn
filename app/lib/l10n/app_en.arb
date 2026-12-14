@@ -1,0 +1,479 @@
+{
+  "@@locale": "en",
+  "appTitle": "kvn",
+  "unitB": "B",
+  "unitKB": "KB",
+  "unitMB": "MB",
+  "unitGB": "GB",
+  "unitTB": "TB",
+  "durationDays": "{count, plural, =1{1 day} other{{count} days}}",
+  "@durationDays": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "durationHours": "{count, plural, =1{1 hour} other{{count} hours}}",
+  "@durationHours": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "durationMinutes": "{count, plural, =1{1 minute} other{{count} minutes}}",
+  "@durationMinutes": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "devicesCount": "{count, plural, =0{no devices} =1{1 device} other{{count} devices}}",
+  "@devicesCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "cancel": "Cancel",
+  "cancelling": "Stopping…",
+  "close": "Close",
+  "done": "Done",
+  "retry": "Try again",
+  "refresh": "Refresh",
+  "save": "Save",
+  "saved": "Saved",
+  "copy": "Copy",
+  "copied": "Copied",
+  "share": "Share",
+  "remove": "Remove",
+  "details": "Details",
+  "continueAction": "Continue",
+  "somethingWentWrong": "Something went wrong",
+  "fieldRequired": "Required",
+  "fieldPort": "A number from 1 to 65535",
+  "showPassword": "Show password",
+  "hidePassword": "Hide password",
+  "noExpiry": "No end date",
+  "noLimit": "No limit",
+  "bootFailedTitle": "The app could not start",
+  "navConnection": "Connection",
+  "navClients": "People",
+  "navServers": "Servers",
+  "navSettings": "Settings",
+  "welcomeTitle": "Welcome to {name}",
+  "@welcomeTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "welcomeTitleNoName": "Welcome",
+  "welcomeText": "A private VPN for family and friends, on a server of your own.",
+  "welcomeHaveInvite": "I have an invite",
+  "welcomeHaveInviteText": "A link or a QR code from the person who set up the VPN",
+  "welcomeSetup": "Set up my own server",
+  "welcomeSetupText": "You need a rented server (VPS) and its password",
+  "inviteTitle": "Invite",
+  "inviteIntro": "Paste the invite link you received, open a file with it, or use its QR code.",
+  "inviteLinkLabel": "Invite link",
+  "invitePaste": "Paste",
+  "inviteOpenFile": "Open file",
+  "inviteScanQr": "Scan QR code",
+  "inviteScanPrompt": "Point the camera at the invite QR code",
+  "inviteClipboardEmpty": "There is no invite link in the clipboard",
+  "inviteNoQrInImage": "No QR code found in this picture",
+  "inviteNoLinkInFile": "There is no invite link in this file",
+  "inviteNoLinkInQr": "This QR code is not a kvn invite",
+  "inviteFileTooLarge": "The file is too large for an invite",
+  "inviteConfirmTitle": "Connect this device?",
+  "inviteConfirmText": "The invite is for one device. After you accept it, the link stops working for anyone else.",
+  "inviteServers": "Server",
+  "inviteValidUntil": "Valid until",
+  "inviteExpiredAt": "Expired",
+  "inviteAccept": "Connect this device",
+  "inviteAccepting": "Registering the device on the server. This can take up to half a minute…",
+  "inviteOtherLink": "Use another link",
+  "inviteAccepted": "Done: this device is connected",
+  "accessActive": "Access is on",
+  "accessActiveText": "Your access to the VPN works.",
+  "accessBlocked": "No access",
+  "connectTitle": "Connect",
+  "testMode": "Test mode",
+  "testModeText": "The full VPN arrives in the next version. For now the app can run a local proxy on this device to check that the connection works.",
+  "proxyStart": "Start test proxy",
+  "proxyStop": "Stop proxy",
+  "proxyFailed": "The proxy could not start.",
+  "vpnText": "All traffic of this device will go through the server. The first time, Android asks you to allow the VPN.",
+  "vpnOnText": "The VPN is on: all traffic of this device goes through the server.",
+  "vpnConnect": "Connect",
+  "vpnDisconnect": "Disconnect",
+  "vpnFailed": "The VPN could not start.",
+  "vpnStoppedAccess": "The VPN was turned off: there is no access (the reason is above).",
+  "vpnStoppedRevoked": "Android turned the VPN off: another VPN app took over, or the permission was withdrawn.",
+  "vpnStopped": "The VPN was turned off.",
+  "trafficSinceStart": "Traffic since start",
+  "trafficOfQuota": "{used} of {quota}",
+  "@trafficOfQuota": {
+    "placeholders": {
+      "used": {
+        "type": "String"
+      },
+      "quota": {
+        "type": "String"
+      }
+    }
+  },
+  "trafficUsed": "{used} used",
+  "@trafficUsed": {
+    "placeholders": {
+      "used": {
+        "type": "String"
+      }
+    }
+  },
+  "trafficPeriod": "in {period}",
+  "@trafficPeriod": {
+    "placeholders": {
+      "period": {
+        "type": "String"
+      }
+    }
+  },
+  "trafficThisMonth": "{amount} this month",
+  "@trafficThisMonth": {
+    "placeholders": {
+      "amount": {
+        "type": "String"
+      }
+    }
+  },
+  "labelServers": "Servers",
+  "labelPerson": "Person",
+  "labelDevice": "Device",
+  "labelValidUntil": "Access until",
+  "labelUpdated": "Updated",
+  "reasonClientPaused": "The administrator has paused your access for now.",
+  "reasonClientRevoked": "The administrator has turned your access off.",
+  "reasonDeviceRevoked": "This device has been removed by the administrator.",
+  "reasonExpired": "Your access period has ended. Ask the administrator to extend it.",
+  "reasonQuotaExceeded": "The traffic limit for this month is used up. Access returns next month or when the administrator raises the limit.",
+  "reasonDeviceLimit": "There are more devices than allowed. Ask the administrator.",
+  "reasonSetupIncomplete": "The administrator has not finished setting up your access.",
+  "reasonUnknown": "Access is not available. Ask the administrator.",
+  "setupTitle": "Your own server",
+  "setupIntroTitle": "Name your network",
+  "setupIntro": "The app will become the administrator: it sets up servers, adds people and gives them invites. Keep this device: the administrator keys live only here.",
+  "setupNeedTitle": "What you need",
+  "setupNeedText": "A rented server (VPS) with Debian 12 or Ubuntu 22.04 or newer, its address and the root password (or an SSH key). The app installs everything itself in a few minutes.",
+  "clusterNameLabel": "Network name",
+  "clusterNameDefault": "Family",
+  "clusterNameHelp": "People see it in the app; you can use any name",
+  "clusterId": "Network ID",
+  "clusterRole": "This device",
+  "clusterRoleRoot": "Main administrator",
+  "clusterRoleAdmin": "Administrator",
+  "serversEmptyTitle": "No servers yet",
+  "serversEmptyText": "The VPN runs on your own server. Add one: the app connects to it and installs everything.",
+  "serverAddTitle": "Add server",
+  "serverAddIntro": "Enter the server address and how to log in. The password is used only for this setup and is not saved.",
+  "serverHost": "Server address (IP or name)",
+  "serverUser": "User",
+  "serverUserHelp": "root or a user with sudo",
+  "serverSshPort": "SSH port",
+  "serverAuthPassword": "Password",
+  "serverAuthKey": "SSH key",
+  "serverPassword": "Password",
+  "serverPasswordHelp": "From your hosting provider. Leave empty only when re-running setup on a server that already has this network.",
+  "serverKey": "Private key",
+  "serverKeyHelp": "An OpenSSH private key without a passphrase. Used only for this setup.",
+  "serverKeyFromFile": "Open key file",
+  "serverAdvanced": "More settings",
+  "serverName": "Server name",
+  "serverNameHelp": "Defaults to the address",
+  "serverAddress": "Address for devices",
+  "serverAddressHelp": "How devices reach the server, if it differs from the address above",
+  "serverVlessPort": "VPN port",
+  "serverSni": "Disguise site",
+  "serverHostKey": "Server key fingerprint",
+  "serverHostKeyHelp": "If your hosting shows the SSH key fingerprint, paste it to check it. Otherwise the key is trusted on first connection.",
+  "serverSkipUpgrade": "Skip system update",
+  "serverSkipUpgradeHelp": "Faster, but the server stays on old packages",
+  "serverAddStart": "Set up server",
+  "serverAddRunning": "Setting up the server",
+  "serverAddRunningText": "This takes a few minutes. Keep the app open.",
+  "serverAddCancelTitle": "Stop the setup?",
+  "serverAddCancelText": "The server stays half set up. You can start the setup again later; it continues where it stopped.",
+  "serverAddCancelAction": "Stop",
+  "serverAddRetry": "Change and retry",
+  "serverAddDone": "The server is ready",
+  "serverAddDoneExisting": "The server is ready (the existing setup was kept)",
+  "serverAddDoneNext": "Now add people and give them invites.",
+  "serverSystem": "System",
+  "serverHostKeyTrusted": "Server key accepted on first connection",
+  "serverHostKeyTrustedText": "The app will refuse to connect if this key changes.",
+  "downloading": "Downloading {asset}: {done}",
+  "@downloading": {
+    "placeholders": {
+      "asset": {
+        "type": "String"
+      },
+      "done": {
+        "type": "String"
+      }
+    }
+  },
+  "serverStatus": "Status",
+  "serverSsh": "SSH",
+  "serverActive": "Working",
+  "serverRetiring": "Retiring",
+  "serverExcluded": "Excluded",
+  "serverMissingRecord": "Not set up",
+  "serverChecking": "Checking the server…",
+  "serverHealthy": "The server works",
+  "serverXrayDown": "The VPN service on the server is not running",
+  "serverUnreachable": "The server does not answer",
+  "serverAgentError": "The server answered with an error",
+  "serverUsers": "Devices on server",
+  "serverCpu": "CPU",
+  "serverMemory": "Memory",
+  "serverDisk": "Disk",
+  "serverUptime": "Running for",
+  "serverVersions": "Versions",
+  "serverRemove": "Remove server",
+  "serverRemoveTitle": "Remove {name}?",
+  "@serverRemoveTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "serverRemoveText": "Devices stop using this server. This cannot be undone.",
+  "serverRemoveUninstall": "Also uninstall kvn from the server",
+  "clientsEmptyTitle": "Nobody here yet",
+  "clientsEmptyText": "Add the first person — for example, yourself. Then add their devices and send the invites.",
+  "clientsNoServerTitle": "Add a server first",
+  "clientsNoServerText": "Invites need at least one working server.",
+  "clientAdd": "Add person",
+  "clientAddIntro": "A person can have several devices. Limits apply to all of them together.",
+  "clientName": "Name",
+  "clientNameHint": "Mom",
+  "clientNameRequired": "Enter a name",
+  "clientCreate": "Add",
+  "statusActive": "Active",
+  "statusPaused": "Paused",
+  "statusRevoked": "Turned off",
+  "clientPause": "Pause",
+  "clientResume": "Resume",
+  "clientRevoke": "Turn off for good",
+  "clientPauseTitle": "Pause access for {name}?",
+  "@clientPauseTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "clientPauseText": "All their devices lose access until you resume it.",
+  "clientRevokeTitle": "Turn off {name} for good?",
+  "@clientRevokeTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "clientRevokeText": "All their devices lose access. This cannot be undone; to give access again, add the person anew.",
+  "clientRevokedNote": "Access is turned off for good.",
+  "policyTitle": "Limits",
+  "policyEdit": "Change limits",
+  "policyQuota": "Traffic per month",
+  "policyQuotaHelp": "Empty: no limit",
+  "policyDevices": "Devices",
+  "policyDevicesHelp": "Most devices at once; empty: no limit",
+  "policyExpiry": "Access until",
+  "policyExpiryHelp": "After this date access stops",
+  "policyPickDate": "Choose date",
+  "devicesTitle": "Devices",
+  "devicesEmpty": "No devices yet. Add one to get an invite.",
+  "deviceAdd": "Add device",
+  "deviceAddFor": "New device for {name}",
+  "@deviceAddFor": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "deviceName": "Device name",
+  "deviceNameHint": "Phone",
+  "deviceKind": "What kind of device",
+  "deviceKindApp": "Phone or computer with this app",
+  "deviceKindAppText": "You get a one-time invite: a link and a QR code",
+  "deviceKindRouter": "Router",
+  "deviceKindRouterText": "A vless:// link for routers with Xray or sing-box",
+  "deviceKindOther": "Another VPN app",
+  "deviceKindOtherText": "A vless:// link for apps like v2rayNG, Hiddify, Streisand",
+  "inviteTtl": "Invite valid for",
+  "deviceCreateInvite": "Create invite",
+  "deviceCreateConfig": "Create link",
+  "deviceNewInvite": "New invite",
+  "deviceShowConfig": "Show link",
+  "deviceRevoke": "Remove device",
+  "deviceRevokeTitle": "Remove {name}?",
+  "@deviceRevokeTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "deviceRevokeText": "The device loses access at once. This cannot be undone.",
+  "deviceEnrolledAt": "connected {date}",
+  "@deviceEnrolledAt": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "deviceInvitedUntil": "invite valid until {date}",
+  "@deviceInvitedUntil": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "deviceInviteExpired": "invite expired",
+  "deviceTypeRouter": "router",
+  "deviceTypeOther": "other app",
+  "inviteReadyTitle": "Invite",
+  "inviteReadyText": "Invite for “{device}”. Show the QR code or send the link.",
+  "@inviteReadyText": {
+    "placeholders": {
+      "device": {
+        "type": "String"
+      }
+    }
+  },
+  "inviteOneTime": "One-time; valid until {date}.",
+  "@inviteOneTime": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "inviteShareSubject": "VPN invite",
+  "inviteShareText": "Install the kvn app and open this invite in it:\n{link}",
+  "@inviteShareText": {
+    "placeholders": {
+      "link": {
+        "type": "String"
+      }
+    }
+  },
+  "inviteHowTo": "On the other device: open the app, choose “I have an invite” and scan the code or paste the link. Only one device can use an invite.",
+  "staticTitle": "Link for {name}",
+  "@staticTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "staticSecretTitle": "This link is a password",
+  "staticSecretText": "Anyone with it can use the VPN as this device. Do not post it publicly.",
+  "staticNone": "No servers have this device yet.",
+  "settingsLanguage": "Language",
+  "languageSystem": "As in the system",
+  "settingsNetwork": "Your network",
+  "settingsMore": "More",
+  "settingsAbout": "About",
+  "settingsInviteText": "Use the VPN on this device too",
+  "settingsSetupText": "Become the administrator of your own network",
+  "xrayForServers": "Server software",
+  "xrayBundled": "Included in the app",
+  "xrayDownloaded": "Downloaded from GitHub when a server is added",
+  "diagnostics": "Diagnostics",
+  "diagnosticsText": "A report to send when something does not work",
+  "diagnosticsPrivacy": "This is everything the report contains. It has no passwords, keys or access links, but it has server addresses and the network name.",
+  "versionApp": "App",
+  "versionCore": "Core",
+  "versionXrayClient": "Xray (this device)",
+  "versionXrayServer": "Xray (servers)",
+  "versionSystem": "System",
+  "errUnexpected": "Unexpected error.",
+  "errBadRequest": "Some field is filled in incorrectly.",
+  "errNotFound": "Not found. It may have been removed already.",
+  "errAmbiguous": "Several items have this name.",
+  "errBusy": "This is already in progress.",
+  "errCancelled": "Stopped.",
+  "errTimeout": "The server took too long to answer.",
+  "errClosed": "The app is shutting down.",
+  "errFailed": "The action did not work.",
+  "errStorage": "The app cannot use its data folder.",
+  "errWrongStorageKey": "The app data was created with another key and cannot be opened. This happens after restoring the data from another device.",
+  "errStorageKeyUnavailable": "The system keychain did not give the app its key.",
+  "errNotInitialized": "Set up your network first.",
+  "errAlreadyInitialized": "This app already manages a network.",
+  "errClientRevoked": "This person is turned off for good.",
+  "errDeviceLimit": "This person already has as many devices as allowed. Raise the limit or remove a device.",
+  "errNoServers": "There is no working server yet: invites need one.",
+  "errServerUnreachable": "The server does not answer. Check that it is on.",
+  "errNotDelivered": "Saved, but no server got the change yet. It will be sent next time.",
+  "errRejected": "The server refused the change.",
+  "errDeviceEnrolled": "This device is already connected; a new invite is not needed.",
+  "errNotRoot": "Only the main administrator can do this.",
+  "errForeignCluster": "This server belongs to another kvn network. It was not changed.",
+  "errSshAuthFailed": "The server did not accept the user name, password or key.",
+  "errNoSudo": "This user cannot run administrator commands (sudo).",
+  "errHostKeyMismatch": "The server key does not match the expected one. If you did not reinstall the server, someone may be intercepting the connection.",
+  "errAgentBinaryMissing": "This build of the app lacks the server files.",
+  "errXrayUnavailable": "Could not get the VPN software for the server. Check the internet connection.",
+  "errNotEnrolled": "This device has not accepted an invite yet.",
+  "errAlreadyEnrolled": "This device is already connected.",
+  "errInviteInvalid": "This is not a valid invite link. Check that it was copied completely.",
+  "errInviteExpired": "The invite has expired. Ask for a new one.",
+  "errInviteUsed": "This invite has already been used. Ask for a new one.",
+  "errRateLimited": "Too many attempts. Wait ten minutes and try again.",
+  "errNodeRefused": "The server refused the request from this device.",
+  "errVpnRunning": "Already on.",
+  "errVpnStartFailed": "Could not turn the connection on.",
+  "errVpnPermissionDenied": "Android did not allow the VPN. Tap Connect again and allow it.",
+  "errVpnEstablishFailed": "Android did not create the VPN. Another VPN app may be on, or the permission was withdrawn.",
+  "errVpnUnavailable": "The system's VPN module is unavailable.",
+  "errAccessDenied": "Cannot connect: there is no access now (the reason is above).",
+  "stepConnect": "Connecting to the server",
+  "stepRootAccess": "Checking administrator rights",
+  "stepOs": "Checking the system",
+  "stepExisting": "Looking for a previous setup",
+  "stepPackages": "Installing packages",
+  "stepAutoUpgrades": "Automatic security updates",
+  "stepBbr": "Network speed-up (BBR)",
+  "stepSshKey": "Network access key",
+  "stepSshHarden": "Securing SSH",
+  "stepFirewall": "Firewall",
+  "stepFail2ban": "Protection from password guessing",
+  "stepXray": "VPN software",
+  "stepAgent": "kvn agent",
+  "stepUnits": "System services",
+  "stepInit": "Server keys",
+  "stepStart": "Starting services",
+  "stepRecords": "Network data",
+  "stepSelfCheck": "Final check",
+  "stepReroot": "Moving to the new key",
+  "blockPaused": "access paused",
+  "blockRevoked": "turned off",
+  "blockQuota": "traffic limit used up",
+  "blockExpired": "access period ended",
+  "blockDeviceLimit": "over the device limit",
+  "blockSetup": "setup not finished",
+  "blockUnknown": "no access"
+}

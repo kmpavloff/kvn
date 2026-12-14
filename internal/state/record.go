@@ -16,14 +16,10 @@ func KeyIDOf(pub ed25519.PublicKey) KeyID {
 	return KeyID(hex.EncodeToString(sum[:8]))
 }
 
-// KindAdmin is the record kind that delegates admin rights to a key.
-// Its ID is the KeyID of the delegated key and its payload is the raw public key.
-// A deleted admin record (revocation) keeps the payload, so records the admin
-// signed before revocation stay verifiable.
-//
-// A vouched admin record (root recovery, see Voucher) is signed by a key
-// that is not an admin; its payload is the raw public key followed by the
-// JSON of the admin-signed record that certifies the signing key.
+// KindAdmin is the record kind that grants admin rights to a key. Its ID
+// is the KeyID of the granted key and its payload is the raw public key.
+// Only the root key signs admin records. A deleted admin record
+// (revocation) keeps the payload; revocation is permanent.
 const KindAdmin = "admin"
 
 // Record is one configuration entity version, signed by an admin.
@@ -72,15 +68,4 @@ func (r *Record) Sign(priv ed25519.PrivateKey) {
 // Verify reports whether Sig is a valid signature by pub, and pub matches Author.
 func (r *Record) Verify(pub ed25519.PublicKey) bool {
 	return KeyIDOf(pub) == r.Author && ed25519.Verify(pub, r.signingBytes(), r.Sig)
-}
-
-// newerThan is the total order used for last-writer-wins.
-func (r *Record) newerThan(o *Record) bool {
-	if c := r.Version.Compare(o.Version); c != 0 {
-		return c > 0
-	}
-	if r.Author != o.Author {
-		return r.Author > o.Author
-	}
-	return bytes.Compare(r.Sig, o.Sig) > 0
 }

@@ -1,0 +1,159 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../state/app_controller.dart';
+import 'accept_invite.dart';
+import 'clients.dart';
+import 'common.dart';
+import 'connection.dart';
+import 'servers.dart';
+import 'settings.dart';
+import 'welcome.dart';
+
+final rootNavigatorKey = GlobalKey<NavigatorState>();
+
+/// Chooses the top screen from what this app is: nothing yet (welcome),
+/// a client (connection screen only), an admin (clients, servers) or
+/// both. A family member with an invite never sees admin screens.
+class Root extends StatefulWidget {
+  const Root({super.key});
+
+  @override
+  State<Root> createState() => _RootState();
+}
+
+class _RootState extends State<Root> {
+  @override
+  Widget build(BuildContext context) {
+    final app = AppScope.of(context);
+    if (app.pendingLink != null && app.phase == BootPhase.ready) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _openLink(app));
+    }
+    return switch (app.phase) {
+      BootPhase.starting => const _Splash(),
+      BootPhase.failed => _BootError(app: app),
+      BootPhase.ready when !app.isAdmin && !app.isClient => const WelcomeScreen(),
+      BootPhase.ready when !app.isAdmin => const ConnectionScreen(standalone: true),
+      BootPhase.ready => const HomeShell(),
+    };
+  }
+
+  void _openLink(AppController app) {
+    final link = app.consumeLink();
+    if (link == null) return;
+    rootNavigatorKey.currentState?.push(MaterialPageRoute<void>(builder: (_) => AcceptInviteScreen(initialLink: link)));
+  }
+}
+
+class _Splash extends StatelessWidget {
+  const _Splash();
+
+  @override
+  Widget build(BuildContext context) => const Scaffold(body: Center(child: CircularProgressIndicator()));
+}
+
+class _BootError extends StatelessWidget {
+  const _BootError({required this.app});
+
+  final AppController app;
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    body: Center(
+      child: ErrorPanel(title: context.l.bootFailedTitle, error: app.bootError!, onRetry: app.start),
+    ),
+  );
+}
+
+/// Admin (and possibly client) navigation: a bar on narrow windows, a
+/// rail on wide ones.
+class HomeShell extends StatefulWidget {
+  const HomeShell({super.key});
+
+  @override
+  State<HomeShell> createState() => _HomeShellState();
+}
+
+class _HomeShellState extends State<HomeShell> {
+  int _index = 0;
+  bool? _wasClient;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Just accepted an invite: show the connection.
+    final isClient = AppScope.of(context).isClient;
+    if (_wasClient == false && isClient) _index = 0;
+    _wasClient = isClient;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = context.l;
+    final app = AppScope.of(context);
+    final pages = <(Widget, NavigationDestination)>[
+      if (app.isClient)
+        (
+          const ConnectionScreen(),
+          NavigationDestination(
+            icon: const Icon(Icons.shield_outlined),
+            selectedIcon: const Icon(Icons.shield),
+            label: l.navConnection,
+          ),
+        ),
+      (
+        const ClientsScreen(),
+        NavigationDestination(
+          icon: const Icon(Icons.people_outline),
+          selectedIcon: const Icon(Icons.people),
+          label: l.navClients,
+        ),
+      ),
+      (
+        const ServersScreen(),
+        NavigationDestination(
+          icon: const Icon(Icons.dns_outlined),
+          selectedIcon: const Icon(Icons.dns),
+          label: l.navServers,
+        ),
+      ),
+      (
+        const SettingsScreen(),
+        NavigationDestination(
+          icon: const Icon(Icons.settings_outlined),
+          selectedIcon: const Icon(Icons.settings),
+          label: l.navSettings,
+        ),
+      ),
+    ];
+    final index = _index.clamp(0, pages.length - 1);
+    final body = IndexedStack(index: index, children: [for (final p in pages) p.$1]);
+    final wide = MediaQuery.sizeOf(context).width >= 720;
+    if (wide) {
+      return Scaffold(
+        body: Row(
+          children: [
+            NavigationRail(
+              selectedIndex: index,
+              labelType: NavigationRailLabelType.all,
+              onDestinationSelected: (i) => setState(() => _index = i),
+              destinations: [
+                for (final p in pages)
+                  NavigationRailDestination(icon: p.$2.icon, selectedIcon: p.$2.selectedIcon, label: Text(p.$2.label)),
+              ],
+            ),
+            const VerticalDivider(width: 1),
+            Expanded(child: body),
+          ],
+        ),
+      );
+    }
+    return Scaffold(
+      body: body,
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: index,
+        onDestinationSelected: (i) => setState(() => _index = i),
+        destinations: [for (final p in pages) p.$2],
+      ),
+    );
+  }
+}

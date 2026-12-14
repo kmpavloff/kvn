@@ -1,0 +1,246 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/widgets.dart';
+
+import '../core/kvn_core.dart';
+import '../core/transport.dart';
+import '../core/models.dart';
+import '../platform.dart';
+
+enum BootPhase { starting, ready, failed }
+
+/// Local proxy of the test mode: the connect button starts it on
+/// platforms without the system VPN module ([AppInfo.systemVpn]).
+const proxySocks = '127.0.0.1:10808';
+const proxyHttp = '127.0.0.1:10809';
+
+/// App-wide state: what the core says about this app (cluster, profile,
+/// VPN) plus the UI's own settings. Screens read it through [AppScope]
+/// and call the core directly for their own data; there is no cluster
+/// logic here.
+class AppController extends ChangeNotifier {
+  AppController({required this.core, required this.platform});
+
+  final KvnCore core;
+  final PlatformServices platform;
+
+  BootPhase phase = BootPhase.starting;
+  CoreException? bootError;
+  AppInfo? info;
+
+  /// The node's xray archives are inside the app (else downloaded).
+  bool xrayBundled = false;
+  ClusterState? cluster;
+
+  /// Null until an invite was accepted.
+  ProfileState? profile;
+  VpnState vpn = const VpnState();
+
+  /// Why the system VPN stopped by itself; cleared by the next connect.
+  VpnNotice? vpnNotice;
+
+  /// The connect button starts the system VPN (Android); else the test
+  /// proxy (macOS until its Network Extension exists).
+  bool get systemVpn => info?.systemVpn == true;
+
+  /// The UI language; null: follow the system.
+  final localeValue = ValueNotifier<Locale?>(null);
+  Locale? get locale => localeValue.value;
+
+  /// A kvn:// link from the system, waiting to be shown.
+  String? pendingLink;
+
+  StreamSubscription<CoreEvent>? _events;
+  StreamSubscription<void>? _links;
+  StreamSubscription<VpnNotice>? _notices;
+
+  bool get isAdmin => cluster?.initialized == true;
+  bool get isClient => profile != null;
+
+  /// The core's data directory (from the platform; for tests).
+  String baseDir = '';
+
+  /// Opens the core and loads the state. [dataDir]: see
+  /// [CoreTransport.open] (integration tests).
+  Future<void> start({String? dataDir}) async {
+    _events ??= core.events.listen(_onEvent);
+    _notices ??= platform.vpnNotices.listen((n) {
+      vpnNotice = n;
+      notifyListeners();
+    });
+    try {
+      info = await platform.appInfo();
+      localeValue.value = await _loadLocale();
+    } catch (_) {
+      // Settings are optional.
+    }
+    try {
+      final open = await core.open(dataDir: dataDir);
+      xrayBundled = open['xray_bundled'] == true;
+      baseDir = open['base_dir'] as String? ?? '';
+      cluster = ClusterState.fromJson(await core.call('cluster.state'));
+      await _loadProfile();
+      vpn = VpnState.fromJson(await core.call('vpn.state'));
+      phase = BootPhase.ready;
+      bootError = null;
+    } on CoreException catch (e) {
+      phase = BootPhase.failed;
+      bootError = e;
+    }
+    notifyListeners();
+    if (phase == BootPhase.ready) {
+      _links ??= platform.linkAvailable.listen((_) => _takeLink());
+      unawaited(_takeLink());
+    }
+  }
+
+  /// Makes the server setup files available to the core (Android copies
+  /// them out of the APK on first need).
+  Future<void> prepareAdminAssets() => core.prepareAdminAssets();
+
+  Future<void> reloadCluster() async {
+    cluster = ClusterState.fromJson(await core.call('cluster.state'));
+    notifyListeners();
+  }
+
+  Future<void> _loadProfile() async {
+    try {
+      profile = ProfileState.fromJson(await core.call('profile.state'));
+    } on CoreException catch (e) {
+      if (e.code != ErrorCode.notEnrolled) rethrow;
+      profile = null;
+    }
+  }
+
+  /// Asks the node for a fresh profile (status, traffic, quota).
+  Future<void> refreshProfile() async {
+    profile = ProfileState.fromJson(await core.call('profile.refresh'));
+    notifyListeners();
+  }
+
+  void setProfile(ProfileState p) {
+    profile = p;
+    notifyListeners();
+  }
+
+  Future<void> _takeLink() async {
+    try {
+      final link = await platform.takeLink();
+      if (link != null && link.isNotEmpty) {
+        pendingLink = link;
+        notifyListeners();
+      }
+    } catch (_) {
+      // No link support on this platform.
+    }
+  }
+
+  /// The UI took [pendingLink].
+  String? consumeLink() {
+    final l = pendingLink;
+    pendingLink = null;
+    return l;
+  }
+
+  /// The last events of the core (without traffic counters), for
+  /// diagnostics. The core puts no secrets into events.
+  final List<CoreEvent> recentEvents = [];
+  static const _maxRecent = 200;
+
+  void _onEvent(CoreEvent e) {
+    if (e.type != 'vpn.stats') {
+      if (recentEvents.length == _maxRecent) recentEvents.removeAt(0);
+      recentEvents.add(e);
+    }
+    switch (e.type) {
+      case 'profile.changed':
+        final st = e.data['state'];
+        if (st is Map) {
+          profile = ProfileState.fromJson(st.cast<String, dynamic>());
+          notifyListeners();
+        }
+      case 'vpn.state':
+        final state = e.data['state'] as String? ?? vpn.state;
+        vpn = vpn.copyWith(
+          state: state,
+          lastError: e.data['message'] as String? ?? '',
+          stats: state == 'starting' ? const VpnStats() : null,
+        );
+        notifyListeners();
+      case 'vpn.stats':
+        vpn = vpn.copyWith(stats: VpnStats.fromJson(e.data));
+        notifyListeners();
+    }
+  }
+
+  void setVpn(VpnState v) {
+    vpn = v;
+    notifyListeners();
+  }
+
+  /// Turns the connection on: the system VPN where it exists (the
+  /// platform asks for the permission), else the test proxy. Throws
+  /// [CoreException] (e.g. `vpn_permission_denied`, `access_denied`).
+  Future<void> connectVpn() async {
+    vpnNotice = null;
+    notifyListeners();
+    final Map<String, dynamic> r;
+    if (systemVpn) {
+      r = decodeEnvelope(await platform.vpnConnect()).result;
+    } else {
+      r = await core.call('vpn.start', {'mode': 'proxy', 'socks_listen': proxySocks, 'http_listen': proxyHttp});
+    }
+    setVpn(VpnState.fromJson(r));
+  }
+
+  Future<void> disconnectVpn() async {
+    final r = systemVpn ? decodeEnvelope(await platform.vpnDisconnect()).result : await core.call('vpn.stop');
+    setVpn(VpnState.fromJson(r));
+  }
+
+  // Settings of the UI itself: a small JSON file in the app's private
+  // directory (no secrets).
+  File? get _settingsFile {
+    final dir = info?.settingsDir ?? '';
+    return dir.isEmpty ? null : File('$dir/ui-settings.json');
+  }
+
+  Future<Locale?> _loadLocale() async {
+    final f = _settingsFile;
+    if (f == null || !await f.exists()) return null;
+    final j = jsonDecode(await f.readAsString());
+    final code = j is Map ? j['locale'] : null;
+    return code is String && code.isNotEmpty ? Locale(code) : null;
+  }
+
+  Future<void> setLocale(Locale? l) async {
+    localeValue.value = l;
+    notifyListeners();
+    final f = _settingsFile;
+    if (f == null) return;
+    await f.parent.create(recursive: true);
+    await f.writeAsString(jsonEncode({'locale': l?.languageCode}));
+  }
+
+  @override
+  void dispose() {
+    _events?.cancel();
+    _links?.cancel();
+    _notices?.cancel();
+    localeValue.dispose();
+    super.dispose();
+  }
+}
+
+/// Gives the widget tree the [AppController].
+class AppScope extends InheritedNotifier<AppController> {
+  const AppScope({super.key, required AppController controller, required super.child}) : super(notifier: controller);
+
+  static AppController of(BuildContext context) => context.dependOnInheritedWidgetOfExactType<AppScope>()!.notifier!;
+
+  /// Without listening (for callbacks).
+  static AppController read(BuildContext context) =>
+      (context.getElementForInheritedWidgetOfExactType<AppScope>()!.widget as AppScope).notifier!;
+}

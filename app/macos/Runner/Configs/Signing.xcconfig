@@ -1,0 +1,18 @@
+// Code signing. Default: ad-hoc ("Sign to Run Locally"), which builds on
+// any Mac but changes the app's identity with every build, so macOS asks
+// again for access to the keychain item of the storage key.
+//
+// With an Apple Development certificate, put into Signing.local.xcconfig
+// (gitignored, see Signing.local.xcconfig.example):
+//
+//   CODE_SIGN_IDENTITY = Apple Development
+//   DEVELOPMENT_TEAM = <your team ID>
+//
+// No provisioning profile is needed: the app uses only sandbox
+// entitlements (network, user-selected files).
+CODE_SIGN_STYLE = Manual
+CODE_SIGN_IDENTITY = -
+DEVELOPMENT_TEAM =
+PROVISIONING_PROFILE_SPECIFIER =
+
+#include? "Signing.local.xcconfig"

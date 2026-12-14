@@ -15,6 +15,8 @@ import (
 	"syscall"
 
 	"kvn/internal/admin"
+	"kvn/internal/adminops"
+	"kvn/internal/provision"
 	"kvn/internal/version"
 )
 
@@ -30,6 +32,11 @@ const usageText = `usage: kvn [--home DIR] <command> [args]
 The admin home (keys, known servers, local record copy) defaults to
 $KVN_HOME or the user config dir + /kvn.
 
+"server add" uploads xray-core to the server itself: the pinned release
+archive is taken from $KVN_XRAY_CACHE (a directory with the release zips),
+else from <home>/cache/xray/<version>/, else downloaded from GitHub into
+that cache. Servers never download it.
+
 commands:
   init [--name NAME]                       create the admin key and cluster
   server add --host HOST [--user USER] [flags]
@@ -42,29 +49,41 @@ commands:
   client set CLIENT [--quota ..] [--expires ..] [--max-devices ..]
   client list
   client pause|resume|revoke CLIENT
-  device add CLIENT [--name NAME] [--type app|router|third-party] [--qr]
-  device list [CLIENT]
+  device add CLIENT [--name NAME] [--type app|router|third-party] [--invite [--invite-ttl 72h]] [--qr]
+                                           add a device; prints its vless:// links, or with --invite a
+                                           one-time kvn:// link for the kvn app (no device credentials in it)
+  device invite DEVICE [--ttl 72h] [--qr]  new invite link for a device that has not enrolled yet
+  device list [CLIENT]                     devices with access state and app enrollment
   device link DEVICE [--qr]
   device revoke DEVICE
   usage [--period YYYY-MM] [--json]
   admin recover --host HOST [--user USER] [--identity FILE] [--password-stdin]
-                                           make this (empty) home an admin of an existing cluster
-                                           through root access to one of its servers (lost admin key)
-  admin list                               list admin keys and the root recovery setting
-  admin revoke KEY                         revoke an admin key (not the root key)
-  admin root-recovery enable|disable [--drop-recovered]
-                                           allow or forbid adding admin keys through root on a server
+                                           lost every admin key: move a server to a new root key made
+                                           in this (empty) home, through root access to the server;
+                                           the server becomes a new cluster, devices keep working
+  admin list                               list admin keys
+  admin revoke KEY [--discard]             revoke an admin key (needs the root key), re-signing what
+                                           it signed (--discard: drop it); the key cannot be granted again
   version`
 
-// env carries what every command needs.
+// env carries what every command needs. The work is done by package
+// adminops; commands parse arguments and print results.
 type env struct {
 	home *admin.Home
+	ops  *adminops.Admin
 	in   io.Reader
 	out  io.Writer // results (links, IDs, tables)
 	log  io.Writer // progress and diagnostics
 }
 
 func (e *env) logf(format string, a ...any) { fmt.Fprintf(e.log, format+"\n", a...) }
+
+// reporter prints what adminops reports on the log stream.
+type reporter struct{ e *env }
+
+func (r reporter) Log(msg string)                { r.e.logf("%s", msg) }
+func (r reporter) Step(ev provision.Event)       { printEvent(r.e, ev) }
+func (r reporter) Download(string, int64, int64) {} // reported as step progress messages
 
 // run is the testable entry point.
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -88,13 +107,14 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 			return 1
 		}
 	}
-	e := &env{home: &admin.Home{Dir: dir}, in: stdin, out: stdout, log: stderr}
-	err := dispatch(ctx, e, rest)
+	home := &admin.Home{Dir: dir}
+	e := &env{home: home, ops: adminops.New(home), in: stdin, out: stdout, log: stderr}
+	err := dispatch(adminops.WithReporter(ctx, reporter{e}), e, rest)
 	var ue usageError
 	switch {
 	case err == nil:
 		return 0
-	case errors.As(err, &ue):
+	case errors.As(err, &ue), adminops.CodeOf(err) == adminops.CodeBadRequest:
 		fmt.Fprintln(stderr, "kvn:", err)
 		return 2
 	default:
@@ -149,6 +169,8 @@ func dispatch(ctx context.Context, e *env, args []string) error {
 			return cmdDeviceList(ctx, e, rest[1:])
 		case "link":
 			return cmdDeviceLink(ctx, e, rest[1:])
+		case "invite":
+			return cmdDeviceInvite(ctx, e, rest[1:])
 		case "revoke":
 			return cmdDeviceRevoke(ctx, e, rest[1:])
 		}
@@ -162,8 +184,6 @@ func dispatch(ctx context.Context, e *env, args []string) error {
 			return cmdAdminList(ctx, e, rest[1:])
 		case "revoke":
 			return cmdAdminRevoke(ctx, e, rest[1:])
-		case "root-recovery":
-			return cmdAdminRootRecovery(ctx, e, rest[1:])
 		}
 	}
 	return usageError("unknown command: " + strings.Join(args, " ") + "\n" + usageText)
@@ -198,11 +218,11 @@ func cmdInit(e *env, args []string) error {
 	if _, err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	cfg, err := e.home.Init(*name)
+	cfg, err := e.ops.CreateCluster(context.Background(), *name)
 	if err != nil {
 		return err
 	}
-	e.logf("cluster %q created, id %s, home %s", cfg.ClusterName, cfg.ClusterID, e.home.Dir)
+	e.logf("cluster %q created, id %s, home %s", cfg.Name, cfg.ID, e.home.Dir)
 	e.logf("keep %s private: it holds the admin key", e.home.Dir)
 	return nil
 }

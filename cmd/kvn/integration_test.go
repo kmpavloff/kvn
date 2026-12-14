@@ -10,25 +10,34 @@
 // password, root password login refused) starting from a normal sudo user.
 //
 // TestIntegrationRecovery recovers a lost admin home through root access
-// to the node (docs/ARCHITECTURE.md 5.5).
+// to the node by moving it to a new root key (docs/ARCHITECTURE.md 5.5).
 //
-// Run with: go test -tags integration -run Integration -v -timeout 30m ./cmd/kvn
-// Needs Docker and Internet access (apt, GitHub release download, the
-// Reality camouflage site and the traffic target).
+// Run with: make integration (or make integration-clean).
+// Needs Docker and Internet access (apt mirrors, the Reality camouflage
+// site and the traffic target). The "VPS" containers resolve GitHub to
+// 127.0.0.1: the node must not need it, xray is uploaded from this
+// machine.
 //
-// Env: KVN_XRAY_BIN       local xray binary for the client (else downloaded, checksum-pinned)
+// By default ("fast" mode) the VPS image has the provisioner's apt packages
+// (provision.Packages) pre-installed, so repeated runs reuse the Docker
+// layer cache and the package step finds everything present.
 //
+// Env: KVN_IT_CLEAN=1     bare image: the provisioner installs the packages itself
+//
+//	KVN_XRAY_CACHE     directory with the pinned release zips (node and client
+//	                   archives; else they are downloaded once into the user
+//	                   cache dir, kvn/it-xray/<version>)
+//	KVN_XRAY_BIN       local xray binary for the client
 //	KVN_IT_BASE        base image (default debian:12; e.g. ubuntu:24.04)
-//	KVN_IT_SKIP_UPGRADE=1  skip apt-get upgrade during provisioning
+//	KVN_IT_SKIP_UPGRADE  1: skip apt-get upgrade during provisioning, 0: run it;
+//	                   default: skipped in fast mode, run with KVN_IT_CLEAN=1
 //	KVN_IT_KEEP=1      keep the container and image after the test
 package main
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -50,9 +59,14 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"kvn/internal/admin"
+	"kvn/internal/agentapi"
+	"kvn/internal/model"
+	"kvn/internal/provision"
 	"kvn/internal/sshx"
+	"kvn/internal/state"
 	"kvn/internal/version"
 	"kvn/internal/vless"
+	"kvn/internal/xraydist"
 )
 
 // Client-side xray archives (same pinned release as the server).
@@ -100,6 +114,40 @@ func randHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+// itClean reports whether the bare VPS image is used (KVN_IT_CLEAN=1).
+func itClean() bool { return os.Getenv("KVN_IT_CLEAN") == "1" }
+
+// githubHosts resolve to 127.0.0.1 inside the VPS containers.
+var githubHosts = []string{"github.com", "api.github.com", "codeload.github.com",
+	"objects.githubusercontent.com", "release-assets.githubusercontent.com", "raw.githubusercontent.com"}
+
+// xraySource finds pinned xray archives for the test: $KVN_XRAY_CACHE,
+// else a persistent cache in the user cache dir (downloaded once).
+func xraySource(t *testing.T) *xraydist.Source {
+	t.Helper()
+	base, err := os.UserCacheDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &xraydist.Source{Override: os.Getenv(xraydist.EnvOverride),
+		Cache: filepath.Join(base, "kvn", "it-xray", version.Xray)}
+}
+
+// nodeXray makes the CLI under test find the node's xray archive without
+// a download: KVN_XRAY_CACHE as given, or pointed at the test cache after
+// filling it.
+func nodeXray(t *testing.T, goarch string) {
+	t.Helper()
+	if os.Getenv(xraydist.EnvOverride) != "" {
+		return
+	}
+	src := xraySource(t)
+	if _, err := src.NodeBinary(context.Background(), goarch, func(m string) { t.Log(m) }); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(xraydist.EnvOverride, src.Cache)
+}
+
 func xrayClientBin(t *testing.T) string {
 	if p := os.Getenv("KVN_XRAY_BIN"); p != "" {
 		return p
@@ -108,39 +156,19 @@ func xrayClientBin(t *testing.T) string {
 	if !ok {
 		t.Skipf("no pinned xray client for %s/%s; set KVN_XRAY_BIN", runtime.GOOS, runtime.GOARCH)
 	}
-	resp, err := http.Get(version.XrayURL(asset.Name))
+	data, err := xraySource(t).Archive(context.Background(), asset, func(m string) { t.Log(m) })
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil || resp.StatusCode != 200 {
-		t.Fatalf("download xray: %v %s", err, resp.Status)
-	}
-	sum := sha256.Sum256(data)
-	if hex.EncodeToString(sum[:]) != asset.SHA256 {
-		t.Fatal("xray client archive checksum mismatch")
-	}
-	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	bin, err := xraydist.Extract(data, xraydist.BinaryName)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	for _, f := range zr.File {
-		if f.Name != "xray" {
-			continue
-		}
-		rc, _ := f.Open()
-		b, _ := io.ReadAll(rc)
-		rc.Close()
-		p := filepath.Join(dir, "xray")
-		if err := os.WriteFile(p, b, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		return p
+	p := filepath.Join(t.TempDir(), "xray")
+	if err := os.WriteFile(p, bin, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("xray not found in archive")
-	return ""
+	return p
 }
 
 func needDocker(t *testing.T) {
@@ -150,7 +178,8 @@ func needDocker(t *testing.T) {
 }
 
 // buildAgent builds kvn-agent for the Docker host's architecture into a
-// temp dir and returns the dir.
+// temp dir and returns the dir. It also makes the node's xray archive
+// available to the CLI (nodeXray).
 func buildAgent(t *testing.T) string {
 	t.Helper()
 	arch := strings.TrimSpace(mustSh(t, "", "docker", "info", "--format", "{{.Architecture}}"))
@@ -164,6 +193,7 @@ func buildAgent(t *testing.T) string {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build agent: %v\n%s", err, out)
 	}
+	nodeXray(t, goarch)
 	return agentDir
 }
 
@@ -173,9 +203,9 @@ type vps struct {
 	sshPort, vlessPort int
 }
 
-// startVPS builds test/vps with the given extra build args, starts it and
-// waits for sshd. The container and image are removed at cleanup unless
-// KVN_IT_KEEP=1.
+// startVPS builds test/vps with the given extra build args, starts it with
+// GitHub unreachable and waits for sshd. The container and image are
+// removed at cleanup unless KVN_IT_KEEP=1 (the build cache is kept).
 func startVPS(t *testing.T, buildArgs ...string) *vps {
 	t.Helper()
 	id := randHex(4)
@@ -186,21 +216,29 @@ func startVPS(t *testing.T, buildArgs ...string) *vps {
 	if base == "" {
 		base = "debian:12"
 	}
+	if !itClean() {
+		buildArgs = append(buildArgs, "PACKAGES="+strings.Join(provision.Packages, " "))
+	}
 	t.Logf("building VPS image from %s %v", base, buildArgs)
+	start := time.Now()
 	args := []string{"build", "-q", "--build-arg", "BASE=" + base}
 	for _, a := range buildArgs {
 		args = append(args, "--build-arg", a)
 	}
 	mustSh(t, "", "docker", append(args, "-t", image, "../../test/vps")...)
+	t.Logf("VPS image built in %s", time.Since(start).Round(time.Second))
 	if !keep {
 		t.Cleanup(func() { sh(t, "", "docker", "rmi", "-f", image) })
 	}
 	v := &vps{container: container, sshPort: freeTCPPort(t), vlessPort: freeTCPPort(t)}
-	mustSh(t, "", "docker", "run", "-d", "--name", container, "--hostname", "kvn-vps",
+	runArgs := []string{"run", "-d", "--name", container, "--hostname", "kvn-vps",
 		"--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock",
 		"-p", fmt.Sprintf("127.0.0.1:%d:22", v.sshPort),
-		"-p", fmt.Sprintf("127.0.0.1:%d:%d", v.vlessPort, v.vlessPort),
-		image)
+		"-p", fmt.Sprintf("127.0.0.1:%d:%d", v.vlessPort, v.vlessPort)}
+	for _, h := range githubHosts {
+		runArgs = append(runArgs, "--add-host", h+":127.0.0.1")
+	}
+	mustSh(t, "", "docker", append(runArgs, image)...)
 	if keep {
 		t.Logf("keeping container %s", container)
 	} else {
@@ -219,6 +257,11 @@ func startVPS(t *testing.T, buildArgs ...string) *vps {
 		}
 		time.Sleep(time.Second)
 	}
+	for _, h := range githubHosts {
+		if f := strings.Fields(mustSh(t, "", "docker", "exec", container, "getent", "ahosts", h)); len(f) == 0 || f[0] != "127.0.0.1" {
+			t.Fatalf("%s is not blocked in the VPS: %v", h, f)
+		}
+	}
 	return v
 }
 
@@ -228,7 +271,7 @@ func (v *vps) addr() string { return fmt.Sprintf("127.0.0.1:%d", v.sshPort) }
 func (v *vps) addArgs(agentDir string, extra ...string) []string {
 	args := []string{"server", "add", "--host", "127.0.0.1", "--port", strconv.Itoa(v.sshPort),
 		"--name", "vps1", "--vless-port", strconv.Itoa(v.vlessPort), "--agent-dir", agentDir, "--password-stdin"}
-	if os.Getenv("KVN_IT_SKIP_UPGRADE") == "1" {
+	if skip := os.Getenv("KVN_IT_SKIP_UPGRADE"); skip == "1" || skip == "" && !itClean() {
 		args = append(args, "--skip-upgrade")
 	}
 	return append(args, extra...)
@@ -283,20 +326,32 @@ func TestIntegration(t *testing.T) {
 	mustCLI("", "init", "--name", "it")
 	addArgs := v.addArgs(agentDir)
 	start := time.Now()
-	nodeID := strings.TrimSpace(mustCLI(password+"\n", addArgs...))
+	out, errOut, code := cli(password+"\n", addArgs...)
+	if code != 0 {
+		t.Fatal("first provisioning failed")
+	}
+	nodeID := strings.TrimSpace(out)
 	t.Logf("first provisioning took %s", time.Since(start).Round(time.Second))
+	// xray was uploaded from here (GitHub is blocked in the container).
+	if !strings.Contains(errOut, "[ok] Install xray-core "+version.Xray+": uploaded") ||
+		!strings.Contains(errOut, "sha256 verified on the node; Xray "+version.Xray+" ") {
+		t.Fatal("xray was not uploaded and verified")
+	}
 
 	// Password login must now be refused.
 	passwordLoginRefused(t, v, "root", password)
 
 	// Idempotence: run again, now key-only, with an empty password.
 	start = time.Now()
-	_, errOut, code := cli("\n", addArgs...)
+	_, errOut, code = cli("\n", addArgs...)
 	if code != 0 {
 		t.Fatal("second provisioning failed")
 	}
 	if !strings.Contains(errOut, "re-adopted") {
 		t.Fatal("second run did not detect the existing installation")
+	}
+	if !strings.Contains(errOut, "[--] Install xray-core "+version.Xray+": xray "+version.Xray+" already installed") {
+		t.Fatal("second run did not skip the xray upload")
 	}
 	t.Logf("second provisioning took %s", time.Since(start).Round(time.Second))
 	if out := mustCLI("", "server", "list"); !strings.Contains(out, nodeID) {
@@ -476,7 +531,7 @@ func TestIntegration(t *testing.T) {
 	}
 
 	// Some diagnostics for the report.
-	out, _ := sh(t, "", "docker", "exec", v.container, "sh", "-c",
+	out, _ = sh(t, "", "docker", "exec", v.container, "sh", "-c",
 		"sysctl net.ipv4.tcp_congestion_control net.core.default_qdisc; nft list table inet kvn | head -20; "+
 			"fail2ban-client status sshd | head -5; systemctl is-active kvn-agent kvn-xray kvn-firewall unattended-upgrades; "+
 			"ls -l /etc/kvn /var/lib/kvn; journalctl -u kvn-agent --no-pager | tail -n 15")
@@ -748,11 +803,29 @@ func TestIntegrationSudo(t *testing.T) {
 	}
 }
 
+// usageOf sums the usage of a device as reported through an admin home.
+func usageOf(t *testing.T, mustCLI func(stdin string, args ...string) string, deviceName string) uint64 {
+	t.Helper()
+	out := mustCLI("", "usage", "--json")
+	var rows []usageRow
+	if err := json.Unmarshal([]byte(out), &rows); err != nil {
+		t.Fatalf("usage json: %v\n%s", err, out)
+	}
+	var total uint64
+	for _, r := range rows {
+		if r.DeviceName == deviceName {
+			total += r.Up + r.Down
+		}
+	}
+	return total
+}
+
 // TestIntegrationRecovery: the admin loses the admin home (no backup) but
 // still has root on the node, through a key the hoster installed. A fresh
-// home is recovered through the node; the existing device keeps working,
-// the new admin's changes are accepted, the lost home's SSH key is gone,
-// and once root recovery is disabled a further recovery is refused.
+// home re-roots the node to a new root key (a new cluster): the same
+// device keeps passing traffic with its usage preserved, the old root key
+// is refused, the new home's changes are enforced and the lost home's SSH
+// key no longer logs in.
 func TestIntegrationRecovery(t *testing.T) {
 	needDocker(t)
 	agentDir := buildAgent(t)
@@ -773,8 +846,25 @@ func TestIntegrationRecovery(t *testing.T) {
 	}
 	socks, _ := startXrayClient(t, xrayClient, link)
 	waitAccess(t, socks, true, 60*time.Second, "device before recovery")
-	oldCfg, _ := (&admin.Home{Dir: home1}).Config()
-	oldSSH, _, err := (&admin.Home{Dir: home1}).ClusterSSH()
+	const target = "https://speed.cloudflare.com/__down?bytes=2000000"
+	if _, err := proxiedGet(socks, target); err != nil {
+		t.Fatalf("download before recovery: %v", err)
+	}
+	var before uint64
+	deadline := time.Now().Add(60 * time.Second)
+	for before = usageOf(t, mustCLI1, "laptop"); before < 2000000; before = usageOf(t, mustCLI1, "laptop") {
+		if time.Now().After(deadline) {
+			t.Fatalf("usage did not reach 2 MB: %d", before)
+		}
+		time.Sleep(5 * time.Second)
+	}
+	h1 := &admin.Home{Dir: home1}
+	oldCfg, _ := h1.Config()
+	oldRoot, err := h1.AdminKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSSH, _, err := h1.ClusterSSH()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -792,32 +882,73 @@ func TestIntegrationRecovery(t *testing.T) {
 	os.WriteFile(keyFile, keyPEM, 0o600)
 	mustSh(t, string(keyLine)+"\n", "docker", "exec", "-i", v.container, "sh", "-c", "cat >> /root/.ssh/authorized_keys")
 
-	recoverArgs := []string{"admin", "recover", "--host", "127.0.0.1", "--port", strconv.Itoa(v.sshPort), "--identity", keyFile}
 	home2 := t.TempDir()
 	cli2, mustCLI2 := newCLI(t, home2)
-	_, errOut, code := cli2("", recoverArgs...)
+	start := time.Now()
+	out, errOut, code := cli2("", "admin", "recover", "--host", "127.0.0.1", "--port", strconv.Itoa(v.sshPort), "--identity", keyFile)
 	if code != 0 {
 		t.Fatal("recovery failed")
 	}
+	t.Logf("recovery took %s", time.Since(start).Round(time.Second))
 	h2 := &admin.Home{Dir: home2}
 	cfg2, err := h2.Config()
-	if err != nil || cfg2.ClusterID != oldCfg.ClusterID || cfg2.ClusterName != "it" {
-		t.Fatalf("recovered config = %+v, %v", cfg2, err)
+	newID := strings.TrimSpace(out)
+	if err != nil || cfg2.ClusterID != newID || newID == oldCfg.ClusterID || cfg2.ClusterName != "it" {
+		t.Fatalf("recovered config = %+v, %v (old cluster %s)", cfg2, err, oldCfg.ClusterID)
 	}
-	if !strings.Contains(errOut, "Removed 1 old kvn cluster SSH key") {
-		t.Fatal("old cluster SSH key not reported removed")
+	for _, want := range []string{"Removed 1 old kvn cluster SSH key", "NEW cluster", "old cluster id: " + oldCfg.ClusterID, "root key " + oldCfg.ClusterID + " loses access"} {
+		if !strings.Contains(errOut, want) {
+			t.Fatalf("recover output lacks %q", want)
+		}
+	}
+	if out := mustSh(t, "", "docker", "exec", v.container, "sh", "-c", "ls /var/lib/kvn/"); !strings.Contains(out, "kvn.db.pre-reroot-") {
+		t.Fatalf("no database backup on the node:\n%s", out)
 	}
 	if out := mustCLI2("", "server", "list"); !strings.Contains(out, nodeID) || !strings.Contains(out, "vps1") {
 		t.Fatalf("server list:\n%s", out)
 	}
-	if out := mustCLI2("", "admin", "list"); !strings.Contains(out, "admin (root recovery)") || !strings.Contains(out, "this home") {
+	if out := mustCLI2("", "admin", "list"); !strings.Contains(out, newID+"  root") || !strings.Contains(out, "this home") || strings.Contains(out, oldCfg.ClusterID) {
 		t.Fatalf("admin list:\n%s", out)
 	}
 	if out := mustCLI2("", "device", "list"); !strings.Contains(out, "laptop") || !strings.Contains(out, "allowed") {
 		t.Fatalf("device list:\n%s", out)
 	}
-	// The existing device still works (nothing restarted for it).
-	waitAccess(t, socks, true, 10*time.Second, "device right after recovery")
+	// The same device, unchanged on the client side, passes traffic and
+	// keeps its usage.
+	waitAccess(t, socks, true, 60*time.Second, "device after recovery")
+	if after := usageOf(t, mustCLI2, "laptop"); after < before {
+		t.Fatalf("usage after recovery %d < %d before", after, before)
+	} else {
+		t.Logf("usage before recovery %d, after %d", before, after)
+	}
+	if _, err := proxiedGet(socks, target); err != nil {
+		t.Fatalf("download after recovery: %v", err)
+	}
+
+	// A record signed by the old root key is refused by the agent.
+	newSSH, _, err := h2.ClusterSSH()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := sshx.Dial(context.Background(), sshx.Target{Host: "127.0.0.1", Port: v.sshPort, User: "root"},
+		[]ssh.AuthMethod{ssh.PublicKeys(newSSH)}, ssh.InsecureIgnoreHostKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep2, err := h2.Replica()
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := rep2.List(model.KindClient)[0]
+	forged := state.Record{Kind: model.KindClient, ID: alice.ID, Version: state.HLC{Wall: time.Now().Add(time.Hour).UnixMilli()},
+		Payload: []byte(`{"name":"alice","status":"paused"}`)}
+	forged.Sign(oldRoot)
+	resp, err := agentapi.NewClient("", sc.DialContext).Apply(context.Background(), agentapi.ApplyRequest{Records: []state.Record{forged}})
+	sc.Close()
+	if err != nil || len(resp.Rejected) != 1 || !strings.Contains(resp.Rejected[0].Error, "not a granted admin") {
+		t.Fatalf("record by the old root key: %+v, %v", resp, err)
+	}
+	waitAccess(t, socks, true, 10*time.Second, "after a pause signed by the old root key")
 
 	// The lost home's SSH key no longer opens root; the hoster key does.
 	sshLogin := func(s ssh.Signer) error {
@@ -835,40 +966,13 @@ func TestIntegrationRecovery(t *testing.T) {
 		t.Fatal("recovery removed the admin's own key")
 	}
 
-	// The recovered admin manages the existing client.
+	// The new home manages the existing client, also after an agent restart.
 	mustCLI2("", "client", "pause", "alice")
-	waitAccess(t, socks, false, 30*time.Second, "after pause by the recovered admin")
-	mustCLI2("", "client", "resume", "alice")
-	waitAccess(t, socks, true, 30*time.Second, "after resume by the recovered admin")
-
-	// Disable root recovery; the recovered admin stays valid, also after
-	// the agent re-verifies everything on restart.
-	mustCLI2("", "admin", "root-recovery", "disable")
+	waitAccess(t, socks, false, 30*time.Second, "after pause by the new home")
 	mustSh(t, "", "docker", "exec", v.container, "systemctl", "restart", "kvn-agent.service")
 	time.Sleep(5 * time.Second)
-	if out := mustCLI2("", "admin", "list"); !strings.Contains(out, "root recovery: disabled") {
-		t.Fatalf("admin list:\n%s", out)
-	}
-	mustCLI2("", "client", "pause", "alice")
-	waitAccess(t, socks, false, 30*time.Second, "after pause with recovery disabled")
-
-	// A further recovery is refused and leaves no key behind.
-	home3 := t.TempDir()
-	cli3, _ := newCLI(t, home3)
-	_, errOut, code = cli3("", recoverArgs...)
-	if code == 0 || !strings.Contains(errOut, "root recovery is disabled") {
-		t.Fatalf("recovery with recovery disabled: code %d", code)
-	}
-	if (&admin.Home{Dir: home3}).Initialized() {
-		t.Fatal("refused recovery initialized the home")
-	}
-	keys := mustSh(t, "", "docker", "exec", v.container, "sh", "-c", "grep -c ' kvn-cluster-' /root/.ssh/authorized_keys")
-	if strings.TrimSpace(keys) != "1" {
-		t.Fatalf("kvn cluster keys on the server after a refused recovery: %s", keys)
-	}
-	// The recovered admin still works.
 	mustCLI2("", "client", "resume", "alice")
-	waitAccess(t, socks, true, 30*time.Second, "after resume with recovery disabled")
+	waitAccess(t, socks, true, 30*time.Second, "after resume by the new home")
 	if out, _ := sh(t, "", "docker", "exec", v.container, "sh", "-c", "journalctl -u kvn-agent --no-pager | grep -i rejected | tail -5"); strings.TrimSpace(out) != "" {
 		t.Logf("agent rejections:\n%s", indent(out))
 	}

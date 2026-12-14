@@ -19,20 +19,23 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
 	"kvn/internal/agent"
 	"kvn/internal/agentapi"
-	"kvn/internal/model"
-	"kvn/internal/state"
 	"kvn/internal/store"
 	"kvn/internal/version"
 	"kvn/internal/xray"
 )
 
 const defaultData = "/var/lib/kvn"
+
+// Default client API listeners (next to the admin API on 7070).
+const (
+	DefaultClientAPIAddr = "127.0.0.1:7071"
+	DefaultEnrollAPIAddr = "127.0.0.1:7072"
+)
 
 func main() {
 	if len(os.Args) < 2 {
@@ -46,8 +49,8 @@ func main() {
 		err = cmdIdentity(os.Args[2:])
 	case "run":
 		err = cmdRun(os.Args[2:])
-	case "recover-admin":
-		err = cmdRecoverAdmin(os.Args[2:])
+	case "reroot":
+		err = cmdReroot(os.Args[2:])
 	case "version":
 		fmt.Println(version.Version)
 	default:
@@ -60,10 +63,6 @@ func main() {
 	if errors.Is(err, agent.ErrOtherCluster) {
 		fmt.Fprintln(os.Stderr, "kvn-agent:", err)
 		os.Exit(4)
-	}
-	if errors.Is(err, model.ErrRootRecoveryDisabled) {
-		fmt.Fprintln(os.Stderr, "kvn-agent:", err)
-		os.Exit(5)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "kvn-agent:", err)
@@ -78,9 +77,9 @@ commands:
   init --root-key B64   initialize the node for a cluster (idempotent), print identity
   identity              print the node identity (exit 3 if not initialized)
   run                   run the daemon
-  recover-admin --key B64
-                        add an admin key through this node (root recovery,
-                        exit 5 if the cluster settings forbid it)
+  reroot                move the node to a new cluster root key (root recovery):
+                        reads {"root_key","records"} JSON on stdin, stops the
+                        agent, backs up and rewrites its database, starts it
   version               print the version`)
 	os.Exit(2)
 }
@@ -137,63 +136,60 @@ func cmdIdentity(args []string) error {
 	return printIdentity(id)
 }
 
-// cmdRecoverAdmin adds an admin key vouched for by this node. It needs
-// the node key, so only root can run it. The record goes to the running
-// agent like any signed record; if the agent is down it is stored and
-// verified when the agent starts.
-func cmdRecoverAdmin(args []string) error {
-	fs := flag.NewFlagSet("recover-admin", flag.ExitOnError)
+// cmdReroot replaces the node's root key and records (root recovery,
+// docs/ARCHITECTURE.md 5.5). It needs write access to the database, so
+// only root can run it. The agent is stopped meanwhile, so it cannot write
+// the old records back; xray keeps serving.
+func cmdReroot(args []string) error {
+	fs := flag.NewFlagSet("reroot", flag.ExitOnError)
 	data := fs.String("data", defaultData, "state directory")
-	keyB64 := fs.String("key", "", "new admin public key (base64)")
-	listen := fs.String("listen", agentapi.DefaultAddr, "address of the running agent's API")
+	unit := fs.String("unit", "kvn-agent.service", "systemd unit of the agent, stopped and started around the change (empty: none)")
 	fs.Parse(args)
-	pub, err := base64.StdEncoding.DecodeString(*keyB64)
-	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return errors.New("--key must be a base64 Ed25519 public key")
+	var req agent.RerootRequest
+	if err := json.NewDecoder(os.Stdin).Decode(&req); err != nil {
+		return fmt.Errorf("read request: %w", err)
 	}
-	if err := requireLoopback(*listen); err != nil {
-		return err
-	}
-	if _, err := os.Stat(filepath.Join(*data, "kvn.db")); err != nil {
+	dbPath := filepath.Join(*data, "kvn.db")
+	if _, err := os.Stat(dbPath); err != nil {
 		return agent.ErrNotInitialized
 	}
-	st, err := openStore(*data)
+	systemctl := func(verb string) error {
+		if *unit == "" {
+			return nil
+		}
+		if out, err := exec.Command("systemctl", verb, *unit).CombinedOutput(); err != nil {
+			return fmt.Errorf("systemctl %s %s: %w: %s", verb, *unit, err, out)
+		}
+		return nil
+	}
+	if err := systemctl("stop"); err != nil {
+		return err
+	}
+	res, err := reroot(dbPath, req)
+	if serr := systemctl("start"); serr != nil && err == nil {
+		err = serr
+	}
 	if err != nil {
 		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(res)
+}
+
+func reroot(dbPath string, req agent.RerootRequest) (*agent.Rerooted, error) {
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return nil, err
 	}
 	defer st.Close()
-	rec, err := agent.RecoverAdmin(st, pub)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	var d net.Dialer
-	resp, err := agentapi.NewClient(*listen, d.DialContext).Apply(ctx, agentapi.ApplyRequest{Records: []state.Record{rec.Record}})
-	var opErr *net.OpError
-	switch {
-	case errors.As(err, &opErr) && opErr.Op == "dial":
-		// Agent not running: store the record; the agent verifies it
-		// against the same rules when it starts.
-		if err := st.SaveRecords([]state.Record{rec.Record}); err != nil {
-			return err
-		}
-	case err != nil:
-		return err
-	case len(resp.Rejected) > 0:
-		msg := resp.Rejected[0].Error
-		if strings.Contains(msg, model.ErrRootRecoveryDisabled.Error()) {
-			return fmt.Errorf("%w (agent: %s)", model.ErrRootRecoveryDisabled, msg)
-		}
-		return fmt.Errorf("agent rejected the admin record: %s", msg)
-	}
-	return json.NewEncoder(os.Stdout).Encode(rec)
+	return agent.Reroot(st, dbPath+".pre-reroot-"+time.Now().UTC().Format("20060102T150405Z"), req)
 }
 
 func cmdRun(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	data := fs.String("data", defaultData, "state directory")
-	listen := fs.String("listen", agentapi.DefaultAddr, "API listen address (loopback only)")
+	listen := fs.String("listen", agentapi.DefaultAddr, "admin API listen address (loopback only)")
+	clientListen := fs.String("client-api", DefaultClientAPIAddr, "client API listener for devices (loopback only; reached through xray)")
+	enrollListen := fs.String("enroll-api", DefaultEnrollAPIAddr, "client API listener for the enrollment user (loopback only; reached through xray)")
 	xrayBin := fs.String("xray-bin", "/usr/local/lib/kvn/xray", "xray binary")
 	xrayConfig := fs.String("xray-config", "/etc/kvn/xray.json", "xray config file written by the agent")
 	xrayAPI := fs.String("xray-api", "127.0.0.1:10085", "xray API address (loopback)")
@@ -209,8 +205,10 @@ func cmdRun(args []string) error {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
-	if err := requireLoopback(*listen); err != nil {
-		return err
+	for _, addr := range []string{*listen, *clientListen, *enrollListen} {
+		if err := requireLoopback(addr); err != nil {
+			return err
+		}
 	}
 	if err := requireLoopback(*xrayAPI); err != nil {
 		return err
@@ -251,6 +249,8 @@ func cmdRun(args []string) error {
 		XrayConfigPath: *xrayConfig,
 		XrayConfigGID:  gid,
 		XrayAPIAddr:    *xrayAPI,
+		ClientAPIAddr:  *clientListen,
+		EnrollAPIAddr:  *enrollListen,
 		AgentVersion:   version.Version,
 		PollInterval:   *poll,
 		Log:            log,
@@ -262,27 +262,41 @@ func cmdRun(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	ln, err := net.Listen("tcp", *listen)
-	if err != nil {
-		return err
+	// The admin API, and the two client API listeners (separate muxes
+	// without admin methods; xray picks the listener by VLESS user).
+	servers := []struct {
+		name, addr string
+		srv        *http.Server
+	}{
+		{"admin api", *listen, &http.Server{
+			Handler:           a.Handler(),
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       60 * time.Second,
+			WriteTimeout:      60 * time.Second,
+		}},
+		{"client api", *clientListen, agent.NewClientServer(a.ClientHandler())},
+		{"enroll api", *enrollListen, agent.NewClientServer(a.EnrollHandler())},
 	}
-	srv := &http.Server{
-		Handler:           a.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       60 * time.Second,
-		WriteTimeout:      60 * time.Second,
-	}
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Error("api server", "err", err)
-			stop()
+	for _, s := range servers {
+		ln, err := net.Listen("tcp", s.addr)
+		if err != nil {
+			return err
 		}
-	}()
-	log.Info("kvn-agent started", "version", version.Version, "node", a.Identity().NodeID(), "listen", *listen)
+		go func() {
+			if err := s.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error(s.name+" server", "err", err)
+				stop()
+			}
+		}()
+	}
+	log.Info("kvn-agent started", "version", version.Version, "node", a.Identity().NodeID(),
+		"listen", *listen, "client_api", *clientListen, "enroll_api", *enrollListen)
 	err = a.Run(ctx)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	srv.Shutdown(shutdownCtx)
+	for _, s := range servers {
+		s.srv.Shutdown(shutdownCtx)
+	}
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}

@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"kvn/internal/state"
 
@@ -42,6 +44,21 @@ CREATE TABLE IF NOT EXISTS baselines (
 );
 `
 
+// schemaVersion is stored in PRAGMA user_version. Version 0 is the M1
+// schema above; each migration below brings the database one version up.
+const schemaVersion = 1
+
+var migrations = []string{
+	// 0 -> 1 (M2): devices enrolled through an invite. A node's
+	// observation, not a replicated record (docs/M2.md, 3.1 and 3.6).
+	`CREATE TABLE IF NOT EXISTS enrollments (
+		device_id   TEXT PRIMARY KEY,
+		device_key  BLOB NOT NULL,
+		token_hash  BLOB NOT NULL,
+		enrolled_at INTEGER NOT NULL
+	);`,
+}
+
 // ErrNotFound is returned by Meta for a missing key.
 var ErrNotFound = errors.New("store: not found")
 
@@ -68,6 +85,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("store: init schema: %w", err)
 	}
+	if err := migrate(db); err != nil {
+		db.Close()
+		return nil, err
+	}
 	for _, p := range []string{path, path + "-wal", path + "-shm"} {
 		if err := os.Chmod(p, 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
 			db.Close()
@@ -75,6 +96,34 @@ func Open(path string) (*Store, error) {
 		}
 	}
 	return &Store{db: db}, nil
+}
+
+func migrate(db *sql.DB) error {
+	var v int
+	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		return fmt.Errorf("store: schema version: %w", err)
+	}
+	if v > schemaVersion {
+		return fmt.Errorf("store: database schema %d is newer than this agent supports (%d)", v, schemaVersion)
+	}
+	for ; v < schemaVersion; v++ {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(migrations[v]); err != nil {
+			tx.Rollback()
+			return fmt.Errorf("store: migrate to schema %d: %w", v+1, err)
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, v+1)); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -94,17 +143,18 @@ func (s *Store) SetMeta(key string, value []byte) error {
 	return err
 }
 
-// SaveRecords upserts records (normally the replica's current version of
-// each key).
-func (s *Store) SaveRecords(recs []state.Record) error {
-	if len(recs) == 0 {
-		return nil
-	}
+// ReplaceRecords makes recs (normally all of the replica's records) the
+// stored records and sets the given meta values, in one transaction.
+// Records the replica dropped (e.g. those of a revoked admin) are deleted.
+func (s *Store) ReplaceRecords(recs []state.Record, meta map[string][]byte) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM records`); err != nil {
+		return err
+	}
 	for _, r := range recs {
 		data, err := json.Marshal(r)
 		if err != nil {
@@ -115,7 +165,22 @@ func (s *Store) SaveRecords(recs []state.Record) error {
 			return err
 		}
 	}
+	for k, v := range meta {
+		if _, err := tx.Exec(`INSERT INTO meta (key, value) VALUES (?, ?)
+			ON CONFLICT (key) DO UPDATE SET value = excluded.value`, k, v); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// Backup writes a consistent copy of the database to path (which must not
+// exist), mode 0600.
+func (s *Store) Backup(path string) error {
+	if _, err := s.db.Exec(`VACUUM INTO ?`, path); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o600)
 }
 
 // LoadRecords returns every stored record. The caller re-verifies them by
@@ -219,4 +284,47 @@ func (s *Store) SavePoll(usage map[state.UsageKey]state.Usage, baselines map[str
 		}
 	}
 	return tx.Commit()
+}
+
+// Enrollment records that an app enrolled as a device with an invite: the
+// device's public key and the hash of the token it used.
+type Enrollment struct {
+	DeviceID   string
+	DeviceKey  []byte
+	TokenHash  []byte
+	EnrolledAt time.Time
+}
+
+// ErrExists is returned by AddEnrollment for a device that is already
+// enrolled.
+var ErrExists = errors.New("store: already exists")
+
+// AddEnrollment stores an enrollment; a device enrolls at most once.
+func (s *Store) AddEnrollment(e Enrollment) error {
+	_, err := s.db.Exec(`INSERT INTO enrollments (device_id, device_key, token_hash, enrolled_at) VALUES (?, ?, ?, ?)`,
+		e.DeviceID, e.DeviceKey, e.TokenHash, e.EnrolledAt.UnixMilli())
+	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed") {
+		return ErrExists
+	}
+	return err
+}
+
+// LoadEnrollments returns every enrollment.
+func (s *Store) LoadEnrollments() ([]Enrollment, error) {
+	rows, err := s.db.Query(`SELECT device_id, device_key, token_hash, enrolled_at FROM enrollments`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Enrollment
+	for rows.Next() {
+		var e Enrollment
+		var ms int64
+		if err := rows.Scan(&e.DeviceID, &e.DeviceKey, &e.TokenHash, &ms); err != nil {
+			return nil, err
+		}
+		e.EnrolledAt = time.UnixMilli(ms).UTC()
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }

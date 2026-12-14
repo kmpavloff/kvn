@@ -1,0 +1,399 @@
+# Интерфейс ядра для приложения
+
+Справочник по интерфейсу Go-ядра (`core/`), которым пользуется приложение (M2.3, `docs/M2.md`, раздел 4). Тест `TestCoreAPIDoc` (`core/kvncore`) падает, если зарегистрированный метод, тип события или код ошибки не описан здесь.
+
+## 1. Две поверхности
+
+| Пакет | Сборка | Где используется | Что умеет |
+|---|---|---|---|
+| `core/kvncore` | `build/mobile/kvn.aar`, `build/mobile/Kvn.xcframework` | процесс приложения (Android — также `VpnService`) | всё: админ, клиент, VPN |
+| `core/kvntunnel` | `build/mobile/KvnTunnel.xcframework` | Network Extension на Apple | только `vpn.*`, `core.*`, `operation.*` |
+
+Обе поверхности устроены одинаково: один вызов `Call(method, requestJSON) → responseJSON` и один поток событий. `kvntunnel` не содержит кода админа, SSH, установки серверов и приглашений.
+
+Сборка: `make android`, `make apple` (`make mobile` — обе). gomobile и gobind закреплены как инструменты в `core/go.mod` и собираются в `build/tools`.
+
+### 1.1 Экспортируемые типы
+
+`kvncore` (Java: пакет `kvncore`; Objective-C/Swift: префикс `Kvncore`):
+
+```
+Open(configJSON string, storageKey []byte, listener EventListener) (*Core, error)
+  Java:  Kvncore.open(String, byte[], EventListener) throws Exception
+  Swift: KvncoreOpen(_:_:_:_:) -> KvncoreCore?   (NSError**)
+(*Core).Call(method, requestJSON string) string
+(*Core).SetSocketProtector(p SocketProtector)    // Android: VpnService.protect (приложение kvn не использует, см. vpn.start)
+(*Core).Close()
+Version() string
+interface EventListener   { OnEvent(eventJSON string) }
+interface SocketProtector { Protect(fd int32) bool }
+константы Code* — часть кодов ошибок (строки)
+```
+
+`kvntunnel` (Swift: префикс `Kvntunnel`):
+
+```
+NewTunnel(listener EventListener) *Tunnel       // Swift: KvntunnelNewTunnel(_:)
+(*Tunnel).Call(method, requestJSON string) string
+(*Tunnel).Close()
+Version() string
+interface EventListener { OnEvent(eventJSON string) }
+```
+
+### 1.2 Open
+
+`configJSON`:
+
+```json
+{
+  "base_dir": "/data/user/0/app/files/kvn",
+  "agent_dir": "/data/user/0/app/files/agents",
+  "xray_dir": "/data/user/0/app/files/xray",
+  "xray_download": true
+}
+```
+
+- `base_dir` — обязательный абсолютный путь, приватная папка приложения. Внутри: `admin/` (кластер админа: ключи, серверы, копия записей), `client/` (профиль устройства), `cache/xray/<версия>/` (скачанные архивы xray для узлов), `storage.check`.
+- `agent_dir` — каталог с `kvn-agent-linux-amd64` и `kvn-agent-linux-arm64` (или те же имена с `.gz`); нужен только для `server.add`.
+- `xray_dir` — каталог с закреплёнными архивами xray для узлов (`Xray-linux-64.zip`, `Xray-linux-arm64-v8a.zip`), только чтение, как `KVN_XRAY_CACHE`; файл с неверным SHA-256 — ошибка.
+- `xray_download` (по умолчанию `true`) — если архива нет ни в `xray_dir`, ни в кэше, скачать его с GitHub в `base_dir/cache` (с проверкой SHA-256 и событиями хода загрузки). `false` — только `xray_dir`.
+
+`storageKey` — 32 байта. Платформа создаёт ключ один раз, хранит в Keychain (macOS) или Keystore (Android) и передаёт при каждом открытии. Ключом шифруются (XChaCha20-Poly1305, `internal/secret`) приватные ключи: ключ админа, SSH-ключ кластера, ключ восстановления, ключ устройства. Имя файла аутентифицируется, так что файлы нельзя подменить друг другом. Чужой ключ обнаруживается сразу при открытии по файлу `storage.check`.
+
+Ошибка `Open` — текст ошибки равен JSON ошибки из раздела 2: `{"code":"wrong_storage_key","message":"..."}`. Коды: `bad_request` (конфиг, длина ключа), `wrong_storage_key`, `storage` (каталог недоступен).
+
+### 1.3 Потоки
+
+- `Call` блокирует поток до конца метода; вызывайте его не из UI-потока. Вызовы из разных потоков одновременно допустимы.
+- Долгие методы (`server.add`, `cluster.recover`, `xray.prepare`) не блокируют: `Call` сразу возвращает `operation_id` (раздел 3).
+- Изменения локального состояния админа выполняются по одному; долгие операции берут эту блокировку только на короткие локальные шаги, поэтому остальные вызовы во время установки сервера работают.
+- События приходят по порядку из одной горутины (не главный поток). В обработчике события нельзя вызывать `Close`; вызывать `Call` можно.
+
+### 1.4 Что не сохраняется и не попадает наружу
+
+- Пароль SSH (`password`) и ключ входа (`identity_pem`) используются только для входа: не пишутся на диск, в события, журналы, ответы и тексты ошибок (`TestPasswordNeverLeaks`). Ошибки разбора запроса не повторяют значения полей.
+- Ядро не журналирует адреса назначения; журнал движка по умолчанию выключен, адреса в нём маскируются.
+- Ограничение: строки Go неизменяемы, поэтому пароль остаётся в памяти процесса до сборки мусора.
+
+## 2. Ответ и ошибки
+
+`Call` всегда возвращает JSON-объект ровно с одним из полей `result` и `error`; необязательный `log` — строки хода и предупреждений синхронного вызова (например, `"delivered to 1 of 1 servers"`, `"warning: vps1: ..."`):
+
+```json
+{"result": {"id": "c-1a2b3c4d5e6f", "name": "alice", "status": "active"}, "log": ["delivered to 1 of 1 servers"]}
+{"error": {"code": "device_limit", "message": "client has reached its device limit (or its policy is missing)"}}
+```
+
+`code` — стабильный машинный код (для локализации в UI), `message` — пояснение на английском (как в CLI). Запрос — JSON-объект; пустая строка равна `{}`; неизвестные поля и данные после объекта — `bad_request`.
+
+| Код | Когда |
+|---|---|
+| `bad_request` | неверный JSON, неизвестное или неверное поле, недопустимое значение |
+| `unknown_method` | нет такого метода |
+| `not_found` | нет клиента, устройства, сервера или операции; операция уже завершена (`operation.cancel`) |
+| `ambiguous` | имя клиента или устройства не однозначно — передайте ID |
+| `busy` | та же операция (тот же сервер; восстановление; загрузка xray) уже идёт |
+| `cancelled` | операция отменена |
+| `timeout` | истекло время ожидания |
+| `closed` | ядро закрыто |
+| `failed` | прочая ошибка без отдельного кода; смысл — в `message` |
+| `internal` | ошибка в ядре (паника обработчика) |
+| `storage` | `base_dir` недоступен |
+| `wrong_storage_key` | ключ хранилища не открывает данные приложения |
+| `not_initialized` | у приложения ещё нет кластера (`cluster.create`) |
+| `already_initialized` | кластер уже есть (`cluster.create`, `cluster.recover`) |
+| `client_revoked` | клиент отозван навсегда |
+| `device_limit` | у клиента предел устройств (или нет его политики) |
+| `no_servers` | нет серверов с VLESS — приглашение не выдать |
+| `server_unreachable` | нужный сервер или все серверы недоступны |
+| `not_delivered` | изменение сохранено локально, но ни один сервер его не получил (уйдёт при следующем вызове) |
+| `rejected` | сервер отклонил запись |
+| `device_enrolled` | устройство уже зарегистрировалось — новое приглашение не выдаётся |
+| `not_root` | нужен корневой ключ кластера |
+| `already_revoked` | ключ админа уже отозван |
+| `root_key_irrevocable` | корневой ключ нельзя отозвать (только восстановление) |
+| `foreign_cluster` | на сервере агент другого кластера; сервер не изменён |
+| `ssh_auth_failed` | сервер отверг вход по SSH (пароль, ключ, пользователь) |
+| `no_sudo` | пользователь не может выполнять команды через sudo |
+| `host_key_mismatch` | ключ хоста не совпал с закреплённым или с `host_key` |
+| `agent_binary_missing` | нет бинарника агента в `agent_dir` |
+| `agent_too_old` | агент на сервере не умеет восстановление |
+| `xray_unavailable` | архив xray не найден, не скачался или не прошёл проверку |
+| `not_enrolled` | приложение ещё не приняло приглашение |
+| `already_enrolled` | приложение уже приняло приглашение |
+| `invite_invalid` | ссылка не разбирается или узел её не знает |
+| `invite_expired` | срок приглашения истёк |
+| `invite_used` | приглашение уже использовано |
+| `rate_limited` | узел ограничил число попыток регистрации |
+| `node_refused` | узел отказал в подписанном запросе устройства (`unauthorized`, `wrong_node`) |
+| `no_profile` | `vpn.start` в `kvntunnel` без профиля |
+| `vpn_running` | VPN уже запущен |
+| `vpn_start_failed` | движок не запустился (порт занят, неверный дескриптор и т. п.) |
+
+## 3. Операции
+
+Долгий метод возвращает `{"result": {"operation_id": "op-1a2b3c4d5e6f"}}` сразу после проверки запроса. Дальше — события `operation.started`, `operation.progress` (сколько угодно), затем одно из `operation.done` (с `result`) или `operation.failed` (с `error`). В запросе долгого метода можно передать свой `operation_id` (1–64 символа `A-Za-z0-9._-`): так UI знает ID до ответа — события операции могут прийти раньше, чем `Call` вернётся. Отмена — `operation.cancel`; операция завершится событием `operation.failed` с кодом `cancelled` (установка идемпотентна: прерванный `server.add` можно повторить). Последние 32 завершённые операции доступны через `operation.get`/`operation.list`.
+
+Объект операции:
+
+```json
+{"operation_id": "add-1", "method": "server.add", "state": "running|done|failed",
+ "started_at": "2026-12-14T10:00:00Z", "finished_at": "2026-12-14T10:03:10Z",
+ "result": {}, "error": {"code": "...", "message": "..."}}
+```
+
+## 4. События
+
+Формат: `{"seq": 7, "type": "operation.progress", "time": "2026-12-14T10:00:00.123Z", "data": {...}}`. `seq` растёт на 1 с каждым событием ядра.
+
+| Тип | `data` |
+|---|---|
+| `operation.started` | `{"operation_id", "method"}` |
+| `operation.progress` | `{"operation_id"}` и одно из: `"step": {"step", "title", "status", "message"}` — шаг установки (`status`: `running`, `done`, `skipped`, `warning`, `failed`, `progress`); `"log": "..."` — строка хода или предупреждения (например, `trusting host key SHA256:... on first use`); `"download": {"asset", "done", "total"}` — загрузка архива xray в байтах (`total` = -1, если размер неизвестен) |
+| `operation.done` | `{"operation_id", "method", "result"}` |
+| `operation.failed` | `{"operation_id", "method", "error": {"code", "message"}}` |
+| `vpn.state` | `{"state": "stopped|starting|running|stopping|failed", "message"}` (`message` объясняет `failed`) |
+| `vpn.health` | `{"ok": true, "latency_ms"}` или `{"ok": false, "error"}` — периодическая проверка (`health_interval_sec`) |
+| `vpn.stats` | `{"uplink", "downlink", "direct_uplink", "direct_downlink"}` — байты с запуска, раз в `stats_interval_sec` |
+| `profile.changed` | `{"state": <состояние профиля, как в profile.state>}` — после `profile.accept` и `profile.refresh` |
+| `error` | `{"message"}` — событие не удалось закодировать (ошибка ядра) |
+
+Шаги `server.add` (`step`): `connect`, `root-access`, `os`, `existing`, `packages`, `auto-upgrades`, `bbr`, `ssh-key`, `ssh-harden`, `firewall`, `fail2ban`, `xray`, `agent`, `units`, `init`, `start`, `records`, `self-check`. Шаги `cluster.recover`: `connect`, `root-access`, `ssh-key`, `reroot`.
+
+## 5. Методы
+
+Ниже «→» — `result`. Поля времени — RFC 3339 (UTC). Объём — в байтах.
+
+### Общие
+
+### `core.version`
+
+`{}` → `{"version": "0.1.0-dev", "xray_core": "26.11.9", "xray_node": "26.11.9", "api": 1, "surface": "full"}`. В `kvntunnel`: `surface` = `tunnel`, без `xray_node`. `api` растёт при несовместимых изменениях интерфейса.
+
+### `core.methods`
+
+`{}` → `{"methods": ["admin.list", ...]}` — методы этой поверхности.
+
+### `operation.get`
+
+`{"operation_id": "add-1"}` → объект операции (раздел 3). Ошибки: `not_found`.
+
+### `operation.list`
+
+`{}` → `{"operations": [<объект операции>, ...]}` — идущие и последние завершённые.
+
+### `operation.cancel`
+
+`{"operation_id": "add-1"}` → `{"operation_id": "add-1", "cancelling": true}`. Отмена асинхронна: дождитесь `operation.failed` с `cancelled`. Ошибки: `not_found` (нет такой или уже завершена).
+
+### Кластер
+
+### `cluster.create`
+
+`{"name": "fam"}` → состояние кластера:
+
+```json
+{"initialized": true, "name": "fam", "id": "088fac5a9ab987f7", "admin_key": "088fac5a9ab987f7",
+ "root": true, "servers": 0, "clients": 0, "devices": 0}
+```
+
+`root` — ключ этого приложения корневой (может отзывать ключи админов). Ошибки: `bad_request` (пустое имя), `already_initialized`.
+
+### `cluster.state`
+
+`{}` → состояние кластера (как у `cluster.create`) по локальным данным, без сети; без кластера — `{"initialized": false, ...}`. Открывать кластер отдельно не нужно: он открывается вместе с ядром (`Open`).
+
+### `cluster.recover`
+
+Долгая операция (раздел 3). Восстановление доступа через root (`ARCHITECTURE.md` п. 5.5): переводит сервер на новый корневой ключ, созданный в этом приложении; устройства продолжают работать, старые ключи админов теряют власть над сервером.
+
+```json
+{"operation_id": "rec-1", "host": "203.0.113.5", "port": 22, "user": "root",
+ "password": "...", "identity_pem": "-----BEGIN OPENSSH PRIVATE KEY-----...", "host_key": "SHA256:...",
+ "name": "vps1", "keep_old_ssh_keys": false}
+```
+
+`host` обязателен; `port` — 22, `user` — `root` (или пользователь с sudo); пароль или ключ (`identity_pem`, без пароля) — как удобнее; `host_key` — ожидаемый отпечаток (без него — доверие при первом подключении, отпечаток приходит в `log`). Результат в `operation.done`:
+
+```json
+{"cluster_id": "...", "old_cluster_id": "...", "cluster_name": "fam", "server": "vps1", "node_id": "...",
+ "removed_ssh_keys": 1, "other_servers": 0}
+```
+
+События: `operation.*` с шагами и строками `log` (какие ключи теряют доступ). Ошибки: синхронно `bad_request`, `already_initialized`, `busy`; в операции — `ssh_auth_failed`, `no_sudo`, `host_key_mismatch`, `agent_too_old`, `cancelled`, `failed`.
+
+### Серверы
+
+### `server.add`
+
+Долгая операция. Установка сервера по SSH (минуты).
+
+```json
+{"operation_id": "add-1", "host": "203.0.113.5", "port": 22, "user": "root", "password": "...",
+ "identity_pem": "", "host_key": "", "name": "vps1", "address": "", "vless_port": 443,
+ "sni": "www.samsung.com", "dest": "", "skip_upgrade": false}
+```
+
+Обязателен только `host`. `name` — по умолчанию `host`; `address` — адрес для клиентов, по умолчанию `host`; `dest` — по умолчанию `sni:443`. Пустой пароль допустим, если ключ кластера уже работает (повторный запуск). Результат в `operation.done`:
+
+```json
+{"name": "vps1", "node_id": "...", "os": "Debian GNU/Linux 12 (bookworm)", "arch": "amd64",
+ "existing": false, "warnings": [], "host_key": "SHA256:..."}
+```
+
+`existing` — найдена установка этого кластера, состояние сохранено. События: `operation.progress` со `step` (раздел 4), `log` (доверие ключу хоста), `download` (загрузка xray). Ошибки: синхронно `bad_request`, `not_initialized`, `busy` (тот же `host:port` уже ставится); в операции — `ssh_auth_failed`, `no_sudo`, `host_key_mismatch`, `foreign_cluster`, `agent_binary_missing`, `xray_unavailable`, `cancelled`, `failed`.
+
+### `server.list`
+
+`{}` → `{"servers": [{"name": "vps1", "host": "203.0.113.5", "ssh_port": 22, "node_id": "...", "status": "active", "address": "203.0.113.5", "vless_port": 443, "sni": "www.samsung.com", "host_key": "SHA256:..."}]}`. `status` — `active`, `retiring`, `excluded` или `missing record`. Без сети.
+
+### `server.status`
+
+`{"name": "vps1"}` (`name` необязательно — все) → `{"servers": [{"name": "vps1", "problem": "", "error": "", "health": {...}}]}`. `problem` — пусто, `unreachable` или `agent_error` (с `error`). `health`: `node_id`, `agent_version`, `xray_version`, `xray_running`, `xray_users`, `cpu_percent`, `load1`, `mem_used`, `mem_total`, `disk_used`, `disk_total`, `uptime_sec`, `last_poll`, `last_error`, `cluster_id`. Подключается к серверам (до 30 с на сервер).
+
+### `server.remove`
+
+`{"name": "vps1", "uninstall": false}` → `{}`. Подписывает надгробие узла; с `uninstall` удаляет kvn с сервера. Ошибки: `not_found`, `server_unreachable` (для `uninstall`).
+
+### Клиенты
+
+### `client.add`
+
+`{"name": "alice", "quota_bytes": 50000000000, "expires_at": "2027-01-31", "max_devices": 2}` → `{"id": "c-...", "name": "alice", "status": "active"}`. Лимиты необязательны; `quota_bytes` — за календарный месяц (UTC), 0 — без лимита; `expires_at` — `YYYY-MM-DD` (00:00 UTC) или RFC 3339, `""`/`"none"` — бессрочно; `max_devices` — 0 без лимита. Ошибки: `bad_request`, `not_initialized`, `rejected`, `not_delivered`.
+
+### `client.set`
+
+`{"client": "alice", "quota_bytes": 0, "expires_at": "none", "max_devices": 3}` → `{"id", "name", "status"}`. Меняются только переданные поля. `client` — ID или уникальное имя (так и во всех методах ниже). Ошибки: `bad_request` (нечего менять), `not_found`, `ambiguous`, `rejected`, `not_delivered`.
+
+### `client.list`
+
+`{}` → `{"clients": [{"id", "name", "status", "devices", "max_devices", "quota_bytes", "expires_at", "policy_missing", "used_bytes", "period"}]}`. `used_bytes` — трафик всех устройств за `period` (`YYYY-MM`) по доступным серверам.
+
+### `client.pause`
+
+`{"client": "alice"}` → `{"id", "name", "status": "paused"}`. Узлы убирают устройства клиента из xray и рвут открытые соединения.
+
+### `client.resume`
+
+`{"client": "alice"}` → `{"id", "name", "status": "active"}`. Ошибки: `client_revoked`.
+
+### `client.revoke`
+
+`{"client": "alice"}` → `{"id", "name", "status": "revoked"}`. Навсегда.
+
+### Устройства
+
+### `device.add`
+
+`{"client": "alice", "name": "phone", "type": "app", "invite": true, "invite_ttl_sec": 259200}` →
+
+```json
+{"device_id": "d-...", "name": "phone", "client_id": "c-...", "client": "alice", "type": "app", "links": [],
+ "invite": {"device_id": "d-...", "link": "kvn://i/...", "expires_at": "2026-12-17T10:00:00Z"}}
+```
+
+С `invite` — одноразовая ссылка `kvn://` для приложения (данные для QR — сама ссылка, около 220 символов), учётных данных устройства в ней нет. Без `invite` — статические ссылки `vless://` по одной на сервер в `links` (`{"server", "node_id", "url"}`; содержат учётные данные). `type` — `app`, `router`, `third-party` (по умолчанию `app` с приглашением, иначе `third-party`); `invite_ttl_sec` — по умолчанию 72 ч. Ошибки: `not_found`, `ambiguous`, `client_revoked`, `device_limit`, `no_servers`, `bad_request`, `rejected`, `not_delivered`.
+
+### `device.invite`
+
+`{"device": "phone", "ttl_sec": 259200}` → `{"device_id", "link", "expires_at", "replaced": true}`. Новая ссылка для устройства, которое ещё не зарегистрировалось (прежняя перестаёт работать; `replaced`). Нужны все серверы. Ошибки: `device_enrolled`, `server_unreachable`, `no_servers`, `not_found`.
+
+### `device.list`
+
+`{"client": "alice"}` (необязательно) → `{"devices": [{"id", "name", "client_id", "client_name", "type", "created_at", "enrolled_at", "invite_expires_at", "allowed", "block_reason"}]}`. `enrolled_at` — когда приложение зарегистрировалось (наблюдение узла); `invite_expires_at` — срок текущего приглашения; `allowed`/`block_reason` — решение политики (`client paused`, `quota exceeded`, …).
+
+### `device.links`
+
+`{"device": "router"}` → `{"device_id": "d-...", "links": [{"server", "node_id", "url"}]}` — статический конфиг `vless://` для роутеров и сторонних клиентов (содержит учётные данные).
+
+### `device.revoke`
+
+`{"device": "phone"}` → `{"device_id", "name"}`.
+
+### Трафик
+
+### `usage.list`
+
+`{"period": "2026-12"}` (по умолчанию текущий месяц UTC) → `{"period": "2026-12", "rows": [{"period", "client_id", "client_name", "device_id", "device_name", "node", "up", "down"}]}`. По строке на устройство и узел; сортировка — клиент, устройство, узел. Ошибки: `server_unreachable` (ни один сервер не ответил), `bad_request`.
+
+### Ключи админов
+
+### `admin.list`
+
+`{}` → `{"admins": [{"id", "root", "revoked", "self"}]}`.
+
+### `admin.revoke`
+
+`{"key": "...", "discard": false}` → `{"key", "discard", "records": ["client/c-...", "deletion of device/d-..."]}` — что переподписано корневым ключом (или удалено с `discard`). Ошибки: `not_root`, `root_key_irrevocable`, `already_revoked`.
+
+### xray для серверов
+
+### `xray.prepare`
+
+Долгая операция. `{"operation_id": "x-1", "arch": ["amd64", "arm64"]}` (по умолчанию обе) → в `operation.done`: `{"assets": [{"arch": "amd64", "name": "Xray-linux-64.zip"}]}`. Заранее находит или скачивает архивы xray для узлов, чтобы `server.add` не ждал загрузки. События: `download`, `log`. Ошибки: `bad_request`, `busy`, `xray_unavailable`, `cancelled`.
+
+### Профиль (клиент)
+
+Состояние профиля (результат `profile.accept`, `profile.refresh`, `profile.state` и `data.state` события `profile.changed`), без учётных данных:
+
+```json
+{"cluster_id": "...", "cluster_name": "fam", "device_id": "d-...", "device_name": "phone", "client_name": "alice",
+ "status": {"state": "active", "reason": ""},
+ "usage": {"period": "2026-12", "device_up": 1000, "device_down": 2000000, "client_used": 2001000},
+ "quota_bytes": 50000000000, "expires_at": "2027-01-31T00:00:00Z",
+ "nodes": [{"id": "...", "name": "vps1", "address": "203.0.113.5"}],
+ "updated_at": "...", "root_changed_at": "...", "last_error": ""}
+```
+
+`status.state`: `active`, `paused`, `revoked`, `expired`, `over_quota`, `blocked`; `reason`: `client_paused`, `client_revoked`, `device_revoked`, `expired`, `quota_exceeded`, `device_limit`, `policy_missing`, `client_missing`, `unknown`. `last_error` — почему не сработал собственный туннель устройства (тогда статус получен через пользователя регистрации).
+
+### `profile.inspect`
+
+`{"link": "kvn://i/..."}` → `{"cluster_id", "device_id", "expires_at", "expired", "nodes": [{"address", "port", "sni"}]}` — что в ссылке, без сети (для экрана подтверждения). Ошибки: `invite_invalid`.
+
+### `profile.accept`
+
+`{"link": "kvn://i/..."}` → состояние профиля. Регистрирует приложение как устройство приглашения (до 30 с). Событие `profile.changed`. Ошибки: `invite_invalid`, `invite_expired`, `invite_used`, `rate_limited`, `already_enrolled`, `failed` (сеть; узел переведён на другой корневой ключ — нужна новая ссылка).
+
+### `profile.refresh`
+
+`{}` → состояние профиля. Обновляет профиль: через работающий VPN, если он запущен с профилем устройства, иначе через временный туннель; если туннель устройства не работает — статус через пользователя регистрации. Событие `profile.changed`. Ошибки: `not_enrolled`, `node_refused`, `failed`.
+
+### `profile.state`
+
+`{}` → сохранённое состояние профиля, без сети. Ошибки: `not_enrolled`.
+
+### VPN
+
+### `vpn.start`
+
+```json
+{"mode": "proxy", "socks_listen": "127.0.0.1:1080", "http_listen": "", "tun_fd": 0, "mtu": 0,
+ "log_level": "none", "health_interval_sec": 0, "health_url": "", "memory_limit_mb": 0,
+ "stats_interval_sec": 1, "profile": null}
+```
+
+`mode`: `proxy` (локальные SOCKS5/HTTP; нужен `socks_listen` или `http_listen`) или `tun` (`tun_fd` — дескриптор TUN от платформы; движок делает dup, исходный остаётся у вызывающего). `profile` — профиль движка (JSON `core/profile`); в `kvncore` без него берётся профиль принятого приглашения, в `kvntunnel` он обязателен. `stats_interval_sec`: по умолчанию 1, -1 — без событий `vpn.stats`. `log_level`: `none`, `error`, `warning`, `info`, `debug`. → состояние VPN:
+
+```json
+{"state": "running", "last_error": "", "mode": "proxy", "source": "enrolled", "started_at": "...",
+ "stats": {"uplink": 0, "downlink": 0, "direct_uplink": 0, "direct_downlink": 0}}
+```
+
+`source`: `enrolled` (профиль приглашения) или `request`. События: `vpn.state`, `vpn.stats`, `vpn.health`. Ошибки: `bad_request`, `not_enrolled`, `no_profile`, `vpn_running`, `vpn_start_failed`. Android: дескриптор — от `VpnService.Builder.establish()`, `mtu` — тот же, что у TUN. Сокеты движка не должны попасть в собственный TUN: приложение kvn исключает себя из VPN (`addDisallowedApplication`, `docs/M2.md`, п. 7.1) и протектор не ставит; встраивающему, чей процесс не исключён, нужен `SetSocketProtector` до `vpn.start` (имя узла тогда тоже надо разрешать мимо туннеля).
+
+### `vpn.stop`
+
+`{}` → состояние VPN. Остановленный VPN — не ошибка.
+
+### `vpn.state`
+
+`{}` → состояние VPN со счётчиками.
+
+### `vpn.config`
+
+`{}` → `{"profile": {...}}` — профиль движка устройства из проверенных записей; **содержит учётные данные устройства**. Для Apple: приложение передаёт его расширению (Network Extension), а расширение — в `vpn.start` своего `kvntunnel`. Ошибки: `not_enrolled`.
+
+## 6. Расширение на Apple (`kvntunnel`)
+
+Методы: `vpn.start`, `vpn.stop`, `vpn.state`, `core.version`, `core.methods`, `operation.get`, `operation.list`, `operation.cancel` — с теми же запросами, ответами, событиями (`vpn.*`) и кодами ошибок. Профиль обязателен в `vpn.start` (`no_profile`). Замеры на macOS arm64 (программа на Swift, вызывающая `core.version`): бинарник 29,3 МБ без символов против 30,4 МБ с полным ядром, пиковый footprint 8,6 МБ против 9,1 МБ. Выигрыш небольшой (xray занимает почти всё), но в расширении нет кода админа, SSH и ключей кластера.

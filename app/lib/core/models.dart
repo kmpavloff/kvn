@@ -1,0 +1,321 @@
+// Typed views of the core's responses (docs/CORE-API.md, section 5).
+// Only what the UI draws; unknown fields are ignored.
+
+DateTime? _time(Object? v) => v is String && v.isNotEmpty ? DateTime.tryParse(v) : null;
+int _int(Object? v) => v is num ? v.toInt() : 0;
+String _str(Object? v) => v is String ? v : '';
+List<Map<String, dynamic>> _list(Object? v) =>
+    v is List ? v.whereType<Map>().map((m) => m.cast<String, dynamic>()).toList() : const [];
+
+/// `core.version`.
+class CoreVersion {
+  CoreVersion.fromJson(Map<String, dynamic> j)
+    : version = _str(j['version']),
+      xrayCore = _str(j['xray_core']),
+      xrayNode = _str(j['xray_node']),
+      api = _int(j['api']);
+
+  final String version;
+  final String xrayCore;
+  final String xrayNode;
+  final int api;
+}
+
+/// `cluster.state` / `cluster.create`.
+class ClusterState {
+  ClusterState.fromJson(Map<String, dynamic> j)
+    : initialized = j['initialized'] == true,
+      name = _str(j['name']),
+      id = _str(j['id']),
+      root = j['root'] == true,
+      servers = _int(j['servers']),
+      clients = _int(j['clients']),
+      devices = _int(j['devices']);
+
+  final bool initialized;
+  final String name;
+  final String id;
+  final bool root;
+  final int servers;
+  final int clients;
+  final int devices;
+}
+
+/// An entry of `server.list`.
+class ServerInfo {
+  ServerInfo.fromJson(Map<String, dynamic> j)
+    : name = _str(j['name']),
+      host = _str(j['host']),
+      sshPort = _int(j['ssh_port']),
+      nodeId = _str(j['node_id']),
+      status = _str(j['status']),
+      address = _str(j['address']),
+      vlessPort = _int(j['vless_port']),
+      sni = _str(j['sni']),
+      hostKey = _str(j['host_key']);
+
+  final String name;
+  final String host;
+  final int sshPort;
+  final String nodeId;
+
+  /// `active`, `retiring`, `excluded` or `missing record`.
+  final String status;
+  final String address;
+  final int vlessPort;
+  final String sni;
+  final String hostKey;
+
+  static List<ServerInfo> listFrom(Map<String, dynamic> r) => _list(r['servers']).map(ServerInfo.fromJson).toList();
+}
+
+/// An entry of `server.status`.
+class ServerHealth {
+  ServerHealth.fromJson(Map<String, dynamic> j)
+    : name = _str(j['name']),
+      problem = _str(j['problem']),
+      error = _str(j['error']),
+      agentVersion = _str((j['health'] as Map?)?['agent_version']),
+      xrayVersion = _str((j['health'] as Map?)?['xray_version']),
+      xrayRunning = (j['health'] as Map?)?['xray_running'] == true,
+      xrayUsers = _int((j['health'] as Map?)?['xray_users']),
+      cpuPercent = ((j['health'] as Map?)?['cpu_percent'] as num?)?.toDouble() ?? 0,
+      memUsed = _int((j['health'] as Map?)?['mem_used']),
+      memTotal = _int((j['health'] as Map?)?['mem_total']),
+      diskUsed = _int((j['health'] as Map?)?['disk_used']),
+      diskTotal = _int((j['health'] as Map?)?['disk_total']),
+      uptimeSec = _int((j['health'] as Map?)?['uptime_sec']),
+      hasHealth = j['health'] is Map;
+
+  final String name;
+
+  /// Empty, `unreachable` or `agent_error`.
+  final String problem;
+  final String error;
+  final bool hasHealth;
+  final String agentVersion;
+  final String xrayVersion;
+  final bool xrayRunning;
+  final int xrayUsers;
+  final double cpuPercent;
+  final int memUsed;
+  final int memTotal;
+  final int diskUsed;
+  final int diskTotal;
+  final int uptimeSec;
+
+  static List<ServerHealth> listFrom(Map<String, dynamic> r) => _list(r['servers']).map(ServerHealth.fromJson).toList();
+}
+
+/// An entry of `client.list`.
+class ClientInfo {
+  ClientInfo.fromJson(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      name = _str(j['name']),
+      status = _str(j['status']),
+      devices = _int(j['devices']),
+      maxDevices = _int(j['max_devices']),
+      quotaBytes = _int(j['quota_bytes']),
+      expiresAt = _time(j['expires_at']),
+      policyMissing = j['policy_missing'] == true,
+      usedBytes = _int(j['used_bytes']),
+      period = _str(j['period']);
+
+  final String id;
+  final String name;
+
+  /// `active`, `paused` or `revoked`.
+  final String status;
+  final int devices;
+  final int maxDevices;
+  final int quotaBytes;
+  final DateTime? expiresAt;
+  final bool policyMissing;
+  final int usedBytes;
+  final String period;
+
+  static List<ClientInfo> listFrom(Map<String, dynamic> r) => _list(r['clients']).map(ClientInfo.fromJson).toList();
+}
+
+/// An entry of `device.list`.
+class DeviceInfo {
+  DeviceInfo.fromJson(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      name = _str(j['name']),
+      clientId = _str(j['client_id']),
+      clientName = _str(j['client_name']),
+      type = _str(j['type']),
+      createdAt = _time(j['created_at']),
+      enrolledAt = _time(j['enrolled_at']),
+      inviteExpiresAt = _time(j['invite_expires_at']),
+      allowed = j['allowed'] == true,
+      blockReason = _str(j['block_reason']);
+
+  final String id;
+  final String name;
+  final String clientId;
+  final String clientName;
+
+  /// `app`, `router` or `third-party`.
+  final String type;
+  final DateTime? createdAt;
+  final DateTime? enrolledAt;
+  final DateTime? inviteExpiresAt;
+  final bool allowed;
+  final String blockReason;
+
+  static List<DeviceInfo> listFrom(Map<String, dynamic> r) => _list(r['devices']).map(DeviceInfo.fromJson).toList();
+}
+
+/// An invite (`device.add` with invite, `device.invite`).
+class InviteLink {
+  InviteLink.fromJson(Map<String, dynamic> j)
+    : deviceId = _str(j['device_id']),
+      link = _str(j['link']),
+      expiresAt = _time(j['expires_at']);
+
+  final String deviceId;
+
+  /// `kvn://i/...`; also the QR payload.
+  final String link;
+  final DateTime? expiresAt;
+}
+
+/// A static `vless://` link of a device for one server.
+class StaticLink {
+  StaticLink.fromJson(Map<String, dynamic> j) : server = _str(j['server']), url = _str(j['url']);
+
+  final String server;
+
+  /// Contains the device's credentials.
+  final String url;
+
+  static List<StaticLink> listFrom(Object? v) => _list(v).map(StaticLink.fromJson).toList();
+}
+
+/// `device.add`.
+class AddedDevice {
+  AddedDevice.fromJson(Map<String, dynamic> j)
+    : deviceId = _str(j['device_id']),
+      name = _str(j['name']),
+      client = _str(j['client']),
+      type = _str(j['type']),
+      links = StaticLink.listFrom(j['links']),
+      invite = j['invite'] is Map ? InviteLink.fromJson((j['invite'] as Map).cast<String, dynamic>()) : null;
+
+  final String deviceId;
+  final String name;
+  final String client;
+  final String type;
+  final List<StaticLink> links;
+  final InviteLink? invite;
+}
+
+/// `profile.inspect`: what an invite link says, before accepting.
+class InviteInfo {
+  InviteInfo.fromJson(Map<String, dynamic> j)
+    : clusterId = _str(j['cluster_id']),
+      deviceId = _str(j['device_id']),
+      expiresAt = _time(j['expires_at']),
+      expired = j['expired'] == true,
+      nodes = _list(j['nodes']).map((n) => _str(n['address'])).toList();
+
+  final String clusterId;
+  final String deviceId;
+  final DateTime? expiresAt;
+  final bool expired;
+  final List<String> nodes;
+}
+
+/// The client profile state (`profile.state`, `profile.accept`,
+/// `profile.refresh`, event `profile.changed`); no credentials.
+class ProfileState {
+  ProfileState.fromJson(Map<String, dynamic> j)
+    : clusterName = _str(j['cluster_name']),
+      deviceName = _str(j['device_name']),
+      clientName = _str(j['client_name']),
+      state = _str((j['status'] as Map?)?['state']),
+      reason = _str((j['status'] as Map?)?['reason']),
+      period = _str((j['usage'] as Map?)?['period']),
+      deviceUp = _int((j['usage'] as Map?)?['device_up']),
+      deviceDown = _int((j['usage'] as Map?)?['device_down']),
+      clientUsed = _int((j['usage'] as Map?)?['client_used']),
+      quotaBytes = _int(j['quota_bytes']),
+      expiresAt = _time(j['expires_at']),
+      servers = _list(j['nodes']).map((n) => _str(n['name'])).where((s) => s.isNotEmpty).toList(),
+      updatedAt = _time(j['updated_at']),
+      lastError = _str(j['last_error']);
+
+  final String clusterName;
+  final String deviceName;
+  final String clientName;
+
+  /// `active`, `paused`, `revoked`, `expired`, `over_quota`, `blocked`.
+  final String state;
+
+  /// `client_paused`, `client_revoked`, `device_revoked`, `expired`,
+  /// `quota_exceeded`, `device_limit`, `policy_missing`, `client_missing`,
+  /// `unknown` (empty when active).
+  final String reason;
+  final String period;
+  final int deviceUp;
+  final int deviceDown;
+  final int clientUsed;
+  final int quotaBytes;
+  final DateTime? expiresAt;
+  final List<String> servers;
+  final DateTime? updatedAt;
+  final String lastError;
+}
+
+/// Traffic counters of the engine (`vpn.stats`, `vpn.state` stats).
+class VpnStats {
+  const VpnStats({this.uplink = 0, this.downlink = 0});
+
+  VpnStats.fromJson(Map<String, dynamic> j) : uplink = _int(j['uplink']), downlink = _int(j['downlink']);
+
+  final int uplink;
+  final int downlink;
+}
+
+/// The engine's state (`vpn.start`, `vpn.stop`, `vpn.state`).
+class VpnState {
+  const VpnState({this.state = 'stopped', this.mode = '', this.lastError = '', this.stats = const VpnStats()});
+
+  VpnState.fromJson(Map<String, dynamic> j)
+    : state = _str(j['state']).isEmpty ? 'stopped' : _str(j['state']),
+      mode = _str(j['mode']),
+      lastError = _str(j['last_error']).isNotEmpty ? _str(j['last_error']) : _str(j['message']),
+      stats = j['stats'] is Map ? VpnStats.fromJson((j['stats'] as Map).cast<String, dynamic>()) : const VpnStats();
+
+  /// `stopped`, `starting`, `running`, `stopping`, `failed`.
+  final String state;
+  final String mode;
+  final String lastError;
+  final VpnStats stats;
+
+  VpnState copyWith({String? state, String? lastError, VpnStats? stats}) => VpnState(
+    state: state ?? this.state,
+    mode: mode,
+    lastError: lastError ?? this.lastError,
+    stats: stats ?? this.stats,
+  );
+}
+
+/// Usage rows (`usage.list`).
+class UsageRow {
+  UsageRow.fromJson(Map<String, dynamic> j)
+    : clientId = _str(j['client_id']),
+      deviceId = _str(j['device_id']),
+      node = _str(j['node']),
+      up = _int(j['up']),
+      down = _int(j['down']);
+
+  final String clientId;
+  final String deviceId;
+  final String node;
+  final int up;
+  final int down;
+
+  static List<UsageRow> listFrom(Map<String, dynamic> r) => _list(r['rows']).map(UsageRow.fromJson).toList();
+}

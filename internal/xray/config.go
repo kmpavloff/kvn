@@ -5,8 +5,12 @@ package xray
 
 import (
 	"encoding/json"
+	"net/netip"
 	"sort"
+	"strconv"
 
+	"kvn/internal/clientapi"
+	"kvn/internal/model"
 	"kvn/internal/vless"
 )
 
@@ -28,7 +32,17 @@ type ServerConfig struct {
 	// Inbound is nil while the node has no VLESS settings yet; xray then
 	// runs with the API only.
 	Inbound *Inbound
+	// ClientAPIAddr and EnrollAPIAddr are the agent's loopback client API
+	// listeners for devices and for the enrollment user (empty: none).
+	ClientAPIAddr string
+	EnrollAPIAddr string
 }
+
+// Outbound tags of the client API.
+const (
+	TagClientAPI = "client-api"
+	TagEnrollAPI = "client-api-enroll"
+)
 
 type Inbound struct {
 	Port       int
@@ -86,6 +100,33 @@ func Render(c ServerConfig) ([]byte, error) {
 			},
 		})
 	}
+	outbounds := []any{
+		// Resolve domains on the node (sockopt: freedom's own
+		// "settings.domainStrategy" is deprecated in xray 26). With
+		// UseIP alone xray dials one resolved address at random, so on
+		// a node without working IPv6 a share of connections to
+		// dual-stack sites failed ("network is unreachable" on every
+		// retry, the client sees EOF). Happy eyeballs tries IPv4 and
+		// IPv6 and keeps whichever connects.
+		map[string]any{"tag": "direct", "protocol": "freedom",
+			"streamSettings": map[string]any{"sockopt": map[string]any{
+				"domainStrategy": "UseIP",
+				"happyEyeballs": map[string]any{
+					"tryDelayMs": 250, "prioritizeIPv6": false, "interleave": 1, "maxConcurrentTry": 4,
+				},
+			}}},
+		map[string]any{"tag": "block", "protocol": "blackhole"},
+	}
+	rules := clientAPIRules(c)
+	for _, x := range []struct{ tag, addr string }{{TagClientAPI, c.ClientAPIAddr}, {TagEnrollAPI, c.EnrollAPIAddr}} {
+		if x.addr != "" {
+			outbounds = append(outbounds, clientAPIOutbound(x.tag, x.addr))
+		}
+	}
+	rules = append(rules,
+		map[string]any{"domain": []string{"full:localhost", "domain:localhost"}, "outboundTag": "block"},
+		map[string]any{"ip": blockedIPs, "outboundTag": "block"},
+	)
 	cfg := map[string]any{
 		// Access log is off: the agent must not record client destinations.
 		"log": map[string]any{"loglevel": "warning", "access": "none", "dnsLog": false},
@@ -100,33 +141,57 @@ func Render(c ServerConfig) ([]byte, error) {
 				"statsUserUplink": true, "statsUserDownlink": true,
 			}},
 		},
-		"inbounds": inbounds,
-		"outbounds": []any{
-			// Resolve domains on the node (sockopt: freedom's own
-			// "settings.domainStrategy" is deprecated in xray 26). With
-			// UseIP alone xray dials one resolved address at random, so on
-			// a node without working IPv6 a share of connections to
-			// dual-stack sites failed ("network is unreachable" on every
-			// retry, the client sees EOF). Happy eyeballs tries IPv4 and
-			// IPv6 and keeps whichever connects.
-			map[string]any{"tag": "direct", "protocol": "freedom",
-				"streamSettings": map[string]any{"sockopt": map[string]any{
-					"domainStrategy": "UseIP",
-					"happyEyeballs": map[string]any{
-						"tryDelayMs": 250, "prioritizeIPv6": false, "interleave": 1, "maxConcurrentTry": 4,
-					},
-				}}},
-			map[string]any{"tag": "block", "protocol": "blackhole"},
-		},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
 		"routing": map[string]any{
 			"domainStrategy": "IPIfNonMatch",
-			"rules": []any{
-				map[string]any{"domain": []string{"full:localhost", "domain:localhost"}, "outboundTag": "block"},
-				map[string]any{"ip": blockedIPs, "outboundTag": "block"},
-			},
+			"rules":          rules,
 		},
 	}
 	return json.MarshalIndent(cfg, "", "  ")
+}
+
+// clientAPIRules route the client API (docs/M2.md, 3.5). They come before
+// the blocks of loopback and private addresses, and in this order:
+//
+//  1. the enrollment user to the service name -> the enrollment listener;
+//  2. the enrollment user, anything else -> block (no Internet, nothing
+//     on the node, no DNS lookups: the rule matches before any IP
+//     resolution);
+//  3. any other user to the service name -> the device listener.
+//
+// Routing sees the sniffed name (HTTP Host, TLS SNI) when there is one, so
+// a request can reach a listener only by naming the service; whatever the
+// address, the outbound always goes to its fixed loopback listener, and
+// the admin API and the xray API stay blocked. A name that is not matched
+// leaves through "direct", where ".invalid" does not resolve.
+func clientAPIRules(c ServerConfig) []any {
+	enroll := []string{model.EnrollmentUserID}
+	service := []string{"full:" + clientapi.ServiceHost}
+	var rules []any
+	if c.EnrollAPIAddr != "" {
+		rules = append(rules, map[string]any{"user": enroll, "domain": service, "network": "tcp", "outboundTag": TagEnrollAPI})
+	}
+	rules = append(rules, map[string]any{"user": enroll, "outboundTag": "block"})
+	if c.ClientAPIAddr != "" {
+		rules = append(rules, map[string]any{"domain": service, "network": "tcp", "outboundTag": TagClientAPI})
+	}
+	return rules
+}
+
+// clientAPIOutbound sends every connection to one loopback listener.
+// xray 26's freedom blocks private addresses for connections from a VLESS
+// inbound by default; the final rule allows exactly this listener.
+func clientAPIOutbound(tag, addr string) map[string]any {
+	ap, _ := netip.ParseAddrPort(addr)
+	host := netip.PrefixFrom(ap.Addr(), ap.Addr().BitLen()).String()
+	port := strconv.Itoa(int(ap.Port()))
+	return map[string]any{"tag": tag, "protocol": "freedom", "settings": map[string]any{
+		"redirect": addr,
+		"finalRules": []any{map[string]any{
+			"action": "allow", "network": "tcp", "ip": []string{host}, "port": port,
+		}},
+	}}
 }
 
 // StaticPart renders the config with the user list removed. If it differs

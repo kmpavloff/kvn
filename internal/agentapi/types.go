@@ -1,4 +1,6 @@
-// Package agentapi defines the kvn-agent HTTP+JSON API and a client for it.
+// Package agentapi defines the kvn-agent admin HTTP+JSON API and a client
+// for it. (The client API apps call through the tunnel is package
+// clientapi; it is served on other listeners.)
 //
 // In M1 the API listens on 127.0.0.1 on the node only and is reached
 // through an SSH port forward. Reads are unauthenticated (only local users
@@ -21,6 +23,7 @@ type Info struct {
 	NodeKey          []byte `json:"node_key"`
 	RealityPublicKey string `json:"reality_public_key"`
 	ClusterID        string `json:"cluster_id"`
+	RootKey          []byte `json:"root_key,omitempty"`
 	AgentVersion     string `json:"agent_version"`
 	XrayVersion      string `json:"xray_version"`
 }
@@ -86,8 +89,37 @@ type DeviceStatus struct {
 	Allowed bool   `json:"allowed"`
 	Reason  string `json:"reason,omitempty"`
 	Loaded  bool   `json:"loaded"` // present in xray right now
+	// EnrolledAt is when an app enrolled as this device with its invite
+	// (this node's observation); nil: not enrolled here.
+	EnrolledAt *time.Time `json:"enrolled_at,omitempty"`
 }
 
 type StatusResponse struct {
 	Devices map[string]DeviceStatus `json:"devices"`
+}
+
+// Public is what a node reports about itself ("kvn-agent init" and
+// "kvn-agent identity" print it as JSON).
+type Public struct {
+	NodeID           string `json:"node_id"`
+	NodeKey          []byte `json:"node_key"`
+	RealityPublicKey string `json:"reality_public_key"`
+	ClusterID        string `json:"cluster_id"`
+	RootKey          []byte `json:"root_key"`
+}
+
+// RerootRequest is what "kvn-agent reroot" reads on stdin: a new cluster
+// root key and the node's records re-signed with it.
+type RerootRequest struct {
+	RootKey []byte         `json:"root_key"`
+	Records []state.Record `json:"records"`
+}
+
+// Rerooted is what "kvn-agent reroot" reports.
+type Rerooted struct {
+	OldClusterID string `json:"old_cluster_id"`
+	ClusterID    string `json:"cluster_id"`
+	NodeID       string `json:"node_id"`
+	Backup       string `json:"backup"`
+	Records      int    `json:"records"`
 }

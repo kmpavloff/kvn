@@ -13,6 +13,7 @@ package provision
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -29,7 +30,6 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
-	"kvn/internal/agent"
 	"kvn/internal/agentapi"
 	"kvn/internal/sshx"
 	"kvn/internal/state"
@@ -45,6 +45,9 @@ const (
 	Skipped Status = "skipped"
 	Warning Status = "warning"
 	Failed  Status = "failed"
+	// Progress is an intermediate message of a running step, e.g. how a
+	// slow download is going.
+	Progress Status = "progress"
 )
 
 // Event reports progress of one step.
@@ -77,12 +80,20 @@ type Config struct {
 	RootKey ed25519.PublicKey
 	// AgentBinary returns the kvn-agent binary for a GOARCH (amd64, arm64).
 	AgentBinary func(goarch string) ([]byte, error)
+	// XrayBinary returns the xray executable for a GOARCH (amd64, arm64),
+	// obtained on the admin side (see internal/xraydist): the node never
+	// downloads xray itself. It must match the pinned
+	// version.XrayAssets[goarch].BinarySHA256, which the provisioner checks
+	// before the upload and again on the node. It is called only when the
+	// node lacks that exact binary; progress reports slow work (a
+	// download) as Progress events of the xray step.
+	XrayBinary func(ctx context.Context, goarch string, progress func(msg string)) ([]byte, error)
 	// VLESSPort is the port the VLESS inbound will listen on.
 	VLESSPort int
 	// Records returns the signed records to push to the agent once it is
 	// running: at least the node's own record (its certificate), plus any
 	// other cluster records the admin has.
-	Records func(id agent.Public) ([]state.Record, error)
+	Records func(id agentapi.Public) ([]state.Record, error)
 	// SNI, if set, is used for the final TLS reachability check.
 	SNI string
 	// SkipUpgrade skips "apt-get upgrade" (package lists are still updated
@@ -94,7 +105,7 @@ type Config struct {
 
 // Result summarizes a successful run.
 type Result struct {
-	Identity agent.Public
+	Identity agentapi.Public
 	OS       string
 	Arch     string // GOARCH
 	// Existing is set when an already initialized agent of this cluster was found.
@@ -116,13 +127,14 @@ type run struct {
 	// sudoUser is the non-root login user while r.c is logged in as that
 	// user (before the root-access step).
 	sudoUser string
+	cur      step // the running step, for Progress events
 }
 
 // Run provisions the server. On error the server is left in a state from
 // which Run can be repeated.
 func Run(ctx context.Context, cfg Config) (*Result, error) {
 	if cfg.ClusterKey == nil || len(cfg.AuthorizedKey) == 0 || cfg.HostKey == nil ||
-		len(cfg.RootKey) != ed25519.PublicKeySize || cfg.AgentBinary == nil || cfg.Records == nil {
+		len(cfg.RootKey) != ed25519.PublicKeySize || cfg.AgentBinary == nil || cfg.XrayBinary == nil || cfg.Records == nil {
 		return nil, errors.New("provision: incomplete config")
 	}
 	if cfg.VLESSPort == 0 {
@@ -204,6 +216,7 @@ type step struct {
 
 func (r *run) runSteps(ctx context.Context, steps []step) error {
 	for _, s := range steps {
+		r.cur = s
 		r.emit(Event{Step: s.id, Title: s.title, Status: Running})
 		msg, err := s.fn(ctx)
 		var w *warning
@@ -227,6 +240,11 @@ func (r *run) emit(e Event) {
 	if r.cfg.Progress != nil {
 		r.cfg.Progress(e)
 	}
+}
+
+// progress reports an intermediate message of the running step.
+func (r *run) progress(msg string) {
+	r.emit(Event{Step: r.cur.id, Title: r.cur.title, Status: Progress, Message: msg})
 }
 
 // warning is a non-fatal step failure.
@@ -455,7 +473,7 @@ func (r *run) detectExisting(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var id agent.Public
+	var id agentapi.Public
 	if err := json.Unmarshal([]byte(out), &id); err != nil {
 		return "", fmt.Errorf("parse agent identity: %w", err)
 	}
@@ -471,12 +489,18 @@ func (r *run) detectExisting(ctx context.Context) (string, error) {
 
 const aptEnv = `export DEBIAN_FRONTEND=noninteractive; APT="apt-get -y -q -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold";`
 
+// Packages are the apt packages the provisioner installs. Nothing else is
+// needed on the node: xray is uploaded as a gzip-compressed binary (gzip
+// and coreutils are essential packages). The integration test pre-installs
+// exactly this list in its "VPS" image (test/vps/Dockerfile).
+var Packages = []string{"ca-certificates", "nftables", "fail2ban", "python3-systemd", "unattended-upgrades", "iproute2"}
+
 func (r *run) packages(ctx context.Context) (string, error) {
 	cmd := aptEnv + ` $APT update`
 	if !r.cfg.SkipUpgrade {
 		cmd += ` && $APT upgrade`
 	}
-	cmd += ` && $APT install ca-certificates curl unzip nftables fail2ban python3-systemd unattended-upgrades iproute2`
+	cmd += ` && $APT install ` + strings.Join(Packages, " ")
 	if _, err := r.sh(ctx, cmd); err != nil {
 		return "", err
 	}
@@ -653,29 +677,67 @@ func (r *run) fail2ban(ctx context.Context) (string, error) {
 
 func (r *run) installXray(ctx context.Context) (string, error) {
 	asset, ok := version.XrayAssets[r.res.Arch]
-	if !ok {
+	if !ok || asset.BinarySHA256 == "" {
 		return "", fmt.Errorf("no xray build for %s", r.res.Arch)
 	}
-	if out, err := r.sh(ctx, xrayBin+" version 2>/dev/null | head -1"); err == nil &&
-		strings.HasPrefix(out, "Xray "+version.Xray+" ") {
-		return "already installed", errSkip
+	msg, changed, err := installXray(ctx, r.c, r.res.Arch, asset, r.cfg.XrayBinary, r.progress)
+	if changed {
+		// The agent restarts xray once when it starts, so a new xray
+		// binary takes effect.
+		r.agentNew = true
 	}
+	return msg, err
+}
+
+// installXray makes xrayBin on the node exactly the pinned binary of
+// asset. The binary comes from get on the admin side, is checked there,
+// uploaded gzip-compressed over SSH (about the size of the release zip;
+// the node needs neither curl nor unzip, and never contacts GitHub) and
+// checked again on the node before it replaces the installed one. It
+// reports whether the binary was replaced; errSkip means it was already
+// installed.
+func installXray(ctx context.Context, c runner, arch string, asset version.XrayAsset,
+	get func(context.Context, string, func(string)) ([]byte, error), progress func(string)) (string, bool, error) {
+	want := asset.BinarySHA256
+	if out, _ := c.Run(ctx, "sha256sum "+xrayBin+" 2>/dev/null", nil); strings.HasPrefix(out, want+" ") {
+		return "xray " + version.Xray + " already installed (sha256 verified)", false, errSkip
+	}
+	bin, err := get(ctx, arch, progress)
+	if err != nil {
+		return "", false, fmt.Errorf("obtain xray %s for linux/%s on this machine: %w", version.Xray, arch, err)
+	}
+	sum := sha256.Sum256(bin)
+	if got := hex.EncodeToString(sum[:]); got != want {
+		return "", false, fmt.Errorf("xray binary for linux/%s has SHA-256 %s, expected %s (pinned for xray %s); not uploaded",
+			arch, got, want, version.Xray)
+	}
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	if _, err := zw.Write(bin); err != nil {
+		return "", false, err
+	}
+	if err := zw.Close(); err != nil {
+		return "", false, err
+	}
+	size := gz.Len()
+	progress(fmt.Sprintf("uploading xray (%.1f MB compressed)", float64(size)/1e6))
+	tmp := xrayBin + ".new"
 	cmd := fmt.Sprintf(`set -e
 id -u %[1]s >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin %[1]s
 mkdir -p %[2]s
-tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
-curl -fsSL --retry 3 --connect-timeout 20 -o "$tmp/xray.zip" %[3]s
-echo "%[4]s  $tmp/xray.zip" | sha256sum -c --status - || { echo "xray archive checksum mismatch" >&2; exit 1; }
-unzip -q -o "$tmp/xray.zip" xray -d "$tmp/x"
-install -m 0755 "$tmp/x/xray" %[5]s.new
-mv -f %[5]s.new %[5]s
-%[5]s version | head -1`, xrayUser, libDir, sshx.Quote(version.XrayURL(asset.Name)), asset.SHA256, xrayBin)
-	out, err := r.sh(ctx, cmd)
+umask 022
+rm -f %[3]s
+gzip -dc > %[3]s
+sum=$(sha256sum %[3]s | cut -d' ' -f1)
+if [ "$sum" != %[4]s ]; then rm -f %[3]s; echo "uploaded xray has SHA-256 $sum, expected %[4]s" >&2; exit 1; fi
+chmod 0755 %[3]s
+mv -f %[3]s %[5]s
+%[5]s version | head -1`, xrayUser, libDir, tmp, want, xrayBin)
+	out, err := c.Run(ctx, cmd, &gz)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	return "sha256 verified; " + strings.TrimSpace(out), nil
+	return fmt.Sprintf("uploaded %.1f MB, sha256 verified on the node; %s", float64(size)/1e6, strings.TrimSpace(out)), true, nil
 }
 
 func (r *run) installAgent(ctx context.Context) (string, error) {
@@ -747,7 +809,7 @@ func (r *run) initAgent(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var id agent.Public
+	var id agentapi.Public
 	if err := json.Unmarshal([]byte(out), &id); err != nil {
 		return "", fmt.Errorf("parse agent identity: %w", err)
 	}

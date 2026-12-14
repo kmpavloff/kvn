@@ -1,12 +1,15 @@
 package admin
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"kvn/internal/secret"
 	"kvn/internal/state"
 )
 
@@ -101,16 +104,18 @@ func TestRecoveryHome(t *testing.T) {
 	if !priv.Equal(priv2) || string(line) != string(line2) || string(signer.PublicKey().Marshal()) != string(signer2.PublicKey().Marshal()) {
 		t.Fatal("keys changed on retry")
 	}
-	rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
+	// The recovery key is the root key of the new cluster.
+	rootPub := priv.Public().(ed25519.PublicKey)
 	cid := string(state.KeyIDOf(rootPub))
-	rep := NewReplica(rootPub)
-	if _, err := Sign(rep, rootPriv, "client", "c-1", map[string]string{"name": "a"}, false); err != nil {
+	rep := state.NewReplica(rootPub)
+	if _, err := Sign(rep, priv, "client", "c-1", map[string]string{"name": "a"}, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := h.CompleteRecovery(Config{ClusterName: "x", ClusterID: cid}, nil, rep); err == nil {
-		t.Fatal("config without root key accepted")
+	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	if err := h.CompleteRecovery(Config{ClusterName: "x", ClusterID: string(state.KeyIDOf(otherPub))}, nil, state.NewReplica(otherPub)); err == nil {
+		t.Fatal("cluster of another root key accepted")
 	}
-	if err := h.CompleteRecovery(Config{ClusterName: "x", ClusterID: cid, RootKey: rootPub}, []Server{{Name: "s"}}, rep); err != nil {
+	if err := h.CompleteRecovery(Config{ClusterName: "x", ClusterID: cid}, []Server{{Name: "s"}}, rep); err != nil {
 		t.Fatal(err)
 	}
 	if !h.Initialized() {
@@ -120,7 +125,7 @@ func TestRecoveryHome(t *testing.T) {
 		t.Fatal("admin key is not the recovery key")
 	}
 	if r, _ := h.RootKey(); !r.Equal(rootPub) {
-		t.Fatal("root key not from config")
+		t.Fatal("root key is not the admin key")
 	}
 	rep2, err := h.Replica()
 	if err != nil || rep2.ClusterID() != cid || len(rep2.Digest()) != 1 {
@@ -135,5 +140,66 @@ func TestRecoveryHome(t *testing.T) {
 		if fi.Mode().Perm() != 0o600 {
 			t.Errorf("%s has mode %v", e.Name(), fi.Mode())
 		}
+	}
+}
+
+// With a sealed secret store the private keys are encrypted on disk; the
+// home works with the same key and fails with another one, also through
+// a root recovery (whose key is re-sealed under the admin key's name).
+func TestHomeSealed(t *testing.T) {
+	key := make([]byte, secret.KeySize)
+	rand.Read(key)
+	sealed, _ := secret.NewSealed(key)
+	dir := filepath.Join(t.TempDir(), "kvn")
+	h := &Home{Dir: dir, Secrets: sealed}
+	if _, err := h.Init("x"); err != nil {
+		t.Fatal(err)
+	}
+	priv, err := h.AdminKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, _, err := h.ClusterSSH()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, fileAdminKey))
+	if bytes.Contains(raw, priv.Seed()) {
+		t.Fatal("admin key stored in the clear")
+	}
+	if raw, _ := os.ReadFile(filepath.Join(dir, fileClusterSSH)); bytes.Contains(raw, []byte("PRIVATE KEY")) {
+		t.Fatal("cluster SSH key stored in the clear")
+	}
+	if _, err := (&Home{Dir: dir}).AdminKey(); err == nil {
+		t.Fatal("sealed admin key read as plain")
+	}
+	again := &Home{Dir: dir, Secrets: sealed}
+	if k, err := again.AdminKey(); err != nil || !k.Equal(priv) {
+		t.Fatalf("reopen: %v", err)
+	}
+	if s2, _, err := again.ClusterSSH(); err != nil || !bytes.Equal(s2.PublicKey().Marshal(), signer.PublicKey().Marshal()) {
+		t.Fatalf("reopen ssh: %v", err)
+	}
+	other := make([]byte, secret.KeySize)
+	rand.Read(other)
+	wrong, _ := secret.NewSealed(other)
+	if _, err := (&Home{Dir: dir, Secrets: wrong}).AdminKey(); !errors.Is(err, secret.ErrDecrypt) {
+		t.Fatalf("wrong key: %v", err)
+	}
+
+	r := &Home{Dir: filepath.Join(t.TempDir(), "rec"), Secrets: sealed}
+	rpriv, _, _, err := r.PrepareRecovery()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rpub := rpriv.Public().(ed25519.PublicKey)
+	if err := r.CompleteRecovery(Config{ClusterName: "x", ClusterID: string(state.KeyIDOf(rpub))}, nil, state.NewReplica(rpub)); err != nil {
+		t.Fatal(err)
+	}
+	if k, err := r.AdminKey(); err != nil || !k.Equal(rpriv) {
+		t.Fatalf("admin key after sealed recovery: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(r.Dir, fileRecoveryKey)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("recovery key left behind")
 	}
 }

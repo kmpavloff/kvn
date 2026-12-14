@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 
+	"kvn/internal/agentapi"
 	"kvn/internal/state"
 	"kvn/internal/store"
 	"kvn/internal/vless"
@@ -31,13 +32,9 @@ func (id *Identity) NodeID() string {
 	return string(state.KeyIDOf(id.NodeKey.Public().(ed25519.PublicKey)))
 }
 
-// Public is what the node reports about itself.
-type Public struct {
-	NodeID           string `json:"node_id"`
-	NodeKey          []byte `json:"node_key"`
-	RealityPublicKey string `json:"reality_public_key"`
-	ClusterID        string `json:"cluster_id"`
-}
+// Public is what the node reports about itself. The type lives in
+// agentapi so that the admin side does not link the agent (and SQLite).
+type Public = agentapi.Public
 
 func (id *Identity) Public() (Public, error) {
 	pub, err := vless.RealityPublicKey(id.RealityKey)
@@ -49,6 +46,7 @@ func (id *Identity) Public() (Public, error) {
 		NodeKey:          id.NodeKey.Public().(ed25519.PublicKey),
 		RealityPublicKey: pub,
 		ClusterID:        string(state.KeyIDOf(id.RootKey)),
+		RootKey:          id.RootKey,
 	}, nil
 }
 

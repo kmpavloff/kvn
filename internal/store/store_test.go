@@ -3,10 +3,13 @@ package store
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+	"time"
 
 	"kvn/internal/state"
 )
@@ -26,9 +29,6 @@ func TestRoundTrip(t *testing.T) {
 	if err := s.SetMeta("x", []byte("1")); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetMeta("x", []byte("2")); err != nil {
-		t.Fatal(err)
-	}
 
 	_, priv, _ := ed25519.GenerateKey(rand.Reader)
 	r1 := state.Record{Kind: "client", ID: "c-1", Version: state.HLC{Wall: 1}, Payload: []byte(`{"a":1}`)}
@@ -37,10 +37,11 @@ func TestRoundTrip(t *testing.T) {
 	r2.Sign(priv)
 	tomb := state.Record{Kind: "device", ID: "d-1", Version: state.HLC{Wall: 3}, Deleted: true}
 	tomb.Sign(priv)
-	if err := s.SaveRecords([]state.Record{r1, tomb}); err != nil {
+	if err := s.ReplaceRecords([]state.Record{r1, tomb}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SaveRecords([]state.Record{r2}); err != nil {
+	// The replica replaced r1 and set a meta value in the same transaction.
+	if err := s.ReplaceRecords([]state.Record{r2, tomb}, map[string][]byte{"x": []byte("2")}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -87,3 +88,125 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatalf("poll meta = %q", v)
 	}
 }
+
+// Backup writes a consistent, private copy that opens as a store.
+func TestBackup(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(filepath.Join(dir, "kvn.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SetMeta("root_key", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	bak := filepath.Join(dir, "kvn.db.bak")
+	if err := s.Backup(bak); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetMeta("root_key", []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if fi, err := os.Stat(bak); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("backup mode: %v %v", fi, err)
+	}
+	if err := s.Backup(bak); err == nil {
+		t.Fatal("backup overwrote an existing file")
+	}
+	b, err := Open(bak)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if v, _ := b.Meta("root_key"); string(v) != "old" {
+		t.Fatalf("backup meta = %q", v)
+	}
+}
+
+// An M1 database (schema version 0, no enrollments table) is migrated in
+// place on open; its data stays.
+func TestMigrateFromM1Schema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kvn.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The M1 schema, verbatim, and some data.
+	if _, err := db.Exec(m1Schema); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO meta (key, value) VALUES ('root_key', x'01');
+		INSERT INTO usage (node, device, period, up, down) VALUES ('n', 'd-1', '2026-12', 5, 7);`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := s.Meta("root_key"); string(v) != "\x01" {
+		t.Fatalf("meta lost: %q", v)
+	}
+	u, err := s.LoadUsage()
+	if err != nil || u[state.UsageKey{Node: "n", Device: "d-1", Period: "2026-12"}] != (state.Usage{Up: 5, Down: 7}) {
+		t.Fatalf("usage lost: %v %v", u, err)
+	}
+	var ver int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != schemaVersion {
+		t.Fatalf("user_version = %d, %v", ver, err)
+	}
+	now := time.UnixMilli(time.Now().UnixMilli()).UTC()
+	e := Enrollment{DeviceID: "d-1", DeviceKey: []byte("k"), TokenHash: []byte("h"), EnrolledAt: now}
+	if err := s.AddEnrollment(e); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AddEnrollment(e); !errors.Is(err, ErrExists) {
+		t.Fatalf("second enrollment of a device: %v", err)
+	}
+	s.Close()
+
+	// Reopening is a no-op; enrollments persist.
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.LoadEnrollments()
+	if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], e) {
+		t.Fatalf("enrollments: %+v %v", got, err)
+	}
+	// A database from a newer agent is refused, not silently used.
+	if _, err := s.db.Exec(`PRAGMA user_version = 99`); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if _, err := Open(path); err == nil {
+		t.Fatal("newer schema accepted")
+	}
+}
+
+const m1Schema = `
+CREATE TABLE IF NOT EXISTS meta (
+	key   TEXT PRIMARY KEY,
+	value BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS records (
+	kind TEXT NOT NULL,
+	id   TEXT NOT NULL,
+	data BLOB NOT NULL,
+	PRIMARY KEY (kind, id)
+);
+CREATE TABLE IF NOT EXISTS usage (
+	node   TEXT NOT NULL,
+	device TEXT NOT NULL,
+	period TEXT NOT NULL,
+	up     INTEGER NOT NULL,
+	down   INTEGER NOT NULL,
+	PRIMARY KEY (node, device, period)
+);
+CREATE TABLE IF NOT EXISTS baselines (
+	email TEXT PRIMARY KEY,
+	up    INTEGER NOT NULL,
+	down  INTEGER NOT NULL
+);
+`

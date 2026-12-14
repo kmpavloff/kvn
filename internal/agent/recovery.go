@@ -5,68 +5,61 @@ import (
 	"errors"
 	"fmt"
 
+	"kvn/internal/agentapi"
 	"kvn/internal/model"
 	"kvn/internal/state"
 	"kvn/internal/store"
+	"kvn/internal/vless"
 )
 
-// Recovered is what "kvn-agent recover-admin" reports to the admin CLI.
-type Recovered struct {
-	ClusterID string       `json:"cluster_id"`
-	RootKey   []byte       `json:"root_key"`
-	NodeID    string       `json:"node_id"`
-	AdminID   string       `json:"admin_id"`
-	Record    state.Record `json:"record"`
-}
+// RerootRequest is what "kvn-agent reroot" reads on stdin (see agentapi).
+type RerootRequest = agentapi.RerootRequest
 
-// ErrNoCertificate means the node has no node record yet, so it cannot
-// vouch for anything.
-var ErrNoCertificate = errors.New("agent: this node has no node record (certificate) yet")
+// Rerooted is what "kvn-agent reroot" reports (see agentapi).
+type Rerooted = agentapi.Rerooted
 
-// RecoverAdmin builds the record by which this node adds admin key pub
-// (root recovery, docs/ARCHITECTURE.md 5.5). Whoever can read the store,
-// i.e. root on the node, can do this; the cluster setting decides whether
-// the result is accepted, here and on every other replica. The record
-// still has to be applied (Agent.Apply or the store).
-func RecoverAdmin(st *store.Store, pub ed25519.PublicKey) (*Recovered, error) {
-	if len(pub) != ed25519.PublicKeySize {
-		return nil, errors.New("agent: bad admin public key")
-	}
+// Reroot moves the node to a new root key (root recovery,
+// docs/ARCHITECTURE.md 5.5): it replaces the trust anchor and all records
+// in one transaction, after saving a copy of the database to backup. The
+// node key, Reality key, usage counters and xray baselines stay, so
+// devices keep working and keep their totals. Whoever can write the store,
+// i.e. root on the node, can do this; it grants nothing they do not have.
+// The agent must not be running: it would overwrite the records.
+func Reroot(st *store.Store, backup string, req RerootRequest) (*Rerooted, error) {
 	id, err := LoadIdentity(st)
 	if err != nil {
 		return nil, err
 	}
-	recs, err := st.LoadRecords()
-	if err != nil {
+	if len(req.RootKey) != ed25519.PublicKeySize {
+		return nil, errors.New("agent: bad root key")
+	}
+	rep := state.NewReplica(req.RootKey)
+	if _, errs := rep.ApplyAll(req.Records); len(errs) > 0 {
+		return nil, fmt.Errorf("agent: record does not verify with the new root key: %w", errs[0])
+	}
+	// The node must stay a member with its own keys.
+	view, _ := model.NewView(rep)
+	n := view.Nodes[id.NodeID()]
+	if n == nil {
+		return nil, errors.New("agent: the new records lack this node's record")
+	}
+	if n.VLESS != nil {
+		if pub, err := vless.RealityPublicKey(id.RealityKey); err != nil || pub != n.VLESS.PublicKey {
+			return nil, errors.New("agent: the new node record does not match this node's Reality key")
+		}
+	}
+	if err := st.Backup(backup); err != nil {
+		return nil, fmt.Errorf("agent: back up the database: %w", err)
+	}
+	recs := rep.Records()
+	if err := st.ReplaceRecords(recs, map[string][]byte{metaRootKey: req.RootKey}); err != nil {
 		return nil, err
 	}
-	rep := state.NewReplica(id.RootKey)
-	rep.Voucher = model.Recovery{}
-	rep.ApplyAll(recs)
-	adminID := state.KeyIDOf(pub)
-	if adminID == state.KeyIDOf(id.RootKey) {
-		return nil, errors.New("agent: that is the root key, which needs no recovery")
-	}
-	cert, ok := rep.Get(model.KindNode, id.NodeID())
-	if !ok || cert.Deleted {
-		return nil, ErrNoCertificate
-	}
-	if err := (model.Recovery{}).Admit(rep.Get, rep.ClusterID(), state.KeyID(id.NodeID()), adminID); err != nil {
-		return nil, err
-	}
-	rec, err := model.VouchAdmin(cert, id.NodeKey, pub, rep.Clock.Now())
-	if err != nil {
-		return nil, err
-	}
-	// Self-check with the same rules every replica applies.
-	if _, err := rep.Apply(rec); err != nil {
-		return nil, fmt.Errorf("agent: vouched record does not verify: %w", err)
-	}
-	return &Recovered{
-		ClusterID: rep.ClusterID(),
-		RootKey:   id.RootKey,
-		NodeID:    id.NodeID(),
-		AdminID:   string(adminID),
-		Record:    rec,
+	return &Rerooted{
+		OldClusterID: string(state.KeyIDOf(id.RootKey)),
+		ClusterID:    rep.ClusterID(),
+		NodeID:       id.NodeID(),
+		Backup:       backup,
+		Records:      len(recs),
 	}, nil
 }
