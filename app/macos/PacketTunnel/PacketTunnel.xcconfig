@@ -1,0 +1,20 @@
+// The packet tunnel app extension (docs/M2.md, 7.2): the engine only
+// (KvnTunnel.xcframework, package kvntunnel). Never link Kvn.xcframework
+// here: two Go runtimes in one process do not work.
+
+#include "../Runner/Configs/Identity.xcconfig"
+
+PRODUCT_NAME = PacketTunnel
+PRODUCT_MODULE_NAME = KvnPacketTunnel
+PRODUCT_BUNDLE_IDENTIFIER = $(KVN_TUNNEL_BUNDLE_IDENTIFIER)
+INFOPLIST_FILE = PacketTunnel/Info.plist
+CODE_SIGN_ENTITLEMENTS = PacketTunnel/PacketTunnel$(KVN_ENTITLEMENTS_SUFFIX).entitlements
+SWIFT_VERSION = 5.0
+LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/../Frameworks @executable_path/../../../../Frameworks
+SKIP_INSTALL = YES
+
+// The Go engine (static) uses the system resolver.
+OTHER_LDFLAGS = $(inherited) -lresolv
+
+#include "../Runner/Configs/Signing.xcconfig"
+ENABLE_DEBUG_DYLIB = NO

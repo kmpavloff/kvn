@@ -28,6 +28,10 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>KvnAppGroup</key>
+	<string>$(KVN_APP_GROUP)</string>
+	<key>KvnTunnelBundleID</key>
+	<string>$(KVN_TUNNEL_BUNDLE_IDENTIFIER)</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

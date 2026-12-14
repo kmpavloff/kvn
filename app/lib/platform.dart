@@ -45,10 +45,10 @@ class AppInfo {
   /// A private directory for the UI's own settings.
   final String settingsDir;
 
-  /// The platform has the system VPN module (Android's VpnService): the
-  /// connect button starts it. Without it (macOS until its Network
-  /// Extension exists) the button starts the engine's local proxy, the
-  /// "test mode".
+  /// The platform has a usable system VPN module (Android's VpnService;
+  /// on macOS the packet tunnel extension, in builds signed with its
+  /// entitlement): the connect button starts it. Without it the button
+  /// starts the engine's local proxy, the "test mode".
   final bool systemVpn;
 }
 
@@ -63,10 +63,12 @@ class VpnNotice {
   );
 
   /// `access_lost` (the node says there is no access; [state] and
-  /// [reason] as in the profile), `vpn_revoked` (Android gave the VPN to
-  /// another app or the permission was withdrawn), or the error code of a
-  /// start without the UI (Always-on, restart): `not_enrolled`,
-  /// `access_denied`, `vpn_permission_denied`, ...
+  /// [reason] as in the profile), `vpn_revoked` (the system gave the VPN
+  /// to another app, the permission was withdrawn, or the VPN was turned
+  /// off in the system settings), `vpn_failed` (macOS: the extension
+  /// stopped with an error), or the error code of a start without the UI
+  /// (Android: Always-on, restart): `not_enrolled`, `access_denied`,
+  /// `vpn_permission_denied`, ...
   final String code;
   final String state;
   final String reason;
@@ -115,6 +117,17 @@ abstract class PlatformServices {
 
   /// The system VPN stopped by itself.
   Stream<VpnNotice> get vpnNotices;
+
+  /// The system VPN's state as a `vpn.state` response envelope, where the
+  /// engine runs outside the app's core (macOS: in the packet tunnel
+  /// extension); null where the core's own `vpn.state` tells it (Android).
+  Future<String?> vpnState();
+
+  /// State changes and traffic counters of the system VPN (`vpn.state`
+  /// results), where the engine runs outside the app's core (macOS).
+  /// [VpnState.warning] `routes_overridden`: the system sends traffic
+  /// past the tunnel (another VPN's routes win).
+  Stream<Map<String, dynamic>> get vpnStatus;
 }
 
 class ChannelPlatformServices implements PlatformServices {
@@ -129,6 +142,8 @@ class ChannelPlatformServices implements PlatformServices {
     _vpn.setMethodCallHandler((call) async {
       if (call.method == 'notice' && call.arguments is Map) {
         _notices.add(VpnNotice.fromMap(call.arguments as Map<Object?, Object?>));
+      } else if (call.method == 'status' && call.arguments is Map) {
+        _status.add(_jsonMap(call.arguments as Map<Object?, Object?>));
       }
       return null;
     });
@@ -138,6 +153,11 @@ class ChannelPlatformServices implements PlatformServices {
   final MethodChannel _vpn;
   final _links = StreamController<void>.broadcast();
   final _notices = StreamController<VpnNotice>.broadcast();
+  final _status = StreamController<Map<String, dynamic>>.broadcast();
+
+  static Map<String, dynamic> _jsonMap(Map<Object?, Object?> m) => {
+    for (final e in m.entries) '${e.key}': e.value is Map ? _jsonMap(e.value as Map<Object?, Object?>) : e.value,
+  };
 
   @override
   Future<AppInfo> appInfo() async =>
@@ -179,4 +199,16 @@ class ChannelPlatformServices implements PlatformServices {
 
   @override
   Stream<VpnNotice> get vpnNotices => _notices.stream;
+
+  @override
+  Future<String?> vpnState() async {
+    try {
+      return await _vpn.invokeMethod<String>('state');
+    } on MissingPluginException {
+      return null; // Android: the core knows.
+    }
+  }
+
+  @override
+  Stream<Map<String, dynamic>> get vpnStatus => _status.stream;
 }

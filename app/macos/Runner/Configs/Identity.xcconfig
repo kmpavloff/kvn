@@ -1,0 +1,24 @@
+// Identifiers shared by the app (Runner) and its packet tunnel extension
+// (PacketTunnel). Android: applicationId in android/app/build.gradle.kts.
+
+// The app's display name (also the .app and executable name; working name).
+KVN_APP_NAME = kvn
+
+// The application identifier (also the keychain service prefix of the
+// storage key, StorageKey.swift).
+KVN_APP_BUNDLE_IDENTIFIER = ru.fourqube.kvn.app
+
+// The packet tunnel extension (docs/M2.md, 7.2).
+KVN_TUNNEL_BUNDLE_IDENTIFIER = $(KVN_APP_BUNDLE_IDENTIFIER).tunnel
+
+// The App Group of the app and the extension (macOS style: team ID
+// prefix, no registration in the developer portal). Empty team (ad-hoc
+// builds) gives no usable group; such builds have no system VPN.
+KVN_APP_GROUP = $(TeamIdentifierPrefix)$(KVN_APP_BUNDLE_IDENTIFIER)
+
+// The copyright displayed in application information
+PRODUCT_COPYRIGHT = Copyright © 2026 kvn
+
+// The oldest macOS: that of the Go runtime in the core (make apple builds
+// the core's macOS slices for the same version, MACOS_VERSION).
+MACOSX_DEPLOYMENT_TARGET = 13.0

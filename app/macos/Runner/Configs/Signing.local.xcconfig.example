@@ -1,5 +1,17 @@
-// Copy to Signing.local.xcconfig (gitignored) and fill in the team ID of
-// your "Apple Development" certificate (security find-identity -p codesigning;
-// the team ID is the OU of the certificate).
+// Copy to Signing.local.xcconfig (gitignored) and fill in your team ID
+// (security find-identity -p codesigning; the team ID is the OU of the
+// "Apple Development" certificate). See app/README.md, "Подпись на macOS".
 CODE_SIGN_IDENTITY = Apple Development
 DEVELOPMENT_TEAM = XXXXXXXXXX
+
+// Without the system VPN: signed with the certificate, no provisioning
+// profile needed; the app offers only the test proxy.
+KVN_SYSTEM_VPN = NO
+
+// With the system VPN (Network Extension): replace the line above with
+//   CODE_SIGN_STYLE = Automatic
+//   KVN_SYSTEM_VPN = YES
+// Needs development provisioning profiles for ru.fourqube.kvn.app and
+// ru.fourqube.kvn.app.tunnel; automatic signing creates them on the first
+// build with -allowProvisioningUpdates, once this Mac is registered in
+// the team (app/README.md).

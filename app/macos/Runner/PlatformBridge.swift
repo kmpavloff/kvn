@@ -61,6 +61,8 @@ final class PlatformBridge: NSObject {
       "os": "macOS " + ProcessInfo.processInfo.operatingSystemVersionString,
       "device": String(cString: model),
       "canScanQr": false,
+      // The packet tunnel extension is usable (signed with its entitlement).
+      "systemVpn": SystemVpn.shared.available,
       // Private directory for the UI's own settings (language).
       "settingsDir": FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].path,
     ]

@@ -1,4 +1,4 @@
-package dev.kvn.app
+package ru.fourqube.kvn.app
 
 import android.content.Context
 import android.os.Handler

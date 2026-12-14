@@ -77,7 +77,7 @@ class FakePlatform implements PlatformServices {
   final List<String> shared = [];
   PickedFile? nextFile;
 
-  /// The platform has the system VPN (Android).
+  /// The platform has a usable system VPN (Android, signed macOS builds).
   final bool systemVpn;
 
   /// What vpnConnect / vpnDisconnect answer (response envelopes).
@@ -103,6 +103,20 @@ class FakePlatform implements PlatformServices {
 
   @override
   Stream<VpnNotice> get vpnNotices => _notices.stream;
+
+  /// What vpnState answers (macOS: the engine runs in the extension);
+  /// null: the core knows (Android).
+  String? vpnStateResponse;
+  final _status = StreamController<Map<String, dynamic>>.broadcast(sync: true);
+
+  /// Pushes a system VPN status (macOS).
+  void status(Map<String, dynamic> s) => _status.add(s);
+
+  @override
+  Future<String?> vpnState() async => vpnStateResponse;
+
+  @override
+  Stream<Map<String, dynamic>> get vpnStatus => _status.stream;
 
   @override
   Future<AppInfo> appInfo() async => AppInfo(

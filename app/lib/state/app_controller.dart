@@ -41,8 +41,8 @@ class AppController extends ChangeNotifier {
   /// Why the system VPN stopped by itself; cleared by the next connect.
   VpnNotice? vpnNotice;
 
-  /// The connect button starts the system VPN (Android); else the test
-  /// proxy (macOS until its Network Extension exists).
+  /// The connect button starts the system VPN (Android; macOS builds with
+  /// a usable packet tunnel extension); else the test proxy.
   bool get systemVpn => info?.systemVpn == true;
 
   /// The UI language; null: follow the system.
@@ -55,6 +55,7 @@ class AppController extends ChangeNotifier {
   StreamSubscription<CoreEvent>? _events;
   StreamSubscription<void>? _links;
   StreamSubscription<VpnNotice>? _notices;
+  StreamSubscription<Map<String, dynamic>>? _vpnStatus;
 
   bool get isAdmin => cluster?.initialized == true;
   bool get isClient => profile != null;
@@ -70,6 +71,11 @@ class AppController extends ChangeNotifier {
       vpnNotice = n;
       notifyListeners();
     });
+    // macOS: the engine runs in the VPN extension; the platform reports
+    // its state and counters.
+    _vpnStatus ??= platform.vpnStatus.listen((m) {
+      if (systemVpn) setVpn(VpnState.fromJson(m));
+    });
     try {
       info = await platform.appInfo();
       localeValue.value = await _loadLocale();
@@ -83,6 +89,11 @@ class AppController extends ChangeNotifier {
       cluster = ClusterState.fromJson(await core.call('cluster.state'));
       await _loadProfile();
       vpn = VpnState.fromJson(await core.call('vpn.state'));
+      if (systemVpn) {
+        // A VPN started earlier (or by the system) may be on already.
+        final s = await platform.vpnState();
+        if (s != null) vpn = VpnState.fromJson(decodeEnvelope(s).result);
+      }
       phase = BootPhase.ready;
       bootError = null;
     } on CoreException catch (e) {
@@ -229,6 +240,7 @@ class AppController extends ChangeNotifier {
     _events?.cancel();
     _links?.cancel();
     _notices?.cancel();
+    _vpnStatus?.cancel();
     localeValue.dispose();
     super.dispose();
   }

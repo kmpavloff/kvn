@@ -7,7 +7,7 @@ import Security
 /// to the core's Open: it is never given to Dart, logged or written to a
 /// file.
 enum StorageKey {
-  private static let service = "dev.kvn.app.storage"
+  private static let service = "ru.fourqube.kvn.app.storage"
   private static let account = "storage-key-v1"
 
   struct Unavailable: Error {

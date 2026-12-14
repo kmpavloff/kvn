@@ -4,6 +4,7 @@ import FlutterMacOS
 class MainFlutterWindow: NSWindow {
   private(set) var coreBridge: CoreBridge?
   private(set) var platformBridge: PlatformBridge?
+  private(set) var vpnBridge: VpnBridge?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -16,6 +17,7 @@ class MainFlutterWindow: NSWindow {
     let messenger = flutterViewController.engine.binaryMessenger
     coreBridge = CoreBridge(messenger: messenger)
     platformBridge = PlatformBridge(messenger: messenger, window: self)
+    vpnBridge = VpnBridge(messenger: messenger)
     (NSApp.delegate as? AppDelegate)?.platformBridge = platformBridge
 
     super.awakeFromNib()

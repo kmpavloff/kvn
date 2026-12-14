@@ -280,13 +280,20 @@ class VpnStats {
 
 /// The engine's state (`vpn.start`, `vpn.stop`, `vpn.state`).
 class VpnState {
-  const VpnState({this.state = 'stopped', this.mode = '', this.lastError = '', this.stats = const VpnStats()});
+  const VpnState({
+    this.state = 'stopped',
+    this.mode = '',
+    this.lastError = '',
+    this.stats = const VpnStats(),
+    this.warning = '',
+  });
 
   VpnState.fromJson(Map<String, dynamic> j)
     : state = _str(j['state']).isEmpty ? 'stopped' : _str(j['state']),
       mode = _str(j['mode']),
       lastError = _str(j['last_error']).isNotEmpty ? _str(j['last_error']) : _str(j['message']),
-      stats = j['stats'] is Map ? VpnStats.fromJson((j['stats'] as Map).cast<String, dynamic>()) : const VpnStats();
+      stats = j['stats'] is Map ? VpnStats.fromJson((j['stats'] as Map).cast<String, dynamic>()) : const VpnStats(),
+      warning = _str(j['warning']);
 
   /// `stopped`, `starting`, `running`, `stopping`, `failed`.
   final String state;
@@ -294,11 +301,16 @@ class VpnState {
   final String lastError;
   final VpnStats stats;
 
+  /// Set by the platform (macOS system VPN): `routes_overridden` — the
+  /// system sends traffic past the tunnel (another VPN's routes win).
+  final String warning;
+
   VpnState copyWith({String? state, String? lastError, VpnStats? stats}) => VpnState(
     state: state ?? this.state,
     mode: mode,
     lastError: lastError ?? this.lastError,
     stats: stats ?? this.stats,
+    warning: warning,
   );
 }
 

@@ -1,18 +1,32 @@
-// Code signing. Default: ad-hoc ("Sign to Run Locally"), which builds on
-// any Mac but changes the app's identity with every build, so macOS asks
-// again for access to the keychain item of the storage key.
+// Code signing of the app and its packet tunnel extension.
 //
-// With an Apple Development certificate, put into Signing.local.xcconfig
-// (gitignored, see Signing.local.xcconfig.example):
+// Default: ad-hoc ("Sign to Run Locally"). Builds on any Mac without an
+// Apple account, but without the system VPN (the Network Extension and
+// App Group entitlements need a provisioning profile; the app then offers
+// only the test proxy), and the app's identity changes with every build,
+// so macOS asks again for access to the keychain item of the storage key.
 //
+// With an Apple developer team, put into Signing.local.xcconfig
+// (gitignored, see Signing.local.xcconfig.example and app/README.md):
+//
+//   CODE_SIGN_STYLE = Automatic
 //   CODE_SIGN_IDENTITY = Apple Development
 //   DEVELOPMENT_TEAM = <your team ID>
+//   KVN_SYSTEM_VPN = YES
 //
-// No provisioning profile is needed: the app uses only sandbox
-// entitlements (network, user-selected files).
+// KVN_SYSTEM_VPN = YES signs both targets with the Network Extension
+// (packet-tunnel-provider) and App Group entitlements (*-VPN.entitlements);
+// Xcode then needs development provisioning profiles for
+// ru.fourqube.kvn.app and ru.fourqube.kvn.app.tunnel (automatic signing
+// creates them on the first build with -allowProvisioningUpdates).
 CODE_SIGN_STYLE = Manual
 CODE_SIGN_IDENTITY = -
 DEVELOPMENT_TEAM =
 PROVISIONING_PROFILE_SPECIFIER =
+KVN_SYSTEM_VPN = NO
 
 #include? "Signing.local.xcconfig"
+
+KVN_ENTITLEMENTS_SUFFIX_YES = -VPN
+KVN_ENTITLEMENTS_SUFFIX_NO =
+KVN_ENTITLEMENTS_SUFFIX = $(KVN_ENTITLEMENTS_SUFFIX_$(KVN_SYSTEM_VPN))

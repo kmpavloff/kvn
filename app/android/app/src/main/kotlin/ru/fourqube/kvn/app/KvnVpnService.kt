@@ -1,4 +1,4 @@
-package dev.kvn.app
+package ru.fourqube.kvn.app
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -315,8 +315,8 @@ class KvnVpnService : VpnService() {
     }
 
     companion object {
-        const val ACTION_CONNECT = "dev.kvn.app.vpn.CONNECT"
-        const val ACTION_DISCONNECT = "dev.kvn.app.vpn.DISCONNECT"
+        const val ACTION_CONNECT = "ru.fourqube.kvn.app.vpn.CONNECT"
+        const val ACTION_DISCONNECT = "ru.fourqube.kvn.app.vpn.DISCONNECT"
 
         // Codes of the bridge (the UI localizes them).
         const val CODE_PERMISSION = "vpn_permission_denied"

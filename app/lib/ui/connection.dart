@@ -153,9 +153,9 @@ class _StatusCard extends StatelessWidget {
   }
 }
 
-/// The connect button: the system VPN (Android), or the engine's local
-/// proxy labelled as the test mode where the platform has no VPN module
-/// yet (macOS).
+/// The connect button: the system VPN (Android; macOS builds signed for
+/// the packet tunnel extension), or the engine's local proxy labelled as
+/// the test mode where the build has no usable VPN module.
 class _ConnectCard extends StatelessWidget {
   const _ConnectCard({
     required this.vpn,
@@ -185,6 +185,7 @@ class _ConnectCard extends StatelessWidget {
         : switch (n.code) {
             'access_lost' || 'access_denied' => l.vpnStoppedAccess,
             'vpn_revoked' => l.vpnStoppedRevoked,
+            'vpn_failed' => l.vpnStoppedFailed,
             _ => l.vpnStopped,
           };
     return Card(
@@ -223,6 +224,14 @@ class _ConnectCard extends StatelessWidget {
                     : null,
               ),
             ),
+            if (on && systemVpn && vpn.warning == 'routes_overridden') ...[
+              const SizedBox(height: 12),
+              Text(
+                l.vpnRoutesOverridden,
+                key: const Key('connection.warning'),
+                style: TextStyle(color: theme.colorScheme.error),
+              ),
+            ],
             if (on) ...[
               const SizedBox(height: 16),
               if (!systemVpn) ...[

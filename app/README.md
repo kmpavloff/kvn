@@ -1,6 +1,6 @@
 # Приложение kvn (Flutter: macOS и Android)
 
-Приложение админа и клиента (`docs/M2.md`, разделы 2, 5, 6). Вся логика кластера — в Go-ядре (`core/kvncore`, интерфейс — `docs/CORE-API.md`); приложение вызывает `call(method, json)`, слушает события и рисует результат. На Android кнопка подключения включает системный VPN (`VpnService`, `docs/M2.md`, п. 7.1). На macOS VPN-модуля (Network Extension) пока нет: кнопка включает движок в **режиме прокси** (локальные SOCKS5 `127.0.0.1:10808` и HTTP `127.0.0.1:10809`), это помечено в интерфейсе как «Тестовый режим».
+Приложение админа и клиента (`docs/M2.md`, разделы 2, 5, 6). Вся логика кластера — в Go-ядре (`core/kvncore`, интерфейс — `docs/CORE-API.md`); приложение вызывает `call(method, json)`, слушает события и рисует результат. На Android кнопка подключения включает системный VPN (`VpnService`, `docs/M2.md`, п. 7.1). На macOS — системный VPN через расширение Network Extension (`macos/PacketTunnel`, `docs/M2.md`, п. 7.2), если сборка подписана для него (ниже, «Подпись на macOS»); иначе кнопка включает движок в **режиме прокси** (локальные SOCKS5 `127.0.0.1:10808` и HTTP `127.0.0.1:10809`), это помечено в интерфейсе как «Тестовый режим».
 
 ## Сборка
 
@@ -22,7 +22,11 @@ make app-test      # flutter analyze + flutter test
 
 ### Подпись на macOS
 
-По умолчанию — ad-hoc («Sign to Run Locally»): собирается на любом Mac, но идентичность приложения меняется с каждой сборкой, и macOS заново спрашивает доступ к элементу связки ключей. С сертификатом Apple Development скопируйте `macos/Runner/Configs/Signing.local.xcconfig.example` в `Signing.local.xcconfig` (в `.gitignore`) и впишите team ID. Профиль не нужен: у приложения только права песочницы (сеть — клиент и сервер, выбранные пользователем файлы).
+Идентификатор приложения — `ru.fourqube.kvn.app`, расширения VPN — `ru.fourqube.kvn.app.tunnel` (`macos/Runner/Configs/Identity.xcconfig`). Team ID в репозиторий не попадает: он только в `macos/Runner/Configs/Signing.local.xcconfig` (в `.gitignore`); права (`*.entitlements`) ссылаются на него через `$(TeamIdentifierPrefix)`. Три режима (`Signing.xcconfig`):
+
+1. **Ad-hoc** (по умолчанию, без локального файла): собирается на любом Mac без учётной записи Apple, но без системного VPN — у приложения только тестовый прокси, и интерфейс говорит, что эта сборка не подписана для VPN-модуля. Идентичность меняется с каждой сборкой, и macOS заново спрашивает доступ к элементу связки ключей.
+2. **Сертификат Apple Development без профиля:** скопируйте `Signing.local.xcconfig.example` в `Signing.local.xcconfig` и впишите team ID (`security find-identity -p codesigning`, team ID — OU сертификата). Связка ключей больше не спрашивает; VPN по-прежнему нет (`KVN_SYSTEM_VPN = NO`).
+3. **С системным VPN** (Network Extension, `docs/M2.md`, п. 7.2): в том же файле `CODE_SIGN_STYLE = Automatic` и `KVN_SYSTEM_VPN = YES`. Оба таргета подписываются правами `packet-tunnel-provider` и App Group `<team>.ru.fourqube.kvn.app` (`*-VPN.entitlements`), для этого нужны профили разработки. Их создаёт автоматическая подпись при первой сборке с `-allowProvisioningUpdates`, а профиль разработки macOS включает устройство — этот Mac должен быть зарегистрирован в команде. На новой машине (один раз): Xcode → Settings → Accounts — войти в учётную запись команды; затем `tool/macos_vpn_check.sh build --register-device` (разрешает Xcode зарегистрировать Mac, `-allowProvisioningDeviceRegistration`, и создать идентификаторы приложений и профили). Дальше `flutter build macos` и `flutter run` находят профили сами.
 
 ## Запуск
 
@@ -47,7 +51,7 @@ app/
     l10n/        app_en.arb, app_ru.arb
     platform.dart  каналы kvn/platform (информация, файлы, QR, «Поделиться», ссылки kvn://)
                    и kvn/vpn (системный VPN: подключить, отключить, почему выключился сам)
-  android/app/src/main/kotlin/dev/kvn/app/
+  android/app/src/main/kotlin/ru/fourqube/kvn/app/
     CoreBridge.kt    каналы kvn/core и kvn/core/events; ядро — одно на процесс (и для VPN)
     KvnVpnService.kt системный VPN: TUN → движок, уведомление, проверка доступа, always-on
     VpnBridge.kt     канал kvn/vpn: разрешение VPN (системное окно), запуск и остановка сервиса
@@ -58,12 +62,18 @@ app/
     CoreBridge.swift  каналы ядра; агенты и xray читаются прямо из бандла
     StorageKey.swift  ключ хранилища в связке ключей (generic password приложения)
     PlatformBridge.swift  файлы, QR из картинки (CoreImage), «Поделиться», сохранение, ссылки
+    VpnBridge.swift   канал kvn/vpn: конфигурация VPN (NETunnelProviderManager), состояние,
+                      счётчики от расширения, проверка доступа и маршрутов
+    Configs/          Identity (идентификаторы), AppInfo, Signing (+ Signing.local, не в git)
+  macos/PacketTunnel/ расширение Network Extension: utun → движок (KvnTunnel.xcframework)
+  macos/Shared/       TunnelShared.swift: группа приложений и файл профиля для расширения
   integration_test/  сквозные сценарии против настоящего узла (Docker)
   test/              модульные тесты клиента ядра и виджет-тесты с поддельным ядром
-  tool/              node_assets.sh (файлы серверов), it_node.sh (узел в Docker для проверок)
+  tool/              node_assets.sh (файлы серверов), it_node.sh (узел в Docker для проверок),
+                     macos_vpn_check.sh (проверка системного VPN на macOS)
 ```
 
-Имя приложения («kvn», рабочее) задаётся на платформе: `android/app/src/main/res/values/strings.xml` и `PRODUCT_NAME` в `macos/Runner/Configs/AppInfo.xcconfig`; интерфейс берёт его у платформы.
+Имя приложения («kvn», рабочее) задаётся на платформе: `android/app/src/main/res/values/strings.xml` и `KVN_APP_NAME` в `macos/Runner/Configs/Identity.xcconfig`; интерфейс берёт его у платформы.
 
 ## Тесты
 
@@ -89,8 +99,21 @@ KVN_IT_OUT=/tmp/kvn-it-android flutter drive -d emulator-5554 --driver test_driv
 tool/it_node.sh stop $KVN_IT_CONTAINER
 ```
 
-Интеграционные тесты включают тестовый прокси на всех платформах, в том числе на Android: приложение исключено из своего VPN, и запросы из теста туннель бы не показали.
+Интеграционные тесты включают тестовый прокси на всех платформах, в том числе на Android (приложение исключено из своего VPN, и запросы из теста туннель бы не показали) и на macOS (системному VPN нужны подписанная сборка и согласие человека).
 
-Системный VPN на Android проверяется снаружи приложения (так сделана проверка M2.5, `docs/M2.md`, п. 7.1): узел из `tool/it_node.sh`, админ — CLI `kvn` из временного каталога (`KVN_HOME` тоже временный), приглашение — `kvn device add ИМЯ --invite`, открыть его на эмуляторе — `adb shell am start -a android.intent.action.VIEW -d 'kvn://i/...' dev.kvn.app`, кнопки (в том числе системное окно VPN) нажимаются через `uiautomator dump` и `adb shell input tap`. Трафик — из оболочки эмулятора (`toybox nc`; оболочку VPN покрывает, приложение — нет); доказательство — рост счётчика устройства в `kvn usage` на объём загрузки (узел обновляет его раз в 10 с) и загрузка при выключенных Wi‑Fi и мобильной сети (`svc wifi disable; svc data disable`), когда единственный путь — `adb reverse` к узлу. Для проверок со сменой сети узлу нужен адрес, доступный по сети эмулятора: `kvn server add ... --address 10.0.2.2` (повторный запуск сохраняет состояние сервера).
+Системный VPN на Android проверяется снаружи приложения (так сделана проверка M2.5, `docs/M2.md`, п. 7.1): узел из `tool/it_node.sh`, админ — CLI `kvn` из временного каталога (`KVN_HOME` тоже временный), приглашение — `kvn device add ИМЯ --invite`, открыть его на эмуляторе — `adb shell am start -a android.intent.action.VIEW -d 'kvn://i/...' ru.fourqube.kvn.app`, кнопки (в том числе системное окно VPN) нажимаются через `uiautomator dump` и `adb shell input tap`. Трафик — из оболочки эмулятора (`toybox nc`; оболочку VPN покрывает, приложение — нет); доказательство — рост счётчика устройства в `kvn usage` на объём загрузки (узел обновляет его раз в 10 с) и загрузка при выключенных Wi‑Fi и мобильной сети (`svc wifi disable; svc data disable`), когда единственный путь — `adb reverse` к узлу. Для проверок со сменой сети узлу нужен адрес, доступный по сети эмулятора: `kvn server add ... --address 10.0.2.2` (повторный запуск сохраняет состояние сервера).
 
 `admin_flow_test` проходит весь путь админа (сеть → сервер с шагами → человек → устройства → приглашение → приём приглашения в том же приложении → прокси с настоящим трафиком → пауза и её причина у клиента → состояние сервера → настройки → диагностика без секретов) и сохраняет снимки экрана в `$KVN_IT_OUT`. Тесты работают в отдельном каталоге данных (`kvn-it-*`, только в отладочных сборках) и удаляют его в конце; настоящие данные приложения не трогаются. Узел после `server.add` закрывает вход по паролю, поэтому для каждого прогона нужен новый контейнер.
+
+Системный VPN на macOS проверяется так же снаружи — `tool/macos_vpn_check.sh` (нужны Docker, интернет, подпись с системным VPN):
+
+```sh
+cd app
+tool/macos_vpn_check.sh build      # подписанная отладочная сборка с расширением; --register-device в первый раз
+tool/macos_vpn_check.sh prepare    # узел, цель загрузки за узлом, приглашение; запускает приложение (--lan: узел по адресу в LAN)
+# руками: принять приглашение, «Подключить», в системном окне — «Разрешить»
+tool/macos_vpn_check.sh verify     # проверки PASS/FAIL, доказательства в build/vpn-check/evidence
+tool/macos_vpn_check.sh cleanup
+```
+
+Узел работает на этом же Mac, поэтому его выход в интернет шёл бы через полный туннель обратно в туннель (петля). Поэтому цель загрузки — контейнер в сети Docker (`192.0.0.130`), до которого доходит только узел: загрузка проходит только через туннель, и счётчик устройства на узле растёт на её объём. DoH-серверы движка (1.1.1.1, 8.8.8.8) по той же причине исключаются из туннеля аргументом запуска `-KvnTestExcludedRoutes`, который понимают только отладочные сборки; `-KvnDataDir it-vpncheck` (тоже только отладка) держит данные проверки отдельно от настоящих. Другой VPN с более узкими маршрутами (например, AmneziaVPN ставит `0/1` и `128.0/1`) перехватывает трафик в обход kvn — приложение предупреждает об этом, а для проверки его нужно выключить.

@@ -179,7 +179,7 @@ void main() {
         final platform = FakePlatform(systemVpn: true);
         final (t, _, c) = await pumpApp(tester, methods(), platform: platform);
         expect(find.text('Test mode'), findsNothing);
-        expect(find.textContaining('Android asks you to allow the VPN'), findsOneWidget);
+        expect(find.textContaining('the system asks you to allow the VPN'), findsOneWidget);
         await tapKey(tester, 'connection.toggle');
         await tester.pumpAndSettle();
         expect(platform.vpnConnects, 1);
@@ -205,7 +205,7 @@ void main() {
         final (_, _, c) = await pumpApp(tester, methods(), platform: platform);
         await tapKey(tester, 'connection.toggle');
         await tester.pumpAndSettle();
-        expect(find.text('Android did not allow the VPN. Tap Connect again and allow it.'), findsOneWidget);
+        expect(find.text('The system did not allow the VPN. Press Connect again and allow it.'), findsOneWidget);
         expect(c.vpn.state, 'stopped');
         expect(find.descendant(of: find.byKey(const Key('connection.toggle')), matching: find.text('Connect')), findsOneWidget);
       });
@@ -253,11 +253,80 @@ void main() {
         t.emit('vpn.state', {'state': 'stopped'});
         platform.notice(const VpnNotice('vpn_revoked'));
         await tester.pumpAndSettle();
-        expect(find.textContaining('another VPN app took over'), findsOneWidget);
+        expect(find.textContaining('another VPN took over'), findsOneWidget);
         // The next connect clears the notice.
         await tapKey(tester, 'connection.toggle');
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('connection.notice')), findsNothing);
+      });
+    });
+
+    group('system VPN (macOS: engine in the extension)', () {
+      Map<String, FakeMethod> methods() => {
+        'cluster.state': (_) => clusterJson(),
+        'profile.state': (_) => profileJson(),
+        'vpn.state': (_) => {'state': 'stopped'},
+      };
+
+      testWidgets('a tunnel that is already on shows as on at start', (tester) async {
+        final platform = FakePlatform(systemVpn: true)
+          ..vpnStateResponse = '{"result":{"state":"running","mode":"tun","stats":{"uplink":10,"downlink":2000}}}';
+        final (_, _, c) = await pumpApp(tester, methods(), platform: platform);
+        expect(c.vpn.state, 'running');
+        expect(find.text('Disconnect'), findsOneWidget);
+        expect(find.text('Test mode'), findsNothing);
+      });
+
+      testWidgets('state and counters come from the platform, not the core', (tester) async {
+        final platform = FakePlatform(systemVpn: true)..vpnStateResponse = '{"result":{"state":"stopped","mode":"tun"}}';
+        final (t, _, c) = await pumpApp(tester, methods(), platform: platform);
+        await tapKey(tester, 'connection.toggle');
+        await tester.pumpAndSettle();
+        expect(platform.vpnConnects, 1);
+        expect(t.requestsOf('vpn.start'), isEmpty);
+        platform.status({
+          'state': 'running',
+          'mode': 'tun',
+          'stats': {'uplink': 1000, 'downlink': 5000000},
+        });
+        await tester.pumpAndSettle();
+        expect(find.text('↑ 1 KB   ↓ 5 MB'), findsOneWidget);
+        expect(find.byKey(const Key('connection.warning')), findsNothing);
+
+        // Another VPN's routes win: said, the VPN stays on.
+        platform.status({'state': 'running', 'mode': 'tun', 'warning': 'routes_overridden'});
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('connection.warning')), findsOneWidget);
+        expect(find.textContaining('Not all traffic goes through the VPN'), findsOneWidget);
+        expect(c.vpn.state, 'running');
+
+        // Turned off in the system settings: the platform says so.
+        platform.status({'state': 'stopping', 'mode': 'tun'});
+        platform.status({'state': 'stopped', 'mode': 'tun'});
+        platform.notice(const VpnNotice('vpn_revoked'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('connection.warning')), findsNothing);
+        expect(find.textContaining('turned off in the system settings'), findsOneWidget);
+        expect(find.descendant(of: find.byKey(const Key('connection.toggle')), matching: find.text('Connect')), findsOneWidget);
+      });
+
+      testWidgets('the extension failing is not called a revocation', (tester) async {
+        final platform = FakePlatform(systemVpn: true)..vpnStateResponse = '{"result":{"state":"running","mode":"tun"}}';
+        await pumpApp(tester, methods(), platform: platform);
+        platform.status({'state': 'stopped', 'mode': 'tun'});
+        platform.notice(const VpnNotice('vpn_failed'));
+        await tester.pumpAndSettle();
+        expect(find.text('The VPN stopped because of an error.'), findsOneWidget);
+      });
+
+      testWidgets('status pushes are ignored in test mode (no usable extension)', (tester) async {
+        final platform = FakePlatform();
+        final (_, _, c) = await pumpApp(tester, methods(), platform: platform);
+        expect(find.text('Test mode'), findsOneWidget);
+        expect(find.textContaining('not signed for the VPN module'), findsOneWidget);
+        platform.status({'state': 'running', 'mode': 'tun'});
+        await tester.pumpAndSettle();
+        expect(c.vpn.state, 'stopped');
       });
     });
   });

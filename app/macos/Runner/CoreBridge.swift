@@ -14,10 +14,25 @@ final class CoreHolder: NSObject, KvncoreEventListenerProtocol {
   private var pending: [String] = []
   private let maxPending = 2000
 
+  private var profileObservers: [([String: Any]) -> Void] = []
+
+  /// Observes profile.changed events (the profile state); main thread.
+  func addProfileObserver(_ f: @escaping ([String: Any]) -> Void) {
+    DispatchQueue.main.async { self.profileObservers.append(f) }
+  }
+
   // KvncoreEventListener: called on a Go thread, in order.
   func onEvent(_ eventJSON: String?) {
     guard let json = eventJSON else { return }
     DispatchQueue.main.async {
+      if !self.profileObservers.isEmpty, json.contains("\"profile.changed\""),
+        let d = json.data(using: .utf8),
+        let e = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+        e["type"] as? String == "profile.changed",
+        let state = (e["data"] as? [String: Any])?["state"] as? [String: Any]
+      {
+        for f in self.profileObservers { f(state) }
+      }
       if let sink = self.sink {
         sink(json)
       } else {
@@ -48,6 +63,9 @@ final class CoreHolder: NSObject, KvncoreEventListenerProtocol {
     if core != nil { return Self.ok(info()) }
     var dir = NodeAssets.baseDir
     #if DEBUG
+      // Also from the command line (app/tool/macos_vpn_check.sh): open -a
+      // kvn.app --args -KvnDataDir it-vpncheck
+      let dataDir = dataDir ?? UserDefaults.standard.string(forKey: "KvnDataDir")
       if let dataDir, dataDir.range(of: "^[A-Za-z0-9._-]{1,64}$", options: .regularExpression) != nil {
         dir = dir.deletingLastPathComponent().appendingPathComponent("kvn-\(dataDir)", isDirectory: true)
       }
@@ -151,7 +169,7 @@ final class CoreBridge: NSObject, FlutterStreamHandler {
   private let events: FlutterEventChannel
   // Calls block while the method runs (up to ~30 s for network calls)
   // and may run concurrently.
-  private let queue = DispatchQueue(label: "dev.kvn.app.core", qos: .userInitiated, attributes: .concurrent)
+  private let queue = DispatchQueue(label: "ru.fourqube.kvn.app.core", qos: .userInitiated, attributes: .concurrent)
 
   init(messenger: FlutterBinaryMessenger) {
     methods = FlutterMethodChannel(name: "kvn/core", binaryMessenger: messenger)

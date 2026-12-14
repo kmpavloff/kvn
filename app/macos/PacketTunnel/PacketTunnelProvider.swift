@@ -1,0 +1,249 @@
+import Darwin
+import Foundation
+import KvnTunnel
+import NetworkExtension
+import os
+
+/// The system VPN's packet tunnel (docs/M2.md, 7.2): an app extension that
+/// gets a utun interface from the system and hands its file descriptor to
+/// the engine (kvntunnel, vpn.start mode "tun"). Only the engine runs here:
+/// no admin code, no device key, no network calls of its own besides the
+/// engine's. The app checks access and refreshes the profile; this process
+/// only refuses to start when the app's last known state is not "active".
+///
+/// The utun descriptor is found among the process's descriptors (a kernel
+/// control socket of com.apple.net.utun_control) instead of moving packets
+/// through packetFlow: xray's TUN inbound on Darwin reads and writes the
+/// utun framing itself when given a descriptor (xray.tun.fd, the iOS path
+/// of proxy/tun), so packets are not copied through Swift. packetFlow is
+/// never touched, so nothing else reads the descriptor.
+///
+/// Settings (differences from Android are explained in docs/M2.md, 7.2):
+/// - IPv4: all of it (default route), except the nodes' own addresses.
+/// - IPv6: an address and the default route too, so IPv6 cannot go past
+///   the tunnel; the node has no IPv6, so those connections fail there.
+/// - DNS: the system resolver for every domain is an address in the TUN's
+///   own /30, which the engine answers (port 53 hijack, DoH through the
+///   tunnel). The /30 is a connected route, so another VPN's routes cannot
+///   take these queries away.
+/// - The engine's own sockets (to the node) bypass the tunnel: the system
+///   does not route a packet tunnel provider's traffic into its tunnel.
+///
+/// Logs: lifecycle steps and error codes only; no addresses, names or
+/// profile data.
+final class PacketTunnelProvider: NEPacketTunnelProvider {
+  private let log = Logger(subsystem: TunnelShared.logSubsystem, category: "tunnel")
+  private let queue = DispatchQueue(label: "ru.fourqube.kvn.app.tunnel")
+  private var tunnel: KvntunnelTunnel?  // queue only
+
+  /// Soft limit of the Go heap (engine MemoryLimitMB): iOS gives a packet
+  /// tunnel about 50 MB in all; macOS is laxer, but the code is shared.
+  private static let memoryLimitMB = 30
+
+  override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+    let origin = options?["kvn.origin"] as? String ?? "system"
+    log.notice("start: \(origin, privacy: .public)")
+    queue.async { self.start(completionHandler) }
+  }
+
+  private func start(_ done: @escaping (Error?) -> Void) {
+    let cfg: TunnelConfig
+    do {
+      cfg = try TunnelConfig.load()
+    } catch {
+      return fail("not_enrolled", "no profile from the app (\(error))", done)
+    }
+    if cfg.access != "active" {
+      return fail("access_denied", "access is \(cfg.access)", done)
+    }
+    let hosts = cfg.serverHosts
+    guard let first = hosts.first else { return fail("no_profile", "the profile has no servers", done) }
+
+    // The nodes' addresses stay outside the tunnel: the app reaches the
+    // node directly (access checks work even when this tunnel is dead).
+    var excluded4: [NEIPv4Route] = []
+    var excluded6: [NEIPv6Route] = []
+    var remote: String?
+    for host in hosts {
+      for ip in Self.resolve(host) {
+        if remote == nil, host == first { remote = ip }
+        if ip.contains(":") {
+          if ip != "::1" { excluded6.append(NEIPv6Route(destinationAddress: ip, networkPrefixLength: 128)) }
+        } else if !ip.hasPrefix("127.") {
+          excluded4.append(NEIPv4Route(destinationAddress: ip, subnetMask: "255.255.255.255"))
+        }
+      }
+    }
+    #if DEBUG
+      // Tests only (app/tool/macos_vpn_check.sh): destinations the test node
+      // reaches the Internet through. The node runs in Docker on this Mac,
+      // so its own traffic would otherwise loop through this tunnel.
+      let proto = protocolConfiguration as? NETunnelProviderProtocol
+      for cidr in proto?.providerConfiguration?["test_excluded_routes"] as? [String] ?? [] {
+        let parts = cidr.split(separator: "/")
+        if parts.count == 2, let bits = Int(parts[1]), bits >= 0, bits <= 32, !parts[0].contains(":") {
+          excluded4.append(NEIPv4Route(destinationAddress: String(parts[0]), subnetMask: Self.mask4(bits)))
+        }
+      }
+    #endif
+
+    // The server address the system shows: an IP literal.
+    let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remote ?? first)
+    let v4 = NEIPv4Settings(addresses: [TunnelShared.tunAddress4], subnetMasks: [TunnelShared.tunMask4])
+    v4.includedRoutes = [NEIPv4Route.default()]
+    v4.excludedRoutes = excluded4
+    settings.ipv4Settings = v4
+    let v6 = NEIPv6Settings(addresses: [TunnelShared.tunAddress6], networkPrefixLengths: [NSNumber(value: TunnelShared.tunPrefix6)])
+    v6.includedRoutes = [NEIPv6Route.default()]
+    v6.excludedRoutes = excluded6
+    settings.ipv6Settings = v6
+    let dns = NEDNSSettings(servers: [TunnelShared.tunDNS])
+    dns.matchDomains = [""]  // every domain
+    settings.dnsSettings = dns
+    settings.mtu = NSNumber(value: TunnelShared.mtu)
+
+    setTunnelNetworkSettings(settings) { error in
+      self.queue.async {
+        if let error {
+          return self.fail("vpn_establish_failed", "network settings: \((error as NSError).code)", done)
+        }
+        self.startEngine(cfg, done)
+      }
+    }
+  }
+
+  private func startEngine(_ cfg: TunnelConfig, _ done: @escaping (Error?) -> Void) {
+    guard let fd = Self.utunDescriptor() else {
+      return fail("vpn_establish_failed", "no utun descriptor", done)
+    }
+    guard let t = KvntunnelNewTunnel(nil) else { return fail("failed", "no engine", done) }
+    let req: [String: Any] = [
+      "mode": "tun", "tun_fd": fd, "mtu": TunnelShared.mtu, "profile": cfg.profile,
+      "memory_limit_mb": Self.memoryLimitMB, "stats_interval_sec": -1,
+    ]
+    guard let reqData = try? JSONSerialization.data(withJSONObject: req),
+      let reqJSON = String(data: reqData, encoding: .utf8)
+    else { return fail("failed", "bad request", done) }
+    let out = t.call("vpn.start", requestJSON: reqJSON)
+    if let err = Self.errorOf(out) {
+      t.close()
+      return fail(err.code, err.message, done)
+    }
+    tunnel = t
+    log.notice("running")
+    done(nil)
+  }
+
+  override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+    log.notice("stop: reason \(reason.rawValue, privacy: .public)")
+    queue.async {
+      if let t = self.tunnel {
+        _ = t.call("vpn.stop", requestJSON: "{}")
+        t.close()
+        self.tunnel = nil
+      }
+      completionHandler()
+    }
+  }
+
+  /// Messages from the app: "state" → the engine's vpn.state envelope
+  /// (state and traffic counters).
+  override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+    let msg = String(data: messageData, encoding: .utf8) ?? ""
+    queue.async {
+      guard msg == "state" else {
+        completionHandler?(nil)
+        return
+      }
+      let out = self.tunnel?.call("vpn.state", requestJSON: "{}") ?? #"{"result":{"state":"stopped"}}"#
+      completionHandler?(out.data(using: .utf8))
+    }
+  }
+
+  private func fail(_ code: String, _ message: String, _ done: (Error?) -> Void) {
+    log.error("start failed: \(code, privacy: .public)")
+    done(NSError(domain: "ru.fourqube.kvn.tunnel", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(code): \(message)"]))
+  }
+
+  private static func errorOf(_ envelope: String) -> (code: String, message: String)? {
+    guard let data = envelope.data(using: .utf8),
+      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    else { return ("failed", "bad engine response") }
+    guard let e = obj["error"] as? [String: Any] else { return nil }
+    return (e["code"] as? String ?? "failed", e["message"] as? String ?? "")
+  }
+
+  /// The descriptor of this process's utun interface: a kernel control
+  /// socket connected to com.apple.net.utun_control (its control ID, from
+  /// CTLIOCGINFO, matches the peer address) whose UTUN_OPT_IFNAME answers
+  /// "utunN". Public syscalls and raw struct layouts only (sockaddr_ctl,
+  /// ctl_info are not in the iOS SDK), so the same works in an iOS
+  /// extension.
+  static func utunDescriptor() -> Int32? {
+    let sysprotoControl: Int32 = 2  // SYSPROTO_CONTROL
+    let utunOptIfname: Int32 = 2  // UTUN_OPT_IFNAME
+    let ctlID = utunControlID()
+    for fd: Int32 in 0...1024 {
+      var addr = sockaddr_storage()
+      var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+      let ok = withUnsafeMutablePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getpeername(fd, $0, &len) == 0 }
+      }
+      guard ok, Int32(addr.ss_family) == AF_SYSTEM else { continue }
+      if let ctlID {
+        // sockaddr_ctl: sc_len, sc_family (1 byte each), ss_sysaddr (2), sc_id (4), ...
+        let scID = withUnsafeBytes(of: &addr) { $0.load(fromByteOffset: 4, as: UInt32.self) }
+        if scID != ctlID { continue }
+      }
+      var ifname = [CChar](repeating: 0, count: Int(IFNAMSIZ))
+      var nameLen = socklen_t(ifname.count)
+      if getsockopt(fd, sysprotoControl, utunOptIfname, &ifname, &nameLen) == 0,
+        String(cString: ifname).hasPrefix("utun")
+      {
+        return fd
+      }
+    }
+    return nil
+  }
+
+  /// The kernel control ID of com.apple.net.utun_control (CTLIOCGINFO;
+  /// struct ctl_info is u_int32_t ctl_id + char ctl_name[96]).
+  static func utunControlID() -> UInt32? {
+    let ctliocginfo: UInt = 0xc064_4e03
+    var info = [UInt8](repeating: 0, count: 100)
+    let name = Array("com.apple.net.utun_control".utf8)
+    info.replaceSubrange(4..<(4 + name.count), with: name)
+    let probe = socket(PF_SYSTEM, SOCK_DGRAM, 2 /* SYSPROTO_CONTROL */)
+    if probe < 0 { return nil }
+    defer { close(probe) }
+    guard info.withUnsafeMutableBytes({ ioctl(probe, ctliocginfo, $0.baseAddress!) }) == 0 else { return nil }
+    return info.withUnsafeBytes { $0.load(as: UInt32.self) }
+  }
+
+  /// IP addresses of a host (an IP literal is returned as is). The lookup
+  /// runs before the tunnel's settings apply and bypasses the tunnel anyway.
+  static func resolve(_ host: String) -> [String] {
+    var hints = addrinfo(
+      ai_flags: AI_ADDRCONFIG, ai_family: AF_UNSPEC, ai_socktype: SOCK_STREAM, ai_protocol: 0,
+      ai_addrlen: 0, ai_canonname: nil, ai_addr: nil, ai_next: nil)
+    var res: UnsafeMutablePointer<addrinfo>?
+    guard getaddrinfo(host, nil, &hints, &res) == 0, let first = res else { return [] }
+    defer { freeaddrinfo(first) }
+    var out: [String] = []
+    var p: UnsafeMutablePointer<addrinfo>? = first
+    while let ai = p {
+      var buf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+      if getnameinfo(ai.pointee.ai_addr, ai.pointee.ai_addrlen, &buf, socklen_t(buf.count), nil, 0, NI_NUMERICHOST) == 0 {
+        let s = String(cString: buf)
+        if !out.contains(s) { out.append(s) }
+      }
+      p = ai.pointee.ai_next
+    }
+    return out
+  }
+
+  static func mask4(_ bits: Int) -> String {
+    let m: UInt32 = bits == 0 ? 0 : UInt32.max << (32 - UInt32(bits))
+    return "\(m >> 24 & 255).\(m >> 16 & 255).\(m >> 8 & 255).\(m & 255)"
+  }
+}

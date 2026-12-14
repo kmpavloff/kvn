@@ -1,25 +1,17 @@
 // Application-level settings for the Runner target.
 
-// The app's display name on macOS (working name; also the .app and
-// executable name). The Android name is app_name in
-// android/app/src/main/res/values/strings.xml; the Flutter UI reads it
-// from the platform (kvn/platform appInfo).
-PRODUCT_NAME = kvn
+#include "Identity.xcconfig"
 
-// The application's bundle identifier (also the keychain service prefix
-// of the storage key, StorageKey.swift).
-PRODUCT_BUNDLE_IDENTIFIER = dev.kvn.app
+// The app's display name on macOS (Identity.xcconfig). The Android name is
+// app_name in android/app/src/main/res/values/strings.xml; the Flutter UI
+// reads it from the platform (kvn/platform appInfo).
+PRODUCT_NAME = $(KVN_APP_NAME)
+
+PRODUCT_BUNDLE_IDENTIFIER = $(KVN_APP_BUNDLE_IDENTIFIER)
 
 // The Swift module of the app; "kvn" (from PRODUCT_NAME) would clash with
 // the core's framework module "Kvn" on a case-insensitive file system.
 PRODUCT_MODULE_NAME = KvnApp
-
-// The copyright displayed in application information
-PRODUCT_COPYRIGHT = Copyright © 2026 kvn
-
-// The oldest macOS: that of the Go runtime in the core (make apple builds
-// the core's macOS slices for the same version, MACOS_VERSION).
-MACOSX_DEPLOYMENT_TARGET = 13.0
 
 // The Go core (Kvn.xcframework, static) uses the system resolver.
 OTHER_LDFLAGS = $(inherited) -lresolv

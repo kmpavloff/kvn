@@ -11,7 +11,7 @@ val kvnAar: String =
         ?: rootProject.file("../../build/mobile/kvn.aar").absolutePath
 
 android {
-    namespace = "dev.kvn.app"
+    namespace = "ru.fourqube.kvn.app"
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
@@ -21,7 +21,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.kvn.app"
+        applicationId = "ru.fourqube.kvn.app"
         minSdk = 24 // the core's AAR is built for API 24 (Makefile ANDROID_API)
         targetSdk = 35
         versionCode = flutter.versionCode

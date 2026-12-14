@@ -69,8 +69,9 @@ class ItApp {
 /// The real platform, but the connect button runs the test proxy on every
 /// platform: these tests check traffic from inside the app, and on Android
 /// the app is excluded from its own system VPN (KvnVpnService), so its
-/// requests could not show that the tunnel works. The system VPN is
-/// checked on the emulator from outside the app (docs/M2.md, section 7).
+/// requests could not show that the tunnel works; on macOS the system VPN
+/// needs the user's consent and a signed build. The system VPN is checked
+/// from outside the app (docs/M2.md, section 7; app/tool/macos_vpn_check.sh).
 class _TestModePlatform implements PlatformServices {
   _TestModePlatform(this._p);
 
@@ -119,6 +120,12 @@ class _TestModePlatform implements PlatformServices {
 
   @override
   Stream<VpnNotice> get vpnNotices => _p.vpnNotices;
+
+  @override
+  Future<String?> vpnState() => _p.vpnState();
+
+  @override
+  Stream<Map<String, dynamic>> get vpnStatus => _p.vpnStatus;
 }
 
 /// Pumps frames for a while (the real core answers asynchronously).
