@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- kvn app icon, design "shield": a shield with a tunnel through it.
+     The glyph on the 108x108 canvas of an Android adaptive icon (the safe
+     zone is the circle of diameter 66 around the centre). Paths only;
+     tool/icon/make_icons.swift draws them in the glyph colour on the
+     icon's background and converts them to Android vector drawables. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108">
+  <path fill-rule="evenodd" d="M54 29.8 L74 37 V52.3 C74 64.88 65.73 74.4 54 79.08 C42.27 74.4 34 64.88 34 52.3 V37 Z M45.08 68.88 V59.53 A8.93 8.93 0 0 1 62.93 59.53 V68.88 Z"/>
+</svg>

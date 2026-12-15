@@ -5,7 +5,8 @@ import UniformTypeIdentifiers
 
 /// "kvn/platform": what the UI needs from the system besides the core —
 /// app info, picking a file (text, or an image with a QR code), sharing
-/// and saving text, and kvn:// links opened by the system.
+/// and saving text, kvn:// links opened by the system, and the app's
+/// language for the menu (AppLanguage).
 final class PlatformBridge: NSObject {
   static let maxText = 64 * 1024
 
@@ -35,6 +36,12 @@ final class PlatformBridge: NSObject {
       result(true)
     case "saveText":
       saveText(args["text"] as? String ?? "", fileName: args["fileName"] as? String ?? "kvn.txt", result)
+    case "appLanguage":
+      // The UI's settings file is the truth on macOS; it tells us.
+      result(nil)
+    case "setAppLanguage":
+      AppLanguage.set(args["code"] as? String ?? "")
+      result(nil)
     default:
       result(FlutterMethodNotImplemented)
     }
@@ -134,4 +141,125 @@ final class PlatformBridge: NSObject {
     }
     if let window { panel.beginSheetModal(for: window, completionHandler: done) } else { panel.begin(completionHandler: done) }
   }
+}
+
+/// The app's language for native texts: the main menu now, and what
+/// AppKit adds itself (Services, dictation, full screen, standard panels)
+/// from the next launch on, through the app's AppleLanguages default. The
+/// UI's own setting (Settings → Language, "as in the system" included)
+/// is the truth; it is sent here at every start and change.
+enum AppLanguage {
+  private static let key = "KvnAppLanguage"
+  static let supported = ["en", "ru"]
+
+  static func set(_ code: String) {
+    let d = UserDefaults.standard
+    d.set(code, forKey: key)
+    if code.isEmpty {
+      d.removeObject(forKey: "AppleLanguages")
+    } else {
+      d.set([code], forKey: "AppleLanguages")
+    }
+    MenuLanguage.apply(effective)
+  }
+
+  /// The chosen language, or the first of the system's that the app has.
+  static var effective: String {
+    if let code = UserDefaults.standard.string(forKey: key), supported.contains(code) { return code }
+    let system = UserDefaults(suiteName: UserDefaults.globalDomain)?.stringArray(forKey: "AppleLanguages")
+      ?? Locale.preferredLanguages
+    for tag in system {
+      let code = String(tag.prefix(while: { $0 != "-" && $0 != "_" }))
+      if supported.contains(code) { return code }
+    }
+    return "en"
+  }
+}
+
+/// Titles of the main menu (Base.lproj/MainMenu.xib, English) in the app's
+/// language, with the app's name for the template's APP_NAME.
+enum MenuLanguage {
+  private static var originals: [ObjectIdentifier: String] = [:]
+
+  static func apply(_ language: String) {
+    guard let menu = NSApp.mainMenu else { return }
+    let name = Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String ?? "kvn"
+    func title(_ english: String) -> String {
+      // FlutterAppDelegate may have put the name in already.
+      let key = english.replacingOccurrences(of: name, with: "APP_NAME")
+      let t = language == "ru" ? (russian[key] ?? key) : key
+      return t.replacingOccurrences(of: "APP_NAME", with: name)
+    }
+    func walk(_ menu: NSMenu) {
+      for item in menu.items where !item.isSeparatorItem {
+        let id = ObjectIdentifier(item)
+        let english = originals[id] ?? item.title
+        originals[id] = english
+        item.title = title(english)
+        if let sub = item.submenu {
+          let sid = ObjectIdentifier(sub)
+          let subEnglish = originals[sid] ?? sub.title
+          originals[sid] = subEnglish
+          sub.title = title(subEnglish)
+          walk(sub)
+        }
+      }
+    }
+    walk(menu)
+  }
+
+  // As in macOS's own Russian menus.
+  private static let russian: [String: String] = [
+    "About APP_NAME": "О программе APP_NAME",
+    "Preferences…": "Настройки…",
+    "Services": "Службы",
+    "Hide APP_NAME": "Скрыть APP_NAME",
+    "Hide Others": "Скрыть остальные",
+    "Show All": "Показать все",
+    "Quit APP_NAME": "Завершить APP_NAME",
+    "Edit": "Правка",
+    "Undo": "Отменить",
+    "Redo": "Повторить",
+    "Cut": "Вырезать",
+    "Copy": "Скопировать",
+    "Paste": "Вставить",
+    "Paste and Match Style": "Вставить и сохранить стиль",
+    "Delete": "Удалить",
+    "Select All": "Выбрать все",
+    "Find": "Найти",
+    "Find…": "Найти…",
+    "Find and Replace…": "Найти и заменить…",
+    "Find Next": "Найти далее",
+    "Find Previous": "Найти ранее",
+    "Use Selection for Find": "Найти выбранное",
+    "Jump to Selection": "Перейти к выбранному",
+    "Spelling and Grammar": "Правописание и грамматика",
+    "Show Spelling and Grammar": "Показать правописание и грамматику",
+    "Check Document Now": "Проверить документ",
+    "Check Spelling While Typing": "Проверять правописание при вводе",
+    "Check Grammar With Spelling": "Проверять грамматику и правописание",
+    "Correct Spelling Automatically": "Автоматически исправлять правописание",
+    "Substitutions": "Замены",
+    "Show Substitutions": "Показать замены",
+    "Smart Copy/Paste": "Смарт-копирование и вставка",
+    "Smart Quotes": "Смарт-кавычки",
+    "Smart Dashes": "Смарт-тире",
+    "Smart Links": "Смарт-ссылки",
+    "Data Detectors": "Распознавание данных",
+    "Text Replacement": "Замена текста",
+    "Transformations": "Преобразования",
+    "Make Upper Case": "Все прописные",
+    "Make Lower Case": "Все строчные",
+    "Capitalize": "Каждое слово с прописной",
+    "Speech": "Речь",
+    "Start Speaking": "Начать чтение вслух",
+    "Stop Speaking": "Остановить чтение вслух",
+    "View": "Вид",
+    "Enter Full Screen": "Войти в полноэкранный режим",
+    "Window": "Окно",
+    "Minimize": "Свернуть",
+    "Zoom": "Изменить масштаб",
+    "Bring All to Front": "Все окна — на передний план",
+    "Help": "Справка",
+  ]
 }

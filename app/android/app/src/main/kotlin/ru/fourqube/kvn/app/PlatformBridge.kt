@@ -26,8 +26,8 @@ import java.util.concurrent.Executors
 /**
  * "kvn/platform": what the UI needs from the system besides the core —
  * app info, picking a file (text or a QR image), scanning a QR code with
- * the camera, sharing and saving text, and kvn:// links opened by the
- * system.
+ * the camera, sharing and saving text, kvn:// links opened by the
+ * system, and the app's language for native texts (AppLocale).
  */
 internal class PlatformBridge(private val activity: Activity, messenger: BinaryMessenger) {
     private val main = Handler(Looper.getMainLooper())
@@ -43,6 +43,13 @@ internal class PlatformBridge(private val activity: Activity, messenger: BinaryM
     private fun onCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             "appInfo" -> result.success(appInfo())
+            // The app's language for native texts (AppLocale).
+            "appLanguage" -> result.success(AppLocale.get(activity))
+            "setAppLanguage" -> {
+                AppLocale.set(activity, call.argument<String>("code") ?: "")
+                KvnVpnService.languageChanged(activity.applicationContext)
+                result.success(null)
+            }
             "takeLink" -> {
                 result.success(pendingLink)
                 pendingLink = null

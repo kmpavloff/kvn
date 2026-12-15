@@ -94,4 +94,48 @@ func TestCoreAPIDoc(t *testing.T) {
 		}
 	}
 	t.Logf("%d methods, %d event types, %d error codes documented", len(methods), len(events), len(codes))
+
+	// Step message IDs (section 4, "Сообщения шагов"): every ID in the
+	// sources is in the table, and the table lists no others (the app's
+	// step_messages_test checks it translates every row).
+	steps := "connect|root_access|os|existing|packages|auto_upgrades|bbr|ssh_key|ssh_harden|firewall|fail2ban|xray|agent|units|init|start|records|self_check|reroot"
+	idRE := regexp.MustCompile(`"((?:` + steps + `)\.[a-z_]+)"`)
+	used := map[string]bool{}
+	for _, dir := range []string{"../../internal/provision", "../../internal/adminops"} {
+		files, _ := filepath.Glob(filepath.Join(dir, "*.go"))
+		for _, f := range files {
+			if strings.HasSuffix(f, "_test.go") {
+				continue
+			}
+			b, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range idRE.FindAllStringSubmatch(string(b), -1) {
+				used[m[1]] = true
+			}
+		}
+	}
+	listed := map[string]bool{}
+	for _, m := range regexp.MustCompile("(?m)^\\| `([a-z0-9_]+\\.[a-z0-9_]+)` \\| `(?:done|skipped|warning|failed|progress)` \\|").FindAllStringSubmatch(text, -1) {
+		listed[m[1]] = true
+	}
+	if len(used) < 60 {
+		t.Fatalf("found only %d step message IDs in the sources", len(used))
+	}
+	for _, kind := range []struct {
+		what     string
+		set, ref map[string]bool
+	}{{"is not documented", used, listed}, {"is documented but not used", listed, used}} {
+		var bad []string
+		for id := range kind.set {
+			if !kind.ref[id] {
+				bad = append(bad, id)
+			}
+		}
+		sort.Strings(bad)
+		for _, id := range bad {
+			t.Errorf("step message ID %s %s", id, kind.what)
+		}
+	}
 }

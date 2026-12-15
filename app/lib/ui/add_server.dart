@@ -138,7 +138,14 @@ class _AddServerScreenState extends State<AddServerScreen> {
           // "progress" lines refine a running step; keep its state.
           final prev = _steps[p.step];
           _steps[p.step] = p.status == 'progress' && prev != null
-              ? StepProgress(step: p.step, title: p.title, status: prev.status, message: p.message)
+              ? StepProgress(
+                  step: p.step,
+                  title: p.title,
+                  status: prev.status,
+                  message: p.message,
+                  messageId: p.messageId,
+                  messageArgs: p.messageArgs,
+                )
               : p;
         case LogProgress():
           _logs.add(p.text);
@@ -439,7 +446,14 @@ class _AddServerScreenState extends State<AddServerScreen> {
           const SizedBox(height: 4),
           Text(l.serverAddRunningText),
         ] else if (_phase == _Phase.done) ...[
-          _ResultCard(result: _result ?? const {}),
+          _ResultCard(
+            result: _result ?? const {},
+            warnings: [
+              for (final id in order)
+                if (_steps[id] case final s? when s.status == 'warning')
+                  '${stepTitle(l, id, s.title)}: ${stepMessage(l, s)}',
+            ],
+          ),
         ] else ...[
           InlineError(error: _error ?? CoreException('failed', '')),
         ],
@@ -509,21 +523,30 @@ class _StepTile extends StatelessWidget {
       dense: true,
       leading: SizedBox(width: 24, child: Center(child: icon)),
       title: Text(stepTitle(l, id, s?.title ?? '')),
-      subtitle: s == null || s.message.isEmpty ? null : Text(s.message),
+      subtitle: s == null ? null : _subtitle(stepMessage(l, s)),
     );
   }
 }
 
+Widget? _subtitle(String text) => text.isEmpty ? null : Text(text);
+
 class _ResultCard extends StatelessWidget {
-  const _ResultCard({required this.result});
+  const _ResultCard({required this.result, required this.warnings});
 
   final Map<String, dynamic> result;
+
+  /// The steps' warnings in the app's language ("title: message"); the
+  /// result's own `warnings` are the core's English text, shown only if
+  /// there were no step events.
+  final List<String> warnings;
 
   @override
   Widget build(BuildContext context) {
     final l = context.l;
     final theme = Theme.of(context);
-    final warnings = (result['warnings'] as List?)?.whereType<String>().toList() ?? const [];
+    final warnings = this.warnings.isNotEmpty
+        ? this.warnings
+        : (result['warnings'] as List?)?.whereType<String>().toList() ?? const <String>[];
     final p = KvnTokens.of(context).palette;
     return Card(
       color: p.goodSoft,

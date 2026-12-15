@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- KvnPalette.dark.background (lib/ui/theme.dart). -->
+    <color name="launch_background">#0F141A</color>
+</resources>

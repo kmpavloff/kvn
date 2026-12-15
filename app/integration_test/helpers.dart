@@ -126,6 +126,14 @@ class _TestModePlatform implements PlatformServices {
 
   @override
   Stream<Map<String, dynamic>> get vpnStatus => _p.vpnStatus;
+
+  // The tests' data is separate from the app's; so is their language: the
+  // installed app's native language stays as it is.
+  @override
+  Future<String?> appLanguage() async => null;
+
+  @override
+  Future<void> setAppLanguage(String code) async {}
 }
 
 /// Pumps frames for a while (the real core answers asynchronously).

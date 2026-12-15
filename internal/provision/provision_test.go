@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -99,18 +101,24 @@ func TestInstallXray(t *testing.T) {
 		return bin, nil
 	}
 	var msgs []string
-	progress := func(m string) { msgs = append(msgs, m) }
+	var ids []string
+	progress := func(n note) { msgs, ids = append(msgs, n.text), append(ids, n.id) }
 	node := &fakeNode{installed: []byte("old xray")}
 
-	msg, changed, err := installXray(context.Background(), node, "arm64", asset, get, progress)
+	n, changed, err := installXray(context.Background(), node, "arm64", asset, get, progress)
 	if err != nil || !changed || calls != 1 {
-		t.Fatalf("install: %q %v %v calls=%d", msg, changed, err, calls)
+		t.Fatalf("install: %q %v %v calls=%d", n.text, changed, err, calls)
 	}
+	msg := n.text
 	if !bytes.Equal(node.installed, bin) {
 		t.Fatal("node has a different binary")
 	}
 	if !strings.Contains(msg, "sha256 verified on the node") || !strings.Contains(strings.Join(msgs, "\n"), "uploading xray") {
 		t.Fatalf("msg %q, progress %q", msg, msgs)
+	}
+	// The UI gets IDs and values (docs/CORE-API.md, section 4).
+	if n.id != "xray.done" || n.args["bytes"] == "" || strings.Join(ids, ",") != "xray.obtain,xray.uploading" {
+		t.Fatalf("note %+v, progress IDs %q", n, ids)
 	}
 	for _, c := range node.cmds {
 		if strings.Contains(c, "curl") || strings.Contains(c, "github") || strings.Contains(c, "unzip") {
@@ -130,7 +138,7 @@ func TestInstallXrayRejectsWrongBinary(t *testing.T) {
 	asset := version.XrayAsset{Name: "Xray-test.zip", BinarySHA256: sha([]byte("pinned"))}
 	node := &fakeNode{}
 	get := func(context.Context, string, func(string)) ([]byte, error) { return []byte("tampered"), nil }
-	_, changed, err := installXray(context.Background(), node, "amd64", asset, get, func(string) {})
+	_, changed, err := installXray(context.Background(), node, "amd64", asset, get, func(note) {})
 	if err == nil || changed || !strings.Contains(err.Error(), "not uploaded") {
 		t.Fatalf("changed=%v err=%v", changed, err)
 	}
@@ -139,7 +147,7 @@ func TestInstallXrayRejectsWrongBinary(t *testing.T) {
 	}
 	// An error obtaining the archive is reported as such.
 	get = func(context.Context, string, func(string)) ([]byte, error) { return nil, errors.New("offline") }
-	if _, _, err := installXray(context.Background(), node, "amd64", asset, get, func(string) {}); err == nil ||
+	if _, _, err := installXray(context.Background(), node, "amd64", asset, get, func(note) {}); err == nil ||
 		!strings.Contains(err.Error(), "on this machine: offline") {
 		t.Fatalf("err = %v", err)
 	}
@@ -150,5 +158,45 @@ func TestPackagesNeedNoDownloadTools(t *testing.T) {
 		if p == "curl" || p == "wget" || p == "unzip" {
 			t.Errorf("node package list contains %s; xray is delivered from the admin machine", p)
 		}
+	}
+}
+
+// Step messages carry IDs and values for the UI next to the English text;
+// a step error keeps its ID and its chain.
+func TestStepMessageIDs(t *testing.T) {
+	var got []Event
+	r := &run{cfg: Config{Progress: func(e Event) { got = append(got, e) }}}
+	err := r.runSteps(context.Background(), []step{
+		{"a", "A", func(context.Context) (note, error) { return say("a.done", "all done", "n", "1"), nil }},
+		{"b", "B", func(context.Context) (note, error) { return note{}, warn("b.warn", "careful", "why", "x") }},
+		{"c", "C", func(context.Context) (note, error) {
+			return note{}, fmt.Errorf("wrapped: %w", failNote(ErrForeignCluster, "c.failed", "k", "v"))
+		}},
+	})
+	if !errors.Is(err, ErrForeignCluster) {
+		t.Fatalf("err = %v", err)
+	}
+	if len(got) != 6 {
+		t.Fatalf("events %+v", got)
+	}
+	if e := got[1]; e.Status != Done || e.Message != "all done" || e.MessageID != "a.done" || e.MessageArgs["n"] != "1" {
+		t.Errorf("done: %+v", e)
+	}
+	if e := got[3]; e.Status != Warning || e.Message != "careful" || e.MessageID != "b.warn" || e.MessageArgs["why"] != "x" {
+		t.Errorf("warning: %+v", e)
+	}
+	if len(r.res.Warnings) != 1 || r.res.Warnings[0] != "b: careful" {
+		t.Errorf("warnings %q", r.res.Warnings)
+	}
+	if e := got[5]; e.Status != Failed || e.Message != "wrapped: "+ErrForeignCluster.Error() || e.MessageID != "c.failed" || e.MessageArgs["k"] != "v" {
+		t.Errorf("failed: %+v", e)
+	}
+	b, _ := json.Marshal(got[1])
+	if want := `{"step":"a","title":"A","status":"done","message":"all done","message_id":"a.done","message_args":{"n":"1"}}`; string(b) != want {
+		t.Errorf("json %s", b)
+	}
+	b, _ = json.Marshal(got[0])
+	if want := `{"step":"a","title":"A","status":"running"}`; string(b) != want {
+		t.Errorf("json %s", b)
 	}
 }

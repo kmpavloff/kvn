@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -138,7 +139,7 @@ class KvnVpnService : VpnService() {
         Log.i(TAG, "start: " + if (fromUi) "app" else if (intent == null) "restart" else if (restore) "restore" else "system")
         // A start with startForegroundService must reach startForeground
         // even if it ends at once.
-        goForeground(statusNotification(getString(R.string.vpn_connecting), ""))
+        goForeground(statusNotification(text(R.string.vpn_connecting), ""))
         if (restore && !wantsOn(this)) {
             Log.i(TAG, "restore: the VPN was off")
             worker.execute { if (!running) main.post { stopSelf(startId) } }
@@ -148,12 +149,19 @@ class KvnVpnService : VpnService() {
         return START_STICKY
     }
 
+    // Android 13+: the app's language changed in the system settings.
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        createChannel(this)
+        worker.execute { refreshTexts() }
+    }
+
     override fun onRevoke() {
         // Another VPN app took over, or the user revoked the permission.
         Log.i(TAG, "revoked by the system")
         wantOn(this, false)
         val id = lastStartId
-        worker.execute { stop(Notice(CODE_REVOKED, getString(R.string.vpn_stopped_revoked)), id) }
+        worker.execute { stop(Notice(CODE_REVOKED, text(R.string.vpn_stopped_revoked)), id) }
     }
 
     override fun onDestroy() {
@@ -189,7 +197,7 @@ class KvnVpnService : VpnService() {
 
         val pfd = try {
             Builder()
-                .setSession(getString(R.string.app_name))
+                .setSession(text(R.string.app_name))
                 .setMtu(MTU)
                 .addAddress(TUN_ADDRESS, TUN_PREFIX)
                 .addRoute("0.0.0.0", 0)
@@ -215,7 +223,7 @@ class KvnVpnService : VpnService() {
         Log.i(TAG, "running")
         wantOn(this, true)
         main.post { armWatch() }
-        notifyStatus(getString(R.string.vpn_connected), getString(R.string.vpn_connected_text, clusterName))
+        notifyStatus(text(R.string.vpn_connected), text(R.string.vpn_connected_text, clusterName))
         getSystemService(NotificationManager::class.java).cancel(NOTE_STOPPED) // an old "why it stopped"
         // Access is checked by the core's link monitor: at once through
         // the tunnel (the stored state may be stale), when connections
@@ -247,7 +255,7 @@ class KvnVpnService : VpnService() {
         Log.i(TAG, "access lost: ${stateOf(state)}")
         wantOn(this, false)
         val reason = state.optJSONObject("status")?.optString("reason") ?: ""
-        stop(Notice(CODE_ACCESS_LOST, getString(R.string.vpn_stopped_access), stateOf(state), reason), startId)
+        stop(Notice(CODE_ACCESS_LOST, text(R.string.vpn_stopped_access), stateOf(state), reason), startId)
     }
 
     /**
@@ -261,9 +269,19 @@ class KvnVpnService : VpnService() {
         linkDown = down
         Log.i(TAG, "link: $state")
         if (down) {
-            notifyStatus(getString(R.string.vpn_no_link), getString(R.string.vpn_no_link_text))
+            notifyStatus(text(R.string.vpn_no_link), text(R.string.vpn_no_link_text))
         } else {
-            notifyStatus(getString(R.string.vpn_connected), getString(R.string.vpn_connected_text, clusterName))
+            notifyStatus(text(R.string.vpn_connected), text(R.string.vpn_connected_text, clusterName))
+        }
+    }
+
+    /** The app's language changed: the status notification says it anew. */
+    private fun refreshTexts() {
+        if (!running) return
+        if (linkDown) {
+            notifyStatus(text(R.string.vpn_no_link), text(R.string.vpn_no_link_text))
+        } else {
+            notifyStatus(text(R.string.vpn_connected), text(R.string.vpn_connected_text, clusterName))
         }
     }
 
@@ -333,7 +351,7 @@ class KvnVpnService : VpnService() {
         }
     }
 
-    private fun startFailedText(code: String) = getString(
+    private fun startFailedText(code: String) = text(
         when (code) {
             "not_enrolled" -> R.string.vpn_stopped_not_enrolled
             CODE_ACCESS_DENIED -> R.string.vpn_stopped_access
@@ -351,6 +369,9 @@ class KvnVpnService : VpnService() {
     }
 
     // --- notifications ---
+
+    /** A text in the app's language (AppLocale), not just the system's. */
+    private fun text(id: Int, vararg args: Any): String = AppLocale.localized(this).getString(id, *args)
 
     private fun goForeground(n: Notification) {
         try {
@@ -381,13 +402,13 @@ class KvnVpnService : VpnService() {
             .apply { if (text.isNotEmpty()) setContentText(text) }
             .setOngoing(true)
             .setContentIntent(openApp())
-            .addAction(Notification.Action.Builder(null, getString(R.string.vpn_disconnect), stop).build())
+            .addAction(Notification.Action.Builder(null, text(R.string.vpn_disconnect), stop).build())
             .build()
     }
 
     private fun showStopped(text: String) {
         val n = builder()
-            .setContentTitle(getString(R.string.vpn_stopped))
+            .setContentTitle(text(R.string.vpn_stopped))
             .setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setAutoCancel(true)
@@ -398,7 +419,7 @@ class KvnVpnService : VpnService() {
 
     private fun builder(): Notification.Builder {
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else @Suppress("DEPRECATION") Notification.Builder(this)
-        return b.setSmallIcon(R.drawable.ic_vpn).setShowWhen(false).setCategory(Notification.CATEGORY_SERVICE)
+        return b.setSmallIcon(R.drawable.ic_stat_kvn).setShowWhen(false).setCategory(Notification.CATEGORY_SERVICE)
     }
 
     private fun openApp(): PendingIntent = PendingIntent.getActivity(
@@ -498,9 +519,18 @@ class KvnVpnService : VpnService() {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(WANT_ON, on).commit()
         }
 
+        /**
+         * The app's language changed (AppLocale.set): the channel's name
+         * and a running VPN's notification follow. Main thread.
+         */
+        fun languageChanged(context: Context) {
+            createChannel(context)
+            instance?.let { s -> s.worker.execute { s.refreshTexts() } }
+        }
+
         fun createChannel(context: Context) {
             if (Build.VERSION.SDK_INT < 26) return
-            val ch = NotificationChannel(CHANNEL, context.getString(R.string.vpn_channel), NotificationManager.IMPORTANCE_LOW)
+            val ch = NotificationChannel(CHANNEL, AppLocale.localized(context).getString(R.string.vpn_channel), NotificationManager.IMPORTANCE_LOW)
             ch.setShowBadge(false)
             context.getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
         }

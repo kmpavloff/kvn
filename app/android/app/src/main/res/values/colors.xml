@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The screen background of the app (KvnPalette.light.background in
+         lib/ui/theme.dart): the launch screen and the window behind the
+         Flutter UI. Dark: values-night. -->
+    <color name="launch_background">#F2F4F7</color>
+</resources>

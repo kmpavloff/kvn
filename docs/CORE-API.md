@@ -149,7 +149,7 @@ interface EventListener { OnEvent(eventJSON string) }
 | Тип | `data` |
 |---|---|
 | `operation.started` | `{"operation_id", "method"}` |
-| `operation.progress` | `{"operation_id"}` и одно из: `"step": {"step", "title", "status", "message"}` — шаг установки (`status`: `running`, `done`, `skipped`, `warning`, `failed`, `progress`); `"log": "..."` — строка хода или предупреждения (например, `trusting host key SHA256:... on first use`); `"download": {"asset", "done", "total"}` — загрузка архива xray в байтах (`total` = -1, если размер неизвестен) |
+| `operation.progress` | `{"operation_id"}` и одно из: `"step": {"step", "title", "status", "message", "message_id", "message_args"}` — шаг установки (`status`: `running`, `done`, `skipped`, `warning`, `failed`, `progress`; `message_id` и `message_args` — ниже, «Сообщения шагов»); `"log": "..."` — строка хода или предупреждения (например, `trusting host key SHA256:... on first use`); `"download": {"asset", "done", "total"}` — загрузка архива xray в байтах (`total` = -1, если размер неизвестен) |
 | `operation.done` | `{"operation_id", "method", "result"}` |
 | `operation.failed` | `{"operation_id", "method", "error": {"code", "message"}}` |
 | `vpn.state` | `{"state": "stopped|starting|running|stopping|failed", "message"}` (`message` объясняет `failed`) |
@@ -160,6 +160,82 @@ interface EventListener { OnEvent(eventJSON string) }
 | `error` | `{"message"}` — событие не удалось закодировать (ошибка ядра) |
 
 Шаги `server.add` (`step`): `connect`, `root-access`, `os`, `existing`, `packages`, `auto-upgrades`, `bbr`, `ssh-key`, `ssh-harden`, `firewall`, `fail2ban`, `xray`, `agent`, `units`, `init`, `start`, `records`, `self-check`. Шаги `cluster.recover`: `connect`, `root-access`, `ssh-key`, `reroot`.
+
+**Сообщения шагов.** `title` и `message` — английский текст для CLI и журналов. Для перевода в интерфейсе шаг узнаётся по `step`, а сообщение — по `message_id` (если есть) с подстановкой значений из `message_args` (объект строк; объём — в байтах). Нет `message_id` — у сообщения нет постоянного вида (неожиданная ошибка, вывод команды на сервере): показывается `message` как есть. Незнакомые `step` и `message_id` (ядро новее приложения) показываются так же — `title` и `message`. Тест `TestCoreAPIDoc` проверяет, что каждый ID из исходников есть в этой таблице, а тест приложения `step_messages_test` — что у каждого ID из таблицы есть перевод.
+
+| `message_id` | Статус | `message_args` | Смысл |
+|---|---|---|---|
+| `connect.root` | `done` | `address` | вход под root |
+| `connect.cluster_key` | `done` | `address` | вход под root ключом кластера (сервер уже настраивался) |
+| `connect.user` | `done` | `address`, `user` | вход под пользователем с sudo |
+| `connect.no_password` | `failed` | `user` | ключ кластера не подходит, а пароля нет |
+| `connect.rejected` | `failed` | `user` | сервер не принял имя пользователя и пароль или ключ |
+| `connect.root_key_rejected` | `failed` | — | для root не подошёл ни ключ кластера, ни данный ключ |
+| `connect.root_password_rejected` | `failed` | — | вход root по паролю закрыт или у root нет пароля: нужен пользователь с sudo |
+| `root_access.not_needed` | `skipped` | — | уже root |
+| `root_access.done` | `done` | — | ключ кластера разрешён для root, дальше — под root |
+| `root_access.enabled` | `done` | `file` | то же, и вход root по ключу включён в `file` |
+| `root_access.root_login_failed` | `failed` | — | root не входит по ключу кластера (sshd не пускает root) |
+| `root_access.root_login_failed_reverted` | `failed` | — | то же, изменение sshd отменено |
+| `root_access.no_sudo` | `failed` | — | на сервере нет sudo |
+| `root_access.sudo_password_needed` | `failed` | `user` | sudo просит пароль, а его нет |
+| `root_access.sudo_password_wrong` | `failed` | `user` | sudo не принял пароль |
+| `root_access.sudo_denied` | `failed` | `user`, `detail` | пользователю нельзя выполнять команды от root |
+| `root_access.sudo_not_root` | `failed` | — | sudo не дал прав root |
+| `root_access.permit_failed` | `failed` | `before` | не удалось разрешить вход root по ключу, изменение отменено |
+| `os.done` | `done` | `os`, `arch` | система и архитектура |
+| `os.unsupported` | `failed` | `os`, `version` | система не поддерживается (нужны Debian 12+ или Ubuntu 22.04+) |
+| `os.unsupported_arch` | `failed` | `arch` | архитектура не поддерживается |
+| `os.not_root` | `failed` | — | команды выполняются не от root |
+| `os.port_in_use` | `failed` | `port`, `detail` | порт VPN занят другой программой |
+| `existing.fresh` | `skipped` | — | установки нет |
+| `existing.found` | `done` | `node` | найдена установка этого кластера, её состояние сохраняется |
+| `existing.foreign_cluster` | `failed` | `found`, `expected` | сервер принадлежит другому кластеру |
+| `packages.done` | `done` | — | система обновлена, пакеты установлены |
+| `packages.no_upgrade` | `done` | — | пакеты установлены без обновления системы |
+| `auto_upgrades.not_started` | `warning` | `error` | служба автообновлений не запустилась |
+| `bbr.done` | `done` | — | BBR включён |
+| `bbr.inactive` | `warning` | `file`, `now` | BBR не включился (ожидаемо в контейнерах) |
+| `ssh_key.done` | `done` | — | вход по ключу проверен |
+| `ssh_key.login_failed` | `failed` | — | вход по ключу кластера не работает |
+| `ssh_harden.done` | `done` | — | вход по паролю выключен, вход по ключу проверен |
+| `ssh_harden.key_login_failed` | `failed` | — | вход по ключу не работает, пароли не выключаются |
+| `ssh_harden.reverted` | `failed` | — | настройка SSH отменена из-за ошибки |
+| `firewall.done` | `done` | `ports` | открыты порты TCP |
+| `firewall.done_ufw` | `done` | `ports` | то же, и порт открыт в ufw |
+| `firewall.done_ufw_failed` | `done` | `ports`, `error` | то же, но ufw не открыл порт |
+| `firewall.no_nftables` | `warning` | `error` | nftables нет, брандмауэр не включён |
+| `firewall.load_failed` | `warning` | `error` | правила nftables не загрузились |
+| `firewall.not_enabled` | `warning` | `unit`, `error` | правила загружены, но служба не включена |
+| `firewall.rolled_back` | `failed` | — | с брандмауэром не открываются новые SSH-соединения, он отменён |
+| `fail2ban.done` | `done` | — | защита SSH работает |
+| `fail2ban.not_started` | `warning` | `error` | fail2ban не запустился |
+| `fail2ban.jail_inactive` | `warning` | `error` | защита SSH в fail2ban не включилась |
+| `xray.installed` | `skipped` | `version` | нужная сборка xray уже стоит |
+| `xray.obtain` | `progress` | — | архив xray готовится на этом устройстве (из сборки приложения, кэша или загрузки) |
+| `xray.uploading` | `progress` | `bytes` | xray загружается на сервер |
+| `xray.done` | `done` | `bytes`, `version` | xray загружен и проверен на сервере |
+| `xray.no_build` | `failed` | `arch` | нет сборки xray для архитектуры |
+| `xray.unavailable` | `failed` | `version`, `arch` | архив xray не получен на этом устройстве |
+| `xray.checksum` | `failed` | `version`, `arch` | контрольная сумма xray не совпала, на сервер не загружен |
+| `agent.up_to_date` | `skipped` | — | агент уже этой версии |
+| `agent.done` | `done` | `sha256` | агент установлен (начало контрольной суммы) |
+| `agent.checksum` | `failed` | — | контрольная сумма загруженного агента не совпала |
+| `units.unchanged` | `done` | — | службы не изменились |
+| `init.done` | `done` | `node` | ключи узла созданы |
+| `init.foreign_cluster` | `failed` | — | агент принадлежит другому кластеру |
+| `records.done` | `done` | `sent`, `new` | записи кластера переданы |
+| `records.unreachable` | `failed` | — | агент не отвечает |
+| `records.wrong_node` | `failed` | `node`, `expected` | отвечает не тот узел |
+| `records.rejected` | `failed` | — | агент отклонил записи |
+| `self_check.done` | `done` | `agent`, `xray`, `port` | агент и xray работают, порт слушается |
+| `self_check.done_tls` | `done` | `agent`, `xray`, `port` | то же, и маскировка TLS отвечает |
+| `self_check.tls_failed` | `warning` | `agent`, `xray`, `port`, `address`, `error` | проверка TLS с этого устройства не прошла (может быть из-за сети устройства) |
+| `self_check.unhealthy` | `failed` | `error` | xray не работает |
+| `self_check.not_listening` | `failed` | `port` | порт VPN никто не слушает |
+| `reroot.already_done` | `skipped` | — | сделано прерванным запуском раньше |
+| `reroot.resigned` | `progress` | `count` | записи переподписаны новым корневым ключом |
+| `reroot.done` | `done` | `node`, `from`, `to`, `backup` | узел перешёл в новый кластер, старая база сохранена |
 
 ## 5. Методы
 

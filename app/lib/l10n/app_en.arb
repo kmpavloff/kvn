@@ -483,5 +483,540 @@
   "blockExpired": "access period ended",
   "blockDeviceLimit": "over the device limit",
   "blockSetup": "setup not finished",
-  "blockUnknown": "no access"
+  "blockUnknown": "no access",
+  "smConnectRoot": "Connected to {address} as root",
+  "@smConnectRoot": {
+    "description": "Setup step message connect.root (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "address": {
+        "type": "String"
+      }
+    }
+  },
+  "smConnectClusterKey": "Connected to {address} as root with the network key",
+  "@smConnectClusterKey": {
+    "description": "Setup step message connect.cluster_key (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "address": {
+        "type": "String"
+      }
+    }
+  },
+  "smConnectUser": "Connected to {address} as {user}",
+  "@smConnectUser": {
+    "description": "Setup step message connect.user (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "address": {
+        "type": "String"
+      },
+      "user": {
+        "type": "String"
+      }
+    }
+  },
+  "smConnectNoPassword": "No password or key for {user}: the network key does not open this server yet.",
+  "@smConnectNoPassword": {
+    "description": "Setup step message connect.no_password (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "user": {
+        "type": "String"
+      }
+    }
+  },
+  "smConnectRejected": "The server did not accept {user} with this password or key. Check the user name, the password or the key.",
+  "@smConnectRejected": {
+    "description": "Setup step message connect.rejected (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "user": {
+        "type": "String"
+      }
+    }
+  },
+  "smConnectRootKeyRejected": "The server did not accept the key for root.",
+  "@smConnectRootKeyRejected": {
+    "description": "Setup step message connect.root_key_rejected (docs/CORE-API.md, section 4)"
+  },
+  "smConnectRootPasswordRejected": "The server did not let root in with the password. Password login for root is often off (the default on Debian and Ubuntu): log in as a user with sudo rights instead.",
+  "@smConnectRootPasswordRejected": {
+    "description": "Setup step message connect.root_password_rejected (docs/CORE-API.md, section 4)"
+  },
+  "smRootAccessNotNeeded": "Logged in as root, not needed",
+  "@smRootAccessNotNeeded": {
+    "description": "Setup step message root_access.not_needed (docs/CORE-API.md, section 4)"
+  },
+  "smRootAccessDone": "The network key opens root now; continuing as root",
+  "@smRootAccessDone": {
+    "description": "Setup step message root_access.done (docs/CORE-API.md, section 4)"
+  },
+  "smRootAccessEnabled": "The network key opens root now (root key login is enabled in {file}); continuing as root",
+  "@smRootAccessEnabled": {
+    "description": "Setup step message root_access.enabled (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "file": {
+        "type": "String"
+      }
+    }
+  },
+  "smRootAccessRootLoginFailed": "root cannot log in with the network key: the server's SSH settings may refuse root (AllowUsers, DenyUsers or Match rules), or the root account is locked.",
+  "@smRootAccessRootLoginFailed": {
+    "description": "Setup step message root_access.root_login_failed (docs/CORE-API.md, section 4)"
+  },
+  "smRootAccessRootLoginFailedReverted": "root cannot log in with the network key; the change of the SSH settings was undone.",
+  "@smRootAccessRootLoginFailedReverted": {
+    "description": "Setup step message root_access.root_login_failed_reverted (docs/CORE-API.md, section 4)"
+  },
+  "smRootAccessNoSudo": "sudo is not installed on the server: log in as root instead.",
+  "@smRootAccessNoSudo": {
+    "description": "Setup step message root_access.no_sudo (docs/CORE-API.md, section 4)"
+  },
+  "smRootAccessSudoPasswordNeeded": "sudo asks {user} for a password, but none was given.",
+  "@smRootAccessSudoPasswordNeeded": {
+    "description": "Setup step message root_access.sudo_password_needed (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "user": {
+        "type": "String"
+      }
+    }
+  },
+  "smRootAccessSudoPasswordWrong": "sudo did not accept the password of {user}.",
+  "@smRootAccessSudoPasswordWrong": {
+    "description": "Setup step message root_access.sudo_password_wrong (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "user": {
+        "type": "String"
+      }
+    }
+  },
+  "smRootAccessSudoDenied": "{user} may not run commands as root with sudo: {detail}",
+  "@smRootAccessSudoDenied": {
+    "description": "Setup step message root_access.sudo_denied (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "user": {
+        "type": "String"
+      },
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "smRootAccessSudoNotRoot": "sudo did not give root rights.",
+  "@smRootAccessSudoNotRoot": {
+    "description": "Setup step message root_access.sudo_not_root (docs/CORE-API.md, section 4)"
+  },
+  "smRootAccessPermitFailed": "Could not let root log in with a key (PermitRootLogin was {before}); the change was undone.",
+  "@smRootAccessPermitFailed": {
+    "description": "Setup step message root_access.permit_failed (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "before": {
+        "type": "String"
+      }
+    }
+  },
+  "smOsDone": "{os}, {arch}",
+  "@smOsDone": {
+    "description": "Setup step message os.done (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "os": {
+        "type": "String"
+      },
+      "arch": {
+        "type": "String"
+      }
+    }
+  },
+  "smOsUnsupported": "{os} {version} is not supported: the server needs Debian 12 or later, or Ubuntu 22.04 or later.",
+  "@smOsUnsupported": {
+    "description": "Setup step message os.unsupported (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "os": {
+        "type": "String"
+      },
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "smOsUnsupportedArch": "The processor architecture {arch} is not supported.",
+  "@smOsUnsupportedArch": {
+    "description": "Setup step message os.unsupported_arch (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "arch": {
+        "type": "String"
+      }
+    }
+  },
+  "smOsNotRoot": "Commands run without root rights.",
+  "@smOsNotRoot": {
+    "description": "Setup step message os.not_root (docs/CORE-API.md, section 4)"
+  },
+  "smOsPortInUse": "Port {port} is already used by another program: {detail}",
+  "@smOsPortInUse": {
+    "description": "Setup step message os.port_in_use (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "port": {
+        "type": "String"
+      },
+      "detail": {
+        "type": "String"
+      }
+    }
+  },
+  "smExistingFresh": "None, the server is clean",
+  "@smExistingFresh": {
+    "description": "Setup step message existing.fresh (docs/CORE-API.md, section 4)"
+  },
+  "smExistingFound": "Found a setup of this network (server {node}); it is kept",
+  "@smExistingFound": {
+    "description": "Setup step message existing.found (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "node": {
+        "type": "String"
+      }
+    }
+  },
+  "smExistingForeignCluster": "The server belongs to another kvn network; nothing was changed.",
+  "@smExistingForeignCluster": {
+    "description": "Setup step message existing.foreign_cluster (docs/CORE-API.md, section 4)"
+  },
+  "smPackagesDone": "System updated, packages installed",
+  "@smPackagesDone": {
+    "description": "Setup step message packages.done (docs/CORE-API.md, section 4)"
+  },
+  "smPackagesNoUpgrade": "Packages installed (system update skipped)",
+  "@smPackagesNoUpgrade": {
+    "description": "Setup step message packages.no_upgrade (docs/CORE-API.md, section 4)"
+  },
+  "smAutoUpgradesNotStarted": "Turned on, but the update service did not start: {error}",
+  "@smAutoUpgradesNotStarted": {
+    "description": "Setup step message auto_upgrades.not_started (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "smBbrDone": "On",
+  "@smBbrDone": {
+    "description": "Setup step message bbr.done (docs/CORE-API.md, section 4)"
+  },
+  "smBbrInactive": "Did not turn on (now: {now}); this is normal in containers",
+  "@smBbrInactive": {
+    "description": "Setup step message bbr.inactive (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "now": {
+        "type": "String"
+      }
+    }
+  },
+  "smSshKeyDone": "Key login works",
+  "@smSshKeyDone": {
+    "description": "Setup step message ssh_key.done (docs/CORE-API.md, section 4)"
+  },
+  "smSshKeyLoginFailed": "Login with the network key does not work; the setup stopped.",
+  "@smSshKeyLoginFailed": {
+    "description": "Setup step message ssh_key.login_failed (docs/CORE-API.md, section 4)"
+  },
+  "smSshHardenDone": "Password login off, key login works",
+  "@smSshHardenDone": {
+    "description": "Setup step message ssh_harden.done (docs/CORE-API.md, section 4)"
+  },
+  "smSshHardenKeyLoginFailed": "Login with the network key does not work, so password login stays on.",
+  "@smSshHardenKeyLoginFailed": {
+    "description": "Setup step message ssh_harden.key_login_failed (docs/CORE-API.md, section 4)"
+  },
+  "smSshHardenReverted": "Changing the SSH settings failed; the change was undone.",
+  "@smSshHardenReverted": {
+    "description": "Setup step message ssh_harden.reverted (docs/CORE-API.md, section 4)"
+  },
+  "smFirewallDone": "Open TCP ports: {ports}",
+  "@smFirewallDone": {
+    "description": "Setup step message firewall.done (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "ports": {
+        "type": "String"
+      }
+    }
+  },
+  "smFirewallDoneUfw": "Open TCP ports: {ports}; the port is open in ufw too",
+  "@smFirewallDoneUfw": {
+    "description": "Setup step message firewall.done_ufw (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "ports": {
+        "type": "String"
+      }
+    }
+  },
+  "smFirewallDoneUfwFailed": "Open TCP ports: {ports}; ufw did not open the port: {error}",
+  "@smFirewallDoneUfwFailed": {
+    "description": "Setup step message firewall.done_ufw_failed (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "ports": {
+        "type": "String"
+      },
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "smFirewallNoNftables": "nftables is unavailable, the firewall is off: {error}",
+  "@smFirewallNoNftables": {
+    "description": "Setup step message firewall.no_nftables (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "smFirewallLoadFailed": "Could not load the firewall rules: {error}",
+  "@smFirewallLoadFailed": {
+    "description": "Setup step message firewall.load_failed (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "smFirewallNotEnabled": "Rules loaded, but the {unit} service is not enabled: {error}",
+  "@smFirewallNotEnabled": {
+    "description": "Setup step message firewall.not_enabled (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "unit": {
+        "type": "String"
+      },
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "smFirewallRolledBack": "New SSH connections failed with the firewall on, so it was turned off again.",
+  "@smFirewallRolledBack": {
+    "description": "Setup step message firewall.rolled_back (docs/CORE-API.md, section 4)"
+  },
+  "smFail2banDone": "Active",
+  "@smFail2banDone": {
+    "description": "Setup step message fail2ban.done (docs/CORE-API.md, section 4)"
+  },
+  "smFail2banNotStarted": "fail2ban did not start: {error}",
+  "@smFail2banNotStarted": {
+    "description": "Setup step message fail2ban.not_started (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "smFail2banJailInactive": "SSH protection in fail2ban did not turn on: {error}",
+  "@smFail2banJailInactive": {
+    "description": "Setup step message fail2ban.jail_inactive (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "smXrayInstalled": "xray {version} is already installed",
+  "@smXrayInstalled": {
+    "description": "Setup step message xray.installed (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "version": {
+        "type": "String"
+      }
+    }
+  },
+  "smXrayObtain": "Preparing xray on this device",
+  "@smXrayObtain": {
+    "description": "Setup step message xray.obtain (docs/CORE-API.md, section 4)"
+  },
+  "smXrayUploading": "Uploading xray to the server ({size})",
+  "@smXrayUploading": {
+    "description": "Setup step message xray.uploading (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "smXrayDone": "Uploaded {size} and checked on the server",
+  "@smXrayDone": {
+    "description": "Setup step message xray.done (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "smXrayNoBuild": "There is no xray build for {arch}.",
+  "@smXrayNoBuild": {
+    "description": "Setup step message xray.no_build (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "arch": {
+        "type": "String"
+      }
+    }
+  },
+  "smXrayUnavailable": "Could not get xray {version} for {arch} on this device.",
+  "@smXrayUnavailable": {
+    "description": "Setup step message xray.unavailable (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "version": {
+        "type": "String"
+      },
+      "arch": {
+        "type": "String"
+      }
+    }
+  },
+  "smXrayChecksum": "The xray file for {arch} has a wrong checksum; it was not uploaded to the server.",
+  "@smXrayChecksum": {
+    "description": "Setup step message xray.checksum (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "arch": {
+        "type": "String"
+      }
+    }
+  },
+  "smAgentUpToDate": "This version is already installed",
+  "@smAgentUpToDate": {
+    "description": "Setup step message agent.up_to_date (docs/CORE-API.md, section 4)"
+  },
+  "smAgentDone": "Installed (sha256 {sha256}…)",
+  "@smAgentDone": {
+    "description": "Setup step message agent.done (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "sha256": {
+        "type": "String"
+      }
+    }
+  },
+  "smAgentChecksum": "The uploaded agent has a wrong checksum.",
+  "@smAgentChecksum": {
+    "description": "Setup step message agent.checksum (docs/CORE-API.md, section 4)"
+  },
+  "smUnitsUnchanged": "Unchanged",
+  "@smUnitsUnchanged": {
+    "description": "Setup step message units.unchanged (docs/CORE-API.md, section 4)"
+  },
+  "smInitDone": "Server {node}",
+  "@smInitDone": {
+    "description": "Setup step message init.done (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "node": {
+        "type": "String"
+      }
+    }
+  },
+  "smInitForeignCluster": "The agent on the server belongs to another kvn network.",
+  "@smInitForeignCluster": {
+    "description": "Setup step message init.foreign_cluster (docs/CORE-API.md, section 4)"
+  },
+  "smRecordsDone": "Sent: {sent}, new: {fresh}",
+  "@smRecordsDone": {
+    "description": "Setup step message records.done (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "sent": {
+        "type": "String"
+      },
+      "fresh": {
+        "type": "String"
+      }
+    }
+  },
+  "smRecordsUnreachable": "The kvn agent on the server does not answer.",
+  "@smRecordsUnreachable": {
+    "description": "Setup step message records.unreachable (docs/CORE-API.md, section 4)"
+  },
+  "smRecordsWrongNode": "A different server answers ({node} instead of {expected}).",
+  "@smRecordsWrongNode": {
+    "description": "Setup step message records.wrong_node (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "node": {
+        "type": "String"
+      },
+      "expected": {
+        "type": "String"
+      }
+    }
+  },
+  "smRecordsRejected": "The agent rejected the network data.",
+  "@smRecordsRejected": {
+    "description": "Setup step message records.rejected (docs/CORE-API.md, section 4)"
+  },
+  "smSelfCheckDone": "Agent {agent}, xray {xray}, port {port} open",
+  "@smSelfCheckDone": {
+    "description": "Setup step message self_check.done (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "agent": {
+        "type": "String"
+      },
+      "xray": {
+        "type": "String"
+      },
+      "port": {
+        "type": "String"
+      }
+    }
+  },
+  "smSelfCheckDoneTls": "Agent {agent}, xray {xray}, port {port} open, TLS camouflage works",
+  "@smSelfCheckDoneTls": {
+    "description": "Setup step message self_check.done_tls (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "agent": {
+        "type": "String"
+      },
+      "xray": {
+        "type": "String"
+      },
+      "port": {
+        "type": "String"
+      }
+    }
+  },
+  "smSelfCheckTlsFailed": "Agent {agent}, xray {xray}, port {port} open, but the TLS check from this device failed: {error}. The cause may be this device's network.",
+  "@smSelfCheckTlsFailed": {
+    "description": "Setup step message self_check.tls_failed (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "agent": {
+        "type": "String"
+      },
+      "xray": {
+        "type": "String"
+      },
+      "port": {
+        "type": "String"
+      },
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "smSelfCheckUnhealthy": "xray does not work on the server.",
+  "@smSelfCheckUnhealthy": {
+    "description": "Setup step message self_check.unhealthy (docs/CORE-API.md, section 4)"
+  },
+  "smSelfCheckNotListening": "Nothing listens on port {port}.",
+  "@smSelfCheckNotListening": {
+    "description": "Setup step message self_check.not_listening (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "port": {
+        "type": "String"
+      }
+    }
+  },
+  "smRerootAlreadyDone": "Already done earlier",
+  "@smRerootAlreadyDone": {
+    "description": "Setup step message reroot.already_done (docs/CORE-API.md, section 4)"
+  },
+  "smRerootResigned": "Network data re-signed with the new key: {count}",
+  "@smRerootResigned": {
+    "description": "Setup step message reroot.resigned (docs/CORE-API.md, section 4)",
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "smRerootDone": "The server moved to the new key; its old database is kept on the server",
+  "@smRerootDone": {
+    "description": "Setup step message reroot.done (docs/CORE-API.md, section 4)"
+  }
 }

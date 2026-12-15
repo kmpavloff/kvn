@@ -13,6 +13,15 @@ class AppDelegate: FlutterAppDelegate {
   }
   private var pendingURLs: [URL] = []
 
+  override init() {
+    super.init()
+    // The menu in the language of the last run, before the UI says it
+    // again (FlutterAppDelegate keeps applicationDidFinishLaunching).
+    NotificationCenter.default.addObserver(
+      forName: NSApplication.didFinishLaunchingNotification, object: nil, queue: .main
+    ) { _ in MenuLanguage.apply(AppLanguage.effective) }
+  }
+
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     return true
   }

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- kvn app icon, design "k": the letter k as a node with two routes.
+     The glyph on the 108x108 canvas of an Android adaptive icon (the safe
+     zone is the circle of diameter 66 around the centre). Paths only;
+     tool/icon/make_icons.swift draws them in the glyph colour on the
+     icon's background and converts them to Android vector drawables. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108">
+  <path fill="none" stroke-width="8.8" stroke-linecap="round" stroke-linejoin="round" d="M41.76 34.64 V73.36"/>
+  <path fill="none" stroke-width="8.8" stroke-linecap="round" stroke-linejoin="round" d="M66.4 34.64 L49.16 54 L66.4 73.36"/>
+  <path d="M70.72 54 A4.84 4.84 0 1 1 61.04 54 A4.84 4.84 0 1 1 70.72 54 Z"/>
+</svg>

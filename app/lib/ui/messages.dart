@@ -1,5 +1,6 @@
 import '../core/kvn_core.dart';
 import '../l10n/app_localizations.dart';
+import 'format.dart';
 
 /// A plain-language sentence for an error; [CoreException.message] is
 /// technical English and is shown only as "details".
@@ -101,6 +102,94 @@ String stepTitle(AppLocalizations l, String step, String fallback) => switch (st
   'reroot' => l.stepReroot,
   _ => fallback.isNotEmpty ? fallback : step,
 };
+
+/// The detail of a setup step in the app's language: by its message ID
+/// and values (docs/CORE-API.md, section 4, "Сообщения шагов"); falls
+/// back to the core's English message (no ID: an unexpected error or a
+/// command's output; an ID of a newer core).
+String stepMessage(AppLocalizations l, StepProgress s) => stepMessageText(l, s.messageId, s.messageArgs) ?? s.message;
+
+/// The translation of a step message ID, or null if the app does not
+/// know it.
+String? stepMessageText(AppLocalizations l, String id, Map<String, String> args) {
+  String a(String name) => args[name] ?? '';
+  // "22,443" reads as a decimal number in Russian.
+  String ports() => a('ports').split(',').join(', ');
+  return switch (id) {
+    'connect.root' => l.smConnectRoot(a('address')),
+    'connect.cluster_key' => l.smConnectClusterKey(a('address')),
+    'connect.user' => l.smConnectUser(a('address'), a('user')),
+    'connect.no_password' => l.smConnectNoPassword(a('user')),
+    'connect.rejected' => l.smConnectRejected(a('user')),
+    'connect.root_key_rejected' => l.smConnectRootKeyRejected,
+    'connect.root_password_rejected' => l.smConnectRootPasswordRejected,
+    'root_access.not_needed' => l.smRootAccessNotNeeded,
+    'root_access.done' => l.smRootAccessDone,
+    'root_access.enabled' => l.smRootAccessEnabled(a('file')),
+    'root_access.root_login_failed' => l.smRootAccessRootLoginFailed,
+    'root_access.root_login_failed_reverted' => l.smRootAccessRootLoginFailedReverted,
+    'root_access.no_sudo' => l.smRootAccessNoSudo,
+    'root_access.sudo_password_needed' => l.smRootAccessSudoPasswordNeeded(a('user')),
+    'root_access.sudo_password_wrong' => l.smRootAccessSudoPasswordWrong(a('user')),
+    'root_access.sudo_denied' => l.smRootAccessSudoDenied(a('user'), a('detail')),
+    'root_access.sudo_not_root' => l.smRootAccessSudoNotRoot,
+    'root_access.permit_failed' => l.smRootAccessPermitFailed(a('before')),
+    'os.done' => l.smOsDone(a('os'), a('arch')),
+    'os.unsupported' => l.smOsUnsupported(a('os'), a('version')),
+    'os.unsupported_arch' => l.smOsUnsupportedArch(a('arch')),
+    'os.not_root' => l.smOsNotRoot,
+    'os.port_in_use' => l.smOsPortInUse(a('port'), a('detail')),
+    'existing.fresh' => l.smExistingFresh,
+    'existing.found' => l.smExistingFound(a('node')),
+    'existing.foreign_cluster' => l.smExistingForeignCluster,
+    'packages.done' => l.smPackagesDone,
+    'packages.no_upgrade' => l.smPackagesNoUpgrade,
+    'auto_upgrades.not_started' => l.smAutoUpgradesNotStarted(a('error')),
+    'bbr.done' => l.smBbrDone,
+    'bbr.inactive' => l.smBbrInactive(a('now')),
+    'ssh_key.done' => l.smSshKeyDone,
+    'ssh_key.login_failed' => l.smSshKeyLoginFailed,
+    'ssh_harden.done' => l.smSshHardenDone,
+    'ssh_harden.key_login_failed' => l.smSshHardenKeyLoginFailed,
+    'ssh_harden.reverted' => l.smSshHardenReverted,
+    'firewall.done' => l.smFirewallDone(ports()),
+    'firewall.done_ufw' => l.smFirewallDoneUfw(ports()),
+    'firewall.done_ufw_failed' => l.smFirewallDoneUfwFailed(ports(), a('error')),
+    'firewall.no_nftables' => l.smFirewallNoNftables(a('error')),
+    'firewall.load_failed' => l.smFirewallLoadFailed(a('error')),
+    'firewall.not_enabled' => l.smFirewallNotEnabled(a('unit'), a('error')),
+    'firewall.rolled_back' => l.smFirewallRolledBack,
+    'fail2ban.done' => l.smFail2banDone,
+    'fail2ban.not_started' => l.smFail2banNotStarted(a('error')),
+    'fail2ban.jail_inactive' => l.smFail2banJailInactive(a('error')),
+    'xray.installed' => l.smXrayInstalled(a('version')),
+    'xray.obtain' => l.smXrayObtain,
+    'xray.uploading' => l.smXrayUploading(formatBytes(l, int.tryParse(a('bytes')) ?? 0)),
+    'xray.done' => l.smXrayDone(formatBytes(l, int.tryParse(a('bytes')) ?? 0)),
+    'xray.no_build' => l.smXrayNoBuild(a('arch')),
+    'xray.unavailable' => l.smXrayUnavailable(a('version'), a('arch')),
+    'xray.checksum' => l.smXrayChecksum(a('arch')),
+    'agent.up_to_date' => l.smAgentUpToDate,
+    'agent.done' => l.smAgentDone(a('sha256')),
+    'agent.checksum' => l.smAgentChecksum,
+    'units.unchanged' => l.smUnitsUnchanged,
+    'init.done' => l.smInitDone(a('node')),
+    'init.foreign_cluster' => l.smInitForeignCluster,
+    'records.done' => l.smRecordsDone(a('sent'), a('new')),
+    'records.unreachable' => l.smRecordsUnreachable,
+    'records.wrong_node' => l.smRecordsWrongNode(a('node'), a('expected')),
+    'records.rejected' => l.smRecordsRejected,
+    'self_check.done' => l.smSelfCheckDone(a('agent'), a('xray'), a('port')),
+    'self_check.done_tls' => l.smSelfCheckDoneTls(a('agent'), a('xray'), a('port')),
+    'self_check.tls_failed' => l.smSelfCheckTlsFailed(a('agent'), a('xray'), a('port'), a('error')),
+    'self_check.unhealthy' => l.smSelfCheckUnhealthy,
+    'self_check.not_listening' => l.smSelfCheckNotListening(a('port')),
+    'reroot.already_done' => l.smRerootAlreadyDone,
+    'reroot.resigned' => l.smRerootResigned(a('count')),
+    'reroot.done' => l.smRerootDone,
+    _ => null,
+  };
+}
 
 /// The order of server.add steps, to show the plan before it runs.
 const serverAddSteps = [

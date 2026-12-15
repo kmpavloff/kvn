@@ -739,4 +739,44 @@ void main() {
       expect(t.requestsOf('client.revoke'), isEmpty);
     });
   });
+
+  group('app language and the platform', () {
+    Map<String, FakeMethod> methods() => {
+      'vpn.state': (_) => {'state': 'stopped'},
+      'cluster.state': (_) => clusterJson(),
+      'profile.state': notEnrolled,
+    };
+
+    testWidgets("a platform that keeps no language is told the app's", (tester) async {
+      final p = FakePlatform();
+      final c = AppController(core: KvnCore(FakeTransport(methods())), platform: p);
+      await c.start();
+      expect(p.languageSets, ['']); // as in the system
+      await c.setLocale(const Locale('ru'));
+      expect(p.languageSets, ['', 'ru']);
+      c.dispose();
+    });
+
+    testWidgets("the platform's language wins, also when the system settings change it", (tester) async {
+      final p = FakePlatform()..nativeLanguage = 'ru';
+      final c = AppController(core: KvnCore(FakeTransport(methods())), platform: p);
+      await c.start();
+      expect(c.locale, const Locale('ru'));
+      expect(p.languageSets, isEmpty);
+      await c.setLocale(const Locale('en'));
+      expect(p.nativeLanguage, 'en');
+      await c.setLocale(null);
+      expect(p.nativeLanguage, '');
+      // Android 13+: Settings → Apps → kvn → Language.
+      p.nativeLanguage = 'ru-RU';
+      c.didChangeLocales(null);
+      await tester.pump();
+      expect(c.locale, const Locale('ru'));
+      p.nativeLanguage = '';
+      c.didChangeLocales(null);
+      await tester.pump();
+      expect(c.locale, isNull);
+      c.dispose();
+    });
+  });
 }

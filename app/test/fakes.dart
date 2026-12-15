@@ -118,6 +118,20 @@ class FakePlatform implements PlatformServices {
   @override
   Stream<Map<String, dynamic>> get vpnStatus => _status.stream;
 
+  /// The language the platform keeps (see [PlatformServices.appLanguage]);
+  /// [languageSets] records what the app told it.
+  String? nativeLanguage;
+  final List<String> languageSets = [];
+
+  @override
+  Future<String?> appLanguage() async => nativeLanguage;
+
+  @override
+  Future<void> setAppLanguage(String code) async {
+    languageSets.add(code);
+    nativeLanguage = code;
+  }
+
   @override
   Future<AppInfo> appInfo() async => AppInfo(
     name: 'kvn',

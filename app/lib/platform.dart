@@ -128,6 +128,16 @@ abstract class PlatformServices {
   /// [VpnState.warning] `routes_overridden`: the system sends traffic
   /// past the tunnel (another VPN's routes win).
   Stream<Map<String, dynamic>> get vpnStatus;
+
+  /// The app's language as the platform keeps it for its own texts
+  /// (Android: the VPN's notifications, also while the UI is not running;
+  /// on Android 13+ it is the system's per-app language, which the
+  /// system settings can change too): a language code, '' for the
+  /// system's, or null if the platform keeps none (never set; macOS).
+  Future<String?> appLanguage();
+
+  /// Tells the platform the app's language ('' = the system's).
+  Future<void> setAppLanguage(String code);
 }
 
 class ChannelPlatformServices implements PlatformServices {
@@ -211,4 +221,22 @@ class ChannelPlatformServices implements PlatformServices {
 
   @override
   Stream<Map<String, dynamic>> get vpnStatus => _status.stream;
+
+  @override
+  Future<String?> appLanguage() async {
+    try {
+      return await _channel.invokeMethod<String>('appLanguage');
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  @override
+  Future<void> setAppLanguage(String code) async {
+    try {
+      await _channel.invokeMethod<void>('setAppLanguage', {'code': code});
+    } on MissingPluginException {
+      // The platform keeps no language of its own.
+    }
+  }
 }

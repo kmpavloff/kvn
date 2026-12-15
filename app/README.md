@@ -58,13 +58,15 @@ app/
     VpnWatch.kt      процесс-сторож :watch: поднимает VPN, если процесс приложения умер с туннелем
     VpnBridge.kt     канал kvn/vpn: разрешение VPN (системное окно), запуск и остановка сервиса
     StorageKey.kt    ключ хранилища, обёрнутый ключом Android Keystore
+    AppLocale.kt     язык приложения для текстов Android (уведомления, канал, сканер QR)
     NodeAssets.kt    распаковка агентов и xray из APK по первому требованию
     PlatformBridge.kt  файлы, QR (камера и картинка, ZXing), «Поделиться», сохранение, ссылки
     ScanActivity.kt  экран сканера ZXing с отступами под системные панели (edge-to-edge)
   macos/Runner/
     CoreBridge.swift  каналы ядра; агенты и xray читаются прямо из бандла
     StorageKey.swift  ключ хранилища в связке ключей (generic password приложения)
-    PlatformBridge.swift  файлы, QR из картинки (CoreImage), «Поделиться», сохранение, ссылки
+    PlatformBridge.swift  файлы, QR из картинки (CoreImage), «Поделиться», сохранение, ссылки;
+                      язык меню (AppLanguage, MenuLanguage)
     VpnBridge.swift   канал kvn/vpn: конфигурация VPN (NETunnelProviderManager), состояние,
                       счётчики от расширения, проверка доступа и маршрутов
     Configs/          Identity (идентификаторы), AppInfo, Signing (+ Signing.local, не в git)
@@ -73,11 +75,32 @@ app/
   integration_test/  сквозные сценарии против настоящего узла (Docker)
   test/              модульные тесты клиента ядра и виджет-тесты с поддельным ядром; insets_test —
                      ничего не лежит под системными панелями и вырезом (Android 15 рисует edge-to-edge)
+  assets/icon/       исходники значка (SVG) и выбранный вариант (DESIGN)
   tool/              node_assets.sh (файлы серверов), it_node.sh (узел в Docker для проверок),
-                     macos_vpn_check.sh (проверка системного VPN на macOS)
+                     macos_vpn_check.sh (проверка системного VPN на macOS),
+                     icon/make_icons.swift (значки из assets/icon)
 ```
 
 Имя приложения («kvn», рабочее) задаётся на платформе: `android/app/src/main/res/values/strings.xml` и `KVN_APP_NAME` в `macos/Runner/Configs/Identity.xcconfig`; интерфейс берёт его у платформы.
+
+### Значок
+
+Значок — знак на холсте адаптивного значка Android (108×108, только `<path>`) в `assets/icon/<вариант>.svg`: `shield` (щит с проходом-туннелем, выбран) и `k` (буква k из узла и двух маршрутов). Выбранный вариант записан в `assets/icon/DESIGN`. Все растры и векторы делает `tool/icon/make_icons.swift` (нужен только macOS: SVG рисует AppKit, ничего не скачивается), из `app/`:
+
+```sh
+swift tool/icon/make_icons.swift                      # вариант из assets/icon/DESIGN
+swift tool/icon/make_icons.swift k                    # другой вариант (и поправить DESIGN)
+swift tool/icon/make_icons.swift --previews /tmp/icon # и образцы: 512 px, полоса 48/72/96 px на светлом и тёмном
+```
+
+Что получается: на Android — адаптивный значок (`mipmap-anydpi-v26`: фон `@color/ic_launcher_background` = основной синий палитры, передний слой и монохромный слой для тематических значков Android 13+, круглый вариант), PNG для API 24–25 во всех плотностях, значок уведомлений `ic_stat_kvn` (белый силуэт) и значок заставки `splash_icon`; на macOS — `AppIcon.appiconset` (16–1024 px: скруглённый квадрат с полями и тенью, как значки macOS). Сгенерированные файлы помечены «do not edit» и лежат в git. Заставка Android — фон экрана приложения (`@color/launch_background`, светлый и тёмный, как `KvnPalette.background`) со значком в середине: до Android 12 — `drawable/launch_background.xml`, с 12 — системная заставка (`values-v31`, `values-night-v31`).
+
+### Язык текстов платформы
+
+Язык из «Настройки → Язык» (в том числе «Как в системе») действует и на тексты, которые рисует не Flutter. Интерфейс сообщает его платформе при запуске и при смене (`kvn/platform`: `setAppLanguage`, `appLanguage`).
+
+- **Android** (`AppLocale.kt`): уведомления VPN (в том числе «почему выключился» и уведомления сервиса, запущенного без интерфейса — Always-on, восстановление после смерти процесса), имя канала уведомлений и экран сканера QR. На Android 13+ это системный язык приложения (`LocaleManager`): система хранит выбор, применяет его ко всем контекстам приложения и показывает в «Настройки → Приложения → kvn → Язык» (`res/xml/locales_config.xml`); если язык сменили там, интерфейс принимает его. До Android 13 — своя настройка в `SharedPreferences` и тексты через контекст с этой локалью (`createConfigurationContext`). Уведомление работающего VPN и имя канала обновляются сразу.
+- **macOS** (`PlatformBridge.swift`): главное меню (заголовки из `MainMenu.xib` переводятся на лету, вместо `APP_NAME` — имя приложения) и, со следующего запуска, то, что добавляет AppKit (через `AppleLanguages` приложения; `CFBundleLocalizations` в `Info.plist` объявляет en и ru).
 
 ## Тесты
 

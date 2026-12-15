@@ -256,32 +256,103 @@ final _screens = <(String, Future<void> Function(WidgetTester))>[
   (
     '10-add-server',
     (tester) async {
-      final (t, _) = await _pump(tester, _admin());
-      await _push(tester, const AddServerScreen());
-      await tester.enterText(find.byKey(const Key('server.host')), '203.0.113.5');
-      await tester.enterText(find.byKey(const Key('server.password')), 'password');
-      await tester.tap(find.byKey(const Key('server.start')));
-      await tester.pump();
-      await tester.pump();
-      final id = t.requestsOf('server.add').single['operation_id'] as String;
-      void step(String step, String status, [String message = '']) => t.emit('operation.progress', {
-        'operation_id': id,
-        'step': {'step': step, 'title': step, 'status': status, 'message': message},
+      final (t, id) = await _addServer(tester);
+      final step = _stepEmitter(t, id);
+      step('connect', 'done', 'connected to 203.0.113.5:22 as root', 'connect.root', {'address': '203.0.113.5:22'});
+      step('root-access', 'skipped', 'logged in as root', 'root_access.not_needed');
+      step('os', 'done', 'Debian GNU/Linux 12 (bookworm), amd64', 'os.done', {
+        'os': 'Debian GNU/Linux 12 (bookworm)',
+        'arch': 'amd64',
       });
-      t.emit('operation.started', {'operation_id': id, 'method': 'server.add'});
-      step('connect', 'done', 'вход как root');
-      step('root-access', 'done');
-      step('os', 'done', 'Debian GNU/Linux 12 (bookworm), amd64');
-      step('existing', 'skipped');
-      step('packages', 'running', 'curl, ca-certificates, nftables');
+      step('existing', 'skipped', 'fresh server', 'existing.fresh');
+      step('packages', 'running');
       t.emit('operation.progress', {
         'operation_id': id,
         'log': 'trusting host key SHA256:Qm9vZ3JhcGhpdGVLZXk1234abcd on first use',
       });
-      await tester.pump(const Duration(milliseconds: 500));
-      await tester.pump(const Duration(milliseconds: 500));
-      // Unfocus the text fields of the form that was there before.
-      FocusManager.instance.primaryFocus?.unfocus();
+      await _settle(tester);
+    },
+  ),
+  (
+    '10b-add-server-done',
+    (tester) async {
+      final (t, id) = await _addServer(tester);
+      final step = _stepEmitter(t, id);
+      for (final e in _addServerRun) {
+        step(e.$1, e.$2, e.$3, e.$4, e.$5);
+      }
+      // Progress reaches the screen before the outcome (as with the
+      // real core, whose events come one by one).
+      await tester.pump();
+      t.emit('operation.done', {
+        'operation_id': id,
+        'method': 'server.add',
+        'result': {
+          'name': 'Амстердам',
+          'node_id': 'n-1a2b3c',
+          'os': 'Debian GNU/Linux 12 (bookworm)',
+          'arch': 'amd64',
+          'host_key': 'SHA256:Qm9vZ3JhcGhpdGVLZXk1234abcd',
+          'warnings': ['bbr: config written to /etc/sysctl.d/90-kvn.conf but not active (now: cubic pfifo_fast)'],
+        },
+      });
+      await _settle(tester);
+    },
+  ),
+  (
+    '10c-add-server-failed',
+    (tester) async {
+      final (t, id) = await _addServer(tester);
+      final step = _stepEmitter(t, id);
+      step('connect', 'done', 'connected to 203.0.113.5:22 as admin', 'connect.user', {
+        'address': '203.0.113.5:22',
+        'user': 'admin',
+      });
+      step(
+        'root-access',
+        'failed',
+        'provision: user cannot use sudo: sudo did not accept the password of admin',
+        'root_access.sudo_password_wrong',
+        {'user': 'admin'},
+      );
+      await tester.pump();
+      t.emit('operation.failed', {
+        'operation_id': id,
+        'method': 'server.add',
+        'error': {
+          'code': 'no_sudo',
+          'message': 'root-access: provision: user cannot use sudo: sudo did not accept the password of admin',
+        },
+      });
+      await _settle(tester);
+    },
+  ),
+  (
+    '10d-add-server-steps',
+    (tester) async {
+      final (t, id) = await _addServer(tester);
+      final step = _stepEmitter(t, id);
+      for (final e in _addServerRun) {
+        step(e.$1, e.$2, e.$3, e.$4, e.$5);
+      }
+      // Progress reaches the screen before the outcome (as with the
+      // real core, whose events come one by one).
+      await tester.pump();
+      t.emit('operation.done', {
+        'operation_id': id,
+        'method': 'server.add',
+        'result': {
+          'name': 'Амстердам',
+          'node_id': 'n-1a2b3c',
+          'os': 'Debian GNU/Linux 12 (bookworm)',
+          'arch': 'amd64',
+          'host_key': 'SHA256:Qm9vZ3JhcGhpdGVLZXk1234abcd',
+          'warnings': ['bbr: config written to /etc/sysctl.d/90-kvn.conf but not active (now: cubic pfifo_fast)'],
+        },
+      });
+      await _settle(tester);
+      // The step list below the outcome.
+      await tester.drag(find.byType(SingleChildScrollView).first, const Offset(0, -900));
       await tester.pump(const Duration(milliseconds: 500));
     },
   ),
@@ -294,6 +365,88 @@ final _screens = <(String, Future<void> Function(WidgetTester))>[
     },
   ),
 ];
+
+/// Opens the add-server wizard and starts a setup; the operation's ID.
+Future<(FakeTransport, String)> _addServer(WidgetTester tester) async {
+  final (t, _) = await _pump(tester, _admin());
+  await _push(tester, const AddServerScreen());
+  await tester.enterText(find.byKey(const Key('server.host')), '203.0.113.5');
+  await tester.enterText(find.byKey(const Key('server.password')), 'password');
+  await tester.tap(find.byKey(const Key('server.start')));
+  await tester.pump();
+  await tester.pump();
+  final id = t.requestsOf('server.add').single['operation_id'] as String;
+  t.emit('operation.started', {'operation_id': id, 'method': 'server.add'});
+  return (t, id);
+}
+
+/// Emits step events as the core does: English text, message ID, values.
+void Function(String, String, [String, String, Map<String, String>]) _stepEmitter(FakeTransport t, String id) =>
+    (step, status, [message = '', messageId = '', args = const {}]) => t.emit('operation.progress', {
+      'operation_id': id,
+      'step': {
+        'step': step,
+        'title': step,
+        'status': status,
+        'message': message,
+        if (messageId.isNotEmpty) 'message_id': messageId,
+        if (args.isNotEmpty) 'message_args': args,
+      },
+    });
+
+/// A whole server.add run, as the core reports it (a container: BBR stays off).
+const _addServerRun = <(String, String, String, String, Map<String, String>)>[
+  ('connect', 'done', 'connected to 203.0.113.5:22 as root', 'connect.root', {'address': '203.0.113.5:22'}),
+  ('root-access', 'skipped', 'logged in as root', 'root_access.not_needed', {}),
+  (
+    'os',
+    'done',
+    'Debian GNU/Linux 12 (bookworm), amd64',
+    'os.done',
+    {'os': 'Debian GNU/Linux 12 (bookworm)', 'arch': 'amd64'},
+  ),
+  ('existing', 'skipped', 'fresh server', 'existing.fresh', {}),
+  ('packages', 'done', 'system upgraded, packages installed', 'packages.done', {}),
+  ('auto-upgrades', 'done', '', '', {}),
+  (
+    'bbr',
+    'warning',
+    'config written to /etc/sysctl.d/90-kvn.conf but not active (now: cubic pfifo_fast); this is expected in containers',
+    'bbr.inactive',
+    {'file': '/etc/sysctl.d/90-kvn.conf', 'now': 'cubic pfifo_fast'},
+  ),
+  ('ssh-key', 'done', 'key login verified', 'ssh_key.done', {}),
+  ('ssh-harden', 'done', 'password login disabled, key login verified', 'ssh_harden.done', {}),
+  ('firewall', 'done', 'allowing tcp 22,443', 'firewall.done', {'ports': '22,443'}),
+  ('fail2ban', 'done', 'sshd jail active', 'fail2ban.done', {}),
+  (
+    'xray',
+    'done',
+    'uploaded 15.2 MB, sha256 verified on the node; Xray 26.11.9',
+    'xray.done',
+    {'bytes': '15200000', 'version': 'Xray 26.11.9'},
+  ),
+  ('agent', 'done', 'sha256 4f2a9c0d1e3b5a7c…', 'agent.done', {'sha256': '4f2a9c0d1e3b5a7c'}),
+  ('units', 'done', '', '', {}),
+  ('init', 'done', 'node n-1a2b3c', 'init.done', {'node': 'n-1a2b3c'}),
+  ('start', 'done', '', '', {}),
+  ('records', 'done', '3 sent, 3 new', 'records.done', {'sent': '3', 'new': '3'}),
+  (
+    'self-check',
+    'done',
+    'agent 0.1.0, xray 26.11.9, port 443 listening',
+    'self_check.done',
+    {'agent': '0.1.0', 'xray': '26.11.9', 'port': '443'},
+  ),
+];
+
+Future<void> _settle(WidgetTester tester) async {
+  await tester.pump(const Duration(milliseconds: 500));
+  await tester.pump(const Duration(milliseconds: 500));
+  // Unfocus the text fields of the form that was there before.
+  FocusManager.instance.primaryFocus?.unfocus();
+  await tester.pump(const Duration(milliseconds: 500));
+}
 
 Future<void> _capture(WidgetTester tester, String path) async {
   final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(_boundary));

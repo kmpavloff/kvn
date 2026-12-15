@@ -88,6 +88,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     } catch (_) {
       // Settings are optional.
     }
+    await _syncLanguage();
     try {
       final open = await core.open(dataDir: dataDir);
       xrayBundled = open['xray_bundled'] == true;
@@ -277,11 +278,47 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> setLocale(Locale? l) async {
     localeValue.value = l;
     notifyListeners();
+    try {
+      await platform.setAppLanguage(l?.languageCode ?? '');
+    } catch (_) {
+      // The UI's own setting still applies.
+    }
+    await _saveLocale(l);
+  }
+
+  Future<void> _saveLocale(Locale? l) async {
     final f = _settingsFile;
     if (f == null) return;
     await f.parent.create(recursive: true);
     await f.writeAsString(jsonEncode({'locale': l?.languageCode}));
   }
+
+  /// The platform's texts (Android notifications) follow the app's
+  /// language. Where the platform keeps the language (Android), its value
+  /// wins: Android 13+ lets the user change the app's language in the
+  /// system settings as well. Otherwise (never set, macOS) the app tells
+  /// the platform its own setting.
+  Future<void> _syncLanguage() async {
+    try {
+      final native = await platform.appLanguage();
+      if (native == null) {
+        await platform.setAppLanguage(locale?.languageCode ?? '');
+        return;
+      }
+      final want = native.isEmpty ? null : Locale(native.split(RegExp('[-_]')).first);
+      if (want?.languageCode == locale?.languageCode) return;
+      localeValue.value = want;
+      notifyListeners();
+      await _saveLocale(want);
+    } catch (_) {
+      // Optional, as the settings file.
+    }
+  }
+
+  // Android 13+: the system settings changed the app's language (or the
+  // app did, through setAppLanguage).
+  @override
+  void didChangeLocales(List<Locale>? locales) => unawaited(_syncLanguage());
 
   @override
   void dispose() {

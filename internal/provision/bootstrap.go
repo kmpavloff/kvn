@@ -77,16 +77,16 @@ func passwordAuth(pw string) []ssh.AuthMethod {
 // the SSH library error lists only the attempted method names.
 func rootAuthError(err error, havePassword, haveKey bool) error {
 	if haveKey && !havePassword {
-		return fmt.Errorf("%w (%v): neither the cluster SSH key nor the given key is authorized for root",
-			ErrRootLoginRejected, err)
+		return failNote(fmt.Errorf("%w (%v): neither the cluster SSH key nor the given key is authorized for root",
+			ErrRootLoginRejected, err), "connect.root_key_rejected")
 	}
 	if havePassword {
-		return fmt.Errorf("%w (%v): root password login may be disabled on the server "+
+		return failNote(fmt.Errorf("%w (%v): root password login may be disabled on the server "+
 			"(PermitRootLogin prohibit-password is the default on Debian and Ubuntu) or root may have no password; "+
-			"log in as a user with sudo rights instead", ErrRootLoginRejected, err)
+			"log in as a user with sudo rights instead", ErrRootLoginRejected, err), "connect.root_password_rejected")
 	}
-	return fmt.Errorf("%w (%v): the cluster SSH key is not authorized for root and no password was given",
-		ErrRootLoginRejected, err)
+	return failNote(fmt.Errorf("%w (%v): the cluster SSH key is not authorized for root and no password was given",
+		ErrRootLoginRejected, err), "connect.no_password", "user", "root")
 }
 
 // runner runs a remote shell command; *sshx.Client implements it.
@@ -146,7 +146,7 @@ func (s *sudo) check(ctx context.Context) error {
 	if _, err := s.c.Run(ctx, "command -v sudo >/dev/null 2>&1", nil); err != nil {
 		var ee *sshx.ExitError
 		if errors.As(err, &ee) {
-			return fmt.Errorf("%w: sudo is not installed on the server; log in as root instead", ErrNoSudo)
+			return failNote(fmt.Errorf("%w: sudo is not installed on the server; log in as root instead", ErrNoSudo), "root_access.no_sudo")
 		}
 		return err
 	}
@@ -157,17 +157,20 @@ func (s *sudo) check(ctx context.Context) error {
 		low := strings.ToLower(msg)
 		switch {
 		case s.password == "" && strings.Contains(low, "password is required"):
-			return fmt.Errorf("%w: sudo asks %s for a password, but none was given", ErrNoSudo, s.user)
+			return failNote(fmt.Errorf("%w: sudo asks %s for a password, but none was given", ErrNoSudo, s.user),
+				"root_access.sudo_password_needed", "user", s.user)
 		case strings.Contains(low, "incorrect password") || strings.Contains(low, "no password was provided"):
-			return fmt.Errorf("%w: sudo did not accept the password of %s", ErrNoSudo, s.user)
+			return failNote(fmt.Errorf("%w: sudo did not accept the password of %s", ErrNoSudo, s.user),
+				"root_access.sudo_password_wrong", "user", s.user)
 		}
-		return fmt.Errorf("%w: %s may not run commands as root with sudo: %s", ErrNoSudo, s.user, lastLine(msg))
+		return failNote(fmt.Errorf("%w: %s may not run commands as root with sudo: %s", ErrNoSudo, s.user, lastLine(msg)),
+			"root_access.sudo_denied", "user", s.user, "detail", lastLine(msg))
 	}
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(out) != "0" {
-		return fmt.Errorf("%w: sudo did not give root (uid %q)", ErrNoSudo, strings.TrimSpace(out))
+		return failNote(fmt.Errorf("%w: sudo did not give root (uid %q)", ErrNoSudo, strings.TrimSpace(out)), "root_access.sudo_not_root")
 	}
 	return nil
 }
@@ -210,7 +213,8 @@ func permitRootKeyLogin(ctx context.Context, s *sudo) (revert func(), err error)
 	}
 	fail := func(cause error) error {
 		revert()
-		return fmt.Errorf("could not allow root key login (PermitRootLogin was %s), change reverted: %w", before, cause)
+		return failNote(fmt.Errorf("could not allow root key login (PermitRootLogin was %s), change reverted: %w", before, cause),
+			"root_access.permit_failed", "before", before)
 	}
 	if _, err := s.run(ctx, "sshd -t"); err != nil {
 		return nil, fail(err)

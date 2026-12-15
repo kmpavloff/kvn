@@ -44,6 +44,8 @@ sealed class OperationProgress {
         title: step['title'] as String? ?? '',
         status: step['status'] as String? ?? '',
         message: step['message'] as String? ?? '',
+        messageId: step['message_id'] as String? ?? '',
+        messageArgs: {for (final e in ((step['message_args'] as Map?) ?? const {}).entries) '${e.key}': '${e.value}'},
       );
     }
     final dl = d['download'];
@@ -63,12 +65,27 @@ sealed class OperationProgress {
 /// A step of server setup or recovery; [status] is `running`, `done`,
 /// `skipped`, `warning`, `failed` or `progress`.
 class StepProgress extends OperationProgress {
-  const StepProgress({required this.step, required this.title, required this.status, required this.message});
+  const StepProgress({
+    required this.step,
+    required this.title,
+    required this.status,
+    required this.message,
+    this.messageId = '',
+    this.messageArgs = const {},
+  });
 
   final String step;
+
+  /// The core's English title and message (shown when the app has no
+  /// translation, see stepTitle and stepMessage).
   final String title;
   final String status;
   final String message;
+
+  /// What [message] says, for the app's own text (docs/CORE-API.md,
+  /// section 4, "Сообщения шагов"); empty for a message without an ID.
+  final String messageId;
+  final Map<String, String> messageArgs;
 }
 
 /// A progress or warning line (e.g. trusting a host key on first use).

@@ -217,7 +217,7 @@ func (a *Admin) Recover(ctx context.Context, req RecoverRequest) (*RecoverResult
 	oldID := info.ClusterID
 	if oldID == newID {
 		reporter(ctx).Step(provision.Event{Step: "reroot", Title: rerootTitle, Status: provision.Skipped,
-			Message: "already done by an earlier, interrupted run"})
+			Message: "already done by an earlier, interrupted run", MessageID: "reroot.already_done"})
 	} else if err := reroot(ctx, c, api, info, priv); err != nil {
 		// Do not leave the new cluster key behind on a failed recovery.
 		if uerr := provision.UnauthorizeKey(context.WithoutCancel(ctx), c, authorized); uerr != nil {
@@ -320,13 +320,15 @@ func reroot(ctx context.Context, c *sshx.Client, api *agentapi.Client, info *age
 	}
 	r := reporter(ctx)
 	r.Step(provision.Event{Step: "reroot", Title: rerootTitle, Status: provision.Progress,
-		Message: fmt.Sprintf("%d records re-signed with the new root key", len(carry))})
+		Message: fmt.Sprintf("%d records re-signed with the new root key", len(carry)), MessageID: "reroot.resigned",
+		MessageArgs: map[string]string{"count": fmt.Sprint(len(carry))}})
 	res, err := provision.Reroot(ctx, c, agentapi.RerootRequest{RootKey: priv.Public().(ed25519.PublicKey), Records: carry})
 	if err != nil {
 		return err
 	}
 	r.Step(provision.Event{Step: "reroot", Title: rerootTitle, Status: provision.Done,
-		Message: fmt.Sprintf("node %s moved from cluster %s to %s; old database saved as %s", res.NodeID, res.OldClusterID, res.ClusterID, res.Backup)})
+		Message:   fmt.Sprintf("node %s moved from cluster %s to %s; old database saved as %s", res.NodeID, res.OldClusterID, res.ClusterID, res.Backup),
+		MessageID: "reroot.done", MessageArgs: map[string]string{"node": res.NodeID, "from": res.OldClusterID, "to": res.ClusterID, "backup": res.Backup}})
 	logf(ctx, "  root key %s loses access", info.ClusterID)
 	for _, id := range dropped {
 		logf(ctx, "  admin key %s loses access", id)
