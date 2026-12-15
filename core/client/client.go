@@ -31,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,9 +68,12 @@ func (f *FileKeyStore) SaveDeviceKey(seed []byte) error {
 	return writeFile(f.Dir, "device.key", seed)
 }
 
+// dialFunc dials through a tunnel.
+type dialFunc = func(ctx context.Context, network, addr string) (net.Conn, error)
+
 // Tunnel opens a tunnel with an engine profile (JSON) for client API
 // calls; tests replace it.
-type tunnelFunc func(profileJSON string) (dial func(ctx context.Context, network, addr string) (net.Conn, error), stop func(), err error)
+type tunnelFunc func(profileJSON string) (dial dialFunc, stop func(), err error)
 
 // SetTunnel replaces how the client opens its short-lived client API
 // tunnels (default: the embedded engine without local inbounds). For
@@ -126,12 +130,18 @@ type stored struct {
 	Records  []state.Record `json:"records"`
 	// RetiredRoots are roots this device left through a root change; a
 	// node can never move it back to one of them.
-	RetiredRoots [][]byte         `json:"retired_roots,omitempty"`
-	NodeID       string           `json:"node_id"`
-	Usage        clientapi.Usage  `json:"usage"`
-	Status       clientapi.Status `json:"status"`
-	UpdatedAt    time.Time        `json:"updated_at"`
-	RootChanged  *time.Time       `json:"root_changed_at,omitempty"`
+	RetiredRoots [][]byte `json:"retired_roots,omitempty"`
+	// NodeID is the node whose observations (usage, status) are stored:
+	// the one that served the last profile.
+	NodeID string `json:"node_id"`
+	// LastNode is the last working node: requests through a temporary
+	// tunnel try it first, and the engine starts with it. Absent in state
+	// files of older versions (NodeID stands in, see lastWorking).
+	LastNode    string           `json:"last_node,omitempty"`
+	Usage       clientapi.Usage  `json:"usage"`
+	Status      clientapi.Status `json:"status"`
+	UpdatedAt   time.Time        `json:"updated_at"`
+	RootChanged *time.Time       `json:"root_changed_at,omitempty"`
 }
 
 // State is what the app shows (JSON from AcceptInvite, Refresh, State).
@@ -247,19 +257,15 @@ func (c *Client) AcceptInvite(link string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	req := clientapi.NewRequest(clientapi.MethodEnroll, inv.ClusterID(), "", inv.DeviceID, c.now())
-	req.DeviceKey = key.Public().(ed25519.PublicKey)
-	req.Token = inv.Token
-	req.Sign(key)
-	var p clientapi.Profile
-	if err := c.call(context.Background(), ep, clientapi.PathEnroll, req, &p, callTimeout); err != nil {
-		return "", fmt.Errorf("client: enroll: %w", err)
+	p, err := c.enroll(inv, ep, key)
+	if err != nil {
+		return "", err
 	}
 	if p.RootChange != nil || p.ClusterID != inv.ClusterID() {
 		return "", errors.New("client: the server moved to another cluster key since the invite was made; ask for a new invite")
 	}
 	s := &stored{RootKey: inv.RootKey, DeviceID: inv.DeviceID}
-	if err := s.merge(&p, c.now()); err != nil {
+	if err := s.merge(p, c.now()); err != nil {
 		return "", err
 	}
 	if err := c.save(s); err != nil {
@@ -268,34 +274,121 @@ func (c *Client) AcceptInvite(link string) (string, error) {
 	return s.stateJSON("")
 }
 
-// Refresh fetches the profile through a temporary tunnel with the
-// device's own credentials. If that fails, it asks the node for the
+// enroll sends the enrollment to the invite's nodes in order, each
+// through its own temporary tunnel, until one answers. Only a node that
+// cannot be reached is skipped: any answer of a node (invite_used,
+// invite_expired, ...) is final, so a real refusal is not taken to the
+// next node, where a node that has not heard of the first enrollment
+// could let a second key in.
+func (c *Client) enroll(inv *invite.Invite, ep *profile.Profile, key ed25519.PrivateKey) (*clientapi.Profile, error) {
+	var first error
+	for i := range ep.Servers {
+		req := clientapi.NewRequest(clientapi.MethodEnroll, inv.ClusterID(), "", inv.DeviceID, c.now())
+		req.DeviceKey = key.Public().(ed25519.PublicKey)
+		req.Token = inv.Token
+		req.Sign(key)
+		var p clientapi.Profile
+		err := c.call(context.Background(), single(ep, i), clientapi.PathEnroll, req, &p, callTimeout)
+		if err == nil {
+			return &p, nil
+		}
+		var apiErr *clientapi.Error
+		if errors.As(err, &apiErr) {
+			return nil, fmt.Errorf("client: enroll: %w", err)
+		}
+		if first == nil {
+			first = err
+		}
+	}
+	if len(ep.Servers) > 1 {
+		return nil, fmt.Errorf("client: enroll: none of the invite's %d servers answered: %w", len(ep.Servers), first)
+	}
+	return nil, fmt.Errorf("client: enroll: %w", first)
+}
+
+// Refresh fetches the profile with the device's own credentials, through
+// a temporary tunnel to one node at a time: the last working node first,
+// then the others. A node that does not know the device's enrollment
+// (unauthorized) or is not the node asked for (wrong_node) sends it on to
+// the next. If the device's tunnels fail, it asks the nodes for the
 // device's status through the enrollment user, so a paused or revoked
 // device learns why instead of seeing a connection error.
 func (c *Client) Refresh() (string, error) {
-	return c.refresh(context.Background(), nil, callTimeout)
+	return c.refresh(context.Background(), nil, true, callTimeout)
 }
 
 // RefreshThrough is Refresh through an engine that is already running
-// with this device's profile (the working tunnel).
+// with this device's profile (the working tunnel): the request goes to
+// the engine's node; if that node cannot serve the device (it does not
+// know the enrollment) or the tunnel fails, the other nodes are asked
+// through temporary tunnels, as in Refresh.
 func (c *Client) RefreshThrough(e *engine.Engine) (string, error) {
 	if e == nil {
 		return c.Refresh()
 	}
-	return c.refresh(context.Background(), e.DialContext, callTimeout)
+	via := runningTunnel(e)
+	if via == nil {
+		return c.Refresh()
+	}
+	return c.refresh(context.Background(), via, true, callTimeout)
 }
 
 // CheckThrough is RefreshThrough for a quick health check of the running
-// tunnel: each of its calls (through the tunnel, then through the
-// enrollment user) is bounded by timeout, and all end with ctx.
+// tunnel: the profile is asked only of the engine's node, through the
+// tunnel (an answer of any kind means the link works); then, if the
+// tunnel failed, the status through the enrollment user. Each call is
+// bounded by timeout, and all end with ctx.
 func (c *Client) CheckThrough(ctx context.Context, e *engine.Engine, timeout time.Duration) (string, error) {
 	if e == nil {
 		return "", errors.New("client: no running tunnel")
 	}
-	return c.refresh(ctx, e.DialContext, timeout)
+	via := runningTunnel(e)
+	if via == nil {
+		return "", errors.New("client: the running tunnel does not go to a node of the cluster")
+	}
+	return c.refresh(ctx, via, false, timeout)
 }
 
-func (c *Client) refresh(ctx context.Context, dial func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration) (string, error) {
+// tunnelTo is a running tunnel to a node.
+type tunnelTo struct {
+	node string
+	dial dialFunc
+}
+
+// runningTunnel is the engine's tunnel, to the node of the profile server
+// it connects to (engineProfile names servers "vless:<node ID>"); nil if
+// the engine does not run such a server.
+func runningTunnel(e *engine.Engine) *tunnelTo {
+	id, ok := strings.CutPrefix(e.Server(), "vless:")
+	if !ok || id == "" {
+		return nil
+	}
+	return &tunnelTo{node: id, dial: e.DialContext}
+}
+
+// isNextNode reports whether a node's refusal sends the request on to the
+// next node: the node does not know the enrollment (it was accepted by
+// another node and not replicated yet) or is not the node addressed
+// (another cluster's node at that address).
+func isNextNode(err error) bool {
+	var apiErr *clientapi.Error
+	return errors.As(err, &apiErr) && (apiErr.Code == clientapi.CodeUnauthorized || apiErr.Code == clientapi.CodeWrongNode)
+}
+
+// refresh asks for the profile through via (if set) and, with spread or
+// without via, through a temporary tunnel to each other node, the last
+// working one first. Every request names the node it actually goes to.
+//
+// The first profile that verifies ends it. When none does:
+//   - device_reset or another refusal than unauthorized/wrong_node from a
+//     node is its final answer;
+//   - if every tunnel reached its node (they all refused), the profile
+//     that did not verify is reported, else the refusal (nodeRefused: the
+//     tunnel works);
+//   - if a tunnel failed, the status is asked through the enrollment user
+//     (statusFallback); if that yields no lost access, again the profile
+//     that did not verify or the refusal is reported, if there was one.
+func (c *Client) refresh(ctx context.Context, via *tunnelTo, spread bool, timeout time.Duration) (string, error) {
 	// Refreshes run one at a time; the state lock is held only around
 	// disk access, so State and EngineProfile do not wait for the network.
 	c.refreshMu.Lock()
@@ -315,21 +408,42 @@ func (c *Client) refresh(ctx context.Context, dial func(ctx context.Context, net
 		return "", err
 	}
 	view, _ := model.NewView(rep)
-	ep, nodeIDs, err := engineProfile(view, s.DeviceID, false)
+	ep, nodeIDs, err := engineProfile(view, s.DeviceID, false, s.lastWorking())
 	if err != nil {
 		return c.statusFallback(ctx, s, key, view, err, timeout)
 	}
-	req := clientapi.NewRequest(clientapi.MethodProfile, rep.ClusterID(), nodeIDs[0], s.DeviceID, c.now())
-	req.Sign(key)
-	var p clientapi.Profile
-	if dial != nil {
-		err = c.callDial(ctx, dial, clientapi.PathProfile, req, &p, timeout)
-	} else {
-		err = c.call(ctx, ep, clientapi.PathProfile, req, &p, timeout)
+	type attempt struct {
+		node string
+		dial dialFunc         // through the running tunnel
+		ep   *profile.Profile // else a temporary tunnel with this profile
 	}
-	if err != nil {
+	var tries []attempt
+	if via != nil {
+		tries = append(tries, attempt{node: via.node, dial: via.dial})
+	}
+	if via == nil || spread {
+		for i, id := range nodeIDs {
+			if via == nil || id != via.node {
+				tries = append(tries, attempt{node: id, ep: single(ep, i)})
+			}
+		}
+	}
+	// The first of each: a refusal that sends on to the next node, a
+	// tunnel that failed, a profile that did not verify.
+	var refused, failed, rejected error
+	for _, a := range tries {
+		req := clientapi.NewRequest(clientapi.MethodProfile, rep.ClusterID(), a.node, s.DeviceID, c.now())
+		req.Sign(key)
+		var p clientapi.Profile
+		if a.dial != nil {
+			err = c.callDial(ctx, a.dial, clientapi.PathProfile, req, &p, timeout)
+		} else {
+			err = c.call(ctx, a.ep, clientapi.PathProfile, req, &p, timeout)
+		}
 		var apiErr *clientapi.Error
-		if errors.As(err, &apiErr) && apiErr.Code == clientapi.CodeDeviceReset {
+		switch {
+		case err == nil:
+		case errors.As(err, &apiErr) && apiErr.Code == clientapi.CodeDeviceReset:
 			// The admin reset the device: this installation's key no
 			// longer gives access (a node that has not dropped the old
 			// credential yet still let the tunnel through).
@@ -338,28 +452,64 @@ func (c *Client) refresh(ctx context.Context, dial func(ctx context.Context, net
 				return "", err
 			}
 			return s.stateJSON(apiErr.Error())
-		}
-		if errors.As(err, &apiErr) {
+		case isNextNode(err):
+			// The tunnel works, but this node cannot serve the device.
+			if refused == nil {
+				refused = err
+			}
+			continue
+		case errors.As(err, &apiErr):
 			// The node answered: the device credentials work; no point
 			// in asking again through the enrollment user.
 			return "", &nodeRefused{err}
+		case ctx.Err() != nil:
+			return "", err
+		default:
+			if failed == nil {
+				failed = err
+			}
+			continue
 		}
-		if ctx.Err() != nil {
+		// Verified on a copy: a profile that does not verify leaves the
+		// state as it was for the next node.
+		next := *s
+		next.RetiredRoots = append([][]byte(nil), s.RetiredRoots...)
+		if p.ClusterID != rep.ClusterID() || p.RootChange != nil {
+			err = next.acceptRootChange(view, &p, req.Nonce, c.now())
+		} else {
+			err = next.merge(&p, c.now())
+		}
+		if err != nil {
+			if rejected == nil {
+				rejected = err
+			}
+			continue
+		}
+		*s = next
+		if err := c.saveLocked(s); err != nil {
 			return "", err
 		}
-		return c.statusFallback(ctx, s, key, view, err, timeout)
+		return s.stateJSON("")
 	}
-	if p.ClusterID != rep.ClusterID() || p.RootChange != nil {
-		if err := s.acceptRootChange(view, &p, req.Nonce, c.now()); err != nil {
-			return "", err
+	answered := func() error {
+		if rejected != nil {
+			return rejected
 		}
-	} else if err := s.merge(&p, c.now()); err != nil {
-		return "", err
+		if refused != nil {
+			return &nodeRefused{refused}
+		}
+		return nil
 	}
-	if err := c.saveLocked(s); err != nil {
-		return "", err
+	if failed == nil {
+		return "", answered()
 	}
-	return s.stateJSON("")
+	out, err := c.statusFallback(ctx, s, key, view, failed, timeout)
+	if err != nil {
+		if e := answered(); e != nil {
+			return "", e
+		}
+	}
+	return out, err
 }
 
 func (c *Client) saveLocked(s *stored) error {
@@ -383,30 +533,60 @@ func NodeAnswered(err error) bool {
 }
 
 // statusFallback asks for the status through the enrollment user after
-// the device's own tunnel failed with cause.
+// the device's own tunnel failed with cause: each node in turn, the last
+// working one first, through a temporary tunnel to it.
+//
+// A node that refuses (it does not know the enrollment, is another node)
+// or cannot be reached sends it on to the next. Lost access (paused,
+// revoked, ...) from any node is the answer: the device's tunnels failed,
+// and a node that still says "active" most likely has not received the
+// change yet (a node that had would have dropped the credential). Only if
+// every node that answered says "active" is it a connection problem.
 func (c *Client) statusFallback(ctx context.Context, s *stored, key ed25519.PrivateKey, view *model.View, cause error, timeout time.Duration) (string, error) {
-	ep, nodeIDs, err := engineProfile(view, s.DeviceID, true)
+	ep, nodeIDs, err := engineProfile(view, s.DeviceID, true, s.lastWorking())
 	if err != nil {
 		return "", fmt.Errorf("client: device tunnel failed (%v) and no enrollment user to ask why: %w", cause, err)
 	}
-	req := clientapi.NewRequest(clientapi.MethodStatus, s.clusterID(), nodeIDs[0], s.DeviceID, c.now())
-	req.Sign(key)
-	var st clientapi.StatusResponse
-	if err := c.call(ctx, ep, clientapi.PathStatus, req, &st, timeout); err != nil {
-		return "", fmt.Errorf("client: device tunnel failed (%v); status through the enrollment user failed too: %w", cause, err)
+	var first error // why no node answered
+	active := false
+	for i, id := range nodeIDs {
+		req := clientapi.NewRequest(clientapi.MethodStatus, s.clusterID(), id, s.DeviceID, c.now())
+		req.Sign(key)
+		var st clientapi.StatusResponse
+		if err := c.call(ctx, single(ep, i), clientapi.PathStatus, req, &st, timeout); err != nil {
+			if first == nil {
+				first = fmt.Errorf("client: device tunnel failed (%v); status through the enrollment user failed too: %w", cause, err)
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		if st.DeviceID != s.DeviceID {
+			if first == nil {
+				first = errors.New("client: status for another device")
+			}
+			continue
+		}
+		if st.Status.State == clientapi.StateActive {
+			active = true
+			continue
+		}
+		s.Status, s.UpdatedAt = st.Status, c.now().UTC()
+		if err := c.saveLocked(s); err != nil {
+			return "", err
+		}
+		return s.stateJSON(cause.Error())
 	}
-	if st.DeviceID != s.DeviceID {
-		return "", errors.New("client: status for another device")
+	if !active {
+		return "", first
 	}
-	s.Status, s.UpdatedAt = st.Status, c.now().UTC()
+	s.Status, s.UpdatedAt = clientapi.Status{State: clientapi.StateActive}, c.now().UTC()
 	if err := c.saveLocked(s); err != nil {
 		return "", err
 	}
-	if st.Status.State == clientapi.StateActive {
-		// Access is on but the tunnel failed: a real connection problem.
-		return "", fmt.Errorf("client: device tunnel failed although access is active: %w", cause)
-	}
-	return s.stateJSON(cause.Error())
+	// Access is on but the tunnel failed: a real connection problem.
+	return "", fmt.Errorf("client: device tunnel failed although access is active: %w", cause)
 }
 
 // State returns the stored state (JSON) without contacting a node.
@@ -434,7 +614,7 @@ func (c *Client) EngineProfile() (string, error) {
 		return "", err
 	}
 	view, _ := model.NewView(rep)
-	p, _, err := engineProfile(view, s.DeviceID, false)
+	p, _, err := engineProfile(view, s.DeviceID, false, s.lastWorking())
 	if err != nil {
 		return "", err
 	}
@@ -443,6 +623,15 @@ func (c *Client) EngineProfile() (string, error) {
 }
 
 func (s *stored) clusterID() string { return string(state.KeyIDOf(s.RootKey)) }
+
+// lastWorking is the last working node; for a state file of an older
+// version, the node that served the last profile.
+func (s *stored) lastWorking() string {
+	if s.LastNode != "" {
+		return s.LastNode
+	}
+	return s.NodeID
+}
 
 // replica re-verifies the stored records under the stored root.
 func (s *stored) replica() (*state.Replica, error) {
@@ -489,6 +678,9 @@ func (s *stored) adopt(rep *state.Replica, p *clientapi.Profile, now time.Time) 
 	}
 	s.Records = rep.Records()
 	s.NodeID, s.Usage, s.Status, s.UpdatedAt = p.NodeID, p.Usage, p.Status, now.UTC()
+	// The node served the device's own request (or its enrollment): it
+	// works for this device.
+	s.LastNode = p.NodeID
 	return nil
 }
 
@@ -576,9 +768,11 @@ func sortedNodes(v *model.View) []string {
 
 // engineProfile builds the engine profile from verified records: active
 // nodes first, then retiring ones (excluded nodes are not handed out),
-// with the device's credential or, with enroll, the enrollment user's. It
-// returns the node ID of each server, in order.
-func engineProfile(v *model.View, deviceID string, enroll bool) (*profile.Profile, []string, error) {
+// each group in node ID order, with the node first (the last working one;
+// "" for none) moved to the front, and with the device's credential or,
+// with enroll, the enrollment user's. It returns the node ID of each
+// server, in order. The engine connects to the first server.
+func engineProfile(v *model.View, deviceID string, enroll bool, first string) (*profile.Profile, []string, error) {
 	var uuid string
 	if enroll {
 		if v.Cluster == nil || v.Cluster.Enrollment == nil {
@@ -613,15 +807,32 @@ func engineProfile(v *model.View, deviceID string, enroll bool) (*profile.Profil
 	if len(p.Servers) == 0 {
 		return nil, nil, errors.New("client: no server to connect to")
 	}
+	for i, id := range ids {
+		if id == first && i > 0 {
+			srv := p.Servers[i]
+			copy(p.Servers[1:i+1], p.Servers[:i])
+			copy(ids[1:i+1], ids[:i])
+			p.Servers[0], ids[0] = srv, id
+			break
+		}
+	}
 	if err := p.Validate(); err != nil {
 		return nil, nil, err
 	}
 	return p, ids, nil
 }
 
+// single is p with only its i-th server: a temporary tunnel goes to
+// exactly the node the request names.
+func single(p *profile.Profile, i int) *profile.Profile {
+	q := *p
+	q.Servers = []profile.Server{p.Servers[i]}
+	return &q
+}
+
 // call opens a tunnel with the engine profile, makes one client API call
 // through it and closes it. The engine connects to the profile's first
-// server, the node the request names.
+// server; callers pass a profile with only the node the request names.
 func (c *Client) call(ctx context.Context, ep *profile.Profile, path string, req, out any, timeout time.Duration) error {
 	pj, err := ep.JSON()
 	if err != nil {
@@ -635,7 +846,7 @@ func (c *Client) call(ctx context.Context, ep *profile.Profile, path string, req
 	return c.callDial(ctx, dial, path, req, out, timeout)
 }
 
-func (c *Client) callDial(ctx context.Context, dial func(ctx context.Context, network, addr string) (net.Conn, error), path string, req, out any, timeout time.Duration) error {
+func (c *Client) callDial(ctx context.Context, dial dialFunc, path string, req, out any, timeout time.Duration) error {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return err

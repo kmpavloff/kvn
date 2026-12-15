@@ -4,7 +4,8 @@
 // fake provisioner standing in for the SSH steps of "server add", and a
 // fake tunnel standing in for VLESS + Reality: a credential gets through
 // only while the agent has it loaded, and the enrollment user reaches only
-// the enrollment API, as with the node's real xray routing.
+// the enrollment API, as with the node's real xray routing. Cluster routes
+// the tunnels of several nodes; a node can be taken down.
 //
 // Only tests import it (it links the agent and SQLite).
 package fakenode
@@ -37,6 +38,7 @@ import (
 	"kvn/internal/clientapi"
 	"kvn/internal/model"
 	"kvn/internal/provision"
+	"kvn/internal/state"
 	"kvn/internal/store"
 	"kvn/internal/xray"
 )
@@ -176,6 +178,7 @@ type Node struct {
 	agent  *agent.Agent
 	api    *httptest.Server
 	cancel context.CancelFunc
+	down   bool
 	// Tunnels counts the tunnels opened per credential class.
 	tunnels map[string]int
 }
@@ -213,6 +216,35 @@ func (n *Node) Agent() *agent.Agent {
 // Tick polls traffic and reconciles once, as the agent's loop does every
 // poll interval.
 func (n *Node) Tick() { n.Agent().Tick(context.Background()) }
+
+// Start creates the agent with root as its trust anchor, without the
+// provisioning steps (for tests that sign the records themselves).
+func (n *Node) Start(root ed25519.PublicKey) agentapi.Public {
+	n.t.Helper()
+	id, err := n.start(root)
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	return id
+}
+
+// Apply hands records to the agent, as the admin's push does, and
+// reconciles; a rejected record fails the test.
+func (n *Node) Apply(recs ...state.Record) {
+	n.t.Helper()
+	if resp := n.Agent().Apply(recs); len(resp.Rejected) > 0 {
+		n.t.Fatalf("rejected: %+v", resp.Rejected)
+	}
+	n.Tick()
+}
+
+// SetDown makes the node unreachable (true) or reachable again: its
+// tunnels and admin connections are refused, as for a stopped VPS.
+func (n *Node) SetDown(down bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.down = down
+}
 
 // Steps are the step IDs Provision reports, in order.
 var Steps = []string{"connect", "os", "agent", "init", "records", "self-check"}
@@ -331,9 +363,9 @@ func (n *Node) start(root ed25519.PublicKey) (agentapi.Public, error) {
 // Connect stands in for the SSH connection to a provisioned node.
 func (n *Node) Connect(ctx context.Context, srv admin.Server) (*adminops.Session, error) {
 	n.mu.Lock()
-	api := n.api
+	api, down := n.api, n.down
 	n.mu.Unlock()
-	if api == nil {
+	if api == nil || down {
 		return nil, errors.New(srv.Name + ": connection refused")
 	}
 	addr := api.Listener.Addr().String()
@@ -344,7 +376,7 @@ func (n *Node) Connect(ctx context.Context, srv admin.Server) (*adminops.Session
 }
 
 // Tunnels returns how many client API tunnels were opened per class
-// ("device", "enroll", "refused").
+// ("device", "enroll", "refused", "down").
 func (n *Node) Tunnels() map[string]int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -368,6 +400,11 @@ func (n *Node) Tunnel(profileJSON string) (func(ctx context.Context, network, ad
 	defer n.mu.Unlock()
 	var handler http.Handler
 	switch {
+	case n.down:
+		n.tunnels["down"]++
+		return func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("connection refused")
+		}, func() {}, nil
 	case a == nil || !ok:
 		n.tunnels["refused"]++
 		return func(context.Context, string, string) (net.Conn, error) {
@@ -397,4 +434,60 @@ func (n *Node) Tunnel(profileJSON string) (func(ctx context.Context, network, ad
 		return d.DialContext(ctx, "tcp", srv.Listener.Addr().String())
 	}
 	return dial, srv.Close, nil
+}
+
+// Cluster routes tunnels to several nodes: a profile's server reaches the
+// node with its Reality public key, as the network would route by
+// address.
+type Cluster struct {
+	mu       sync.Mutex
+	nodes    []*Node
+	redirect map[*Node]*Node
+}
+
+// NewCluster routes tunnels to nodes (started, see Start or Provision).
+func NewCluster(nodes ...*Node) *Cluster {
+	return &Cluster{nodes: nodes, redirect: map[*Node]*Node{}}
+}
+
+// Redirect makes tunnels meant for from reach to instead (the address now
+// points at another node); to nil undoes it.
+func (c *Cluster) Redirect(from, to *Node) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if to == nil {
+		delete(c.redirect, from)
+		return
+	}
+	c.redirect[from] = to
+}
+
+// Tunnel stands in for the engine tunnel of package client (see
+// client.SetTunnel) for a cluster of nodes.
+func (c *Cluster) Tunnel(profileJSON string) (func(ctx context.Context, network, addr string) (net.Conn, error), func(), error) {
+	p, err := profile.Parse([]byte(profileJSON))
+	if err != nil {
+		return nil, nil, err
+	}
+	key := p.Servers[0].VLESS.PublicKey
+	c.mu.Lock()
+	var target *Node
+	for _, n := range c.nodes {
+		if a := n.Agent(); a != nil {
+			if id, err := a.Identity().Public(); err == nil && id.RealityPublicKey == key {
+				target = n
+				break
+			}
+		}
+	}
+	if to, ok := c.redirect[target]; ok && target != nil {
+		target = to
+	}
+	c.mu.Unlock()
+	if target == nil {
+		return func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("no route to the server")
+		}, func() {}, nil
+	}
+	return target.Tunnel(profileJSON)
 }

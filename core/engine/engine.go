@@ -143,6 +143,7 @@ type Engine struct {
 	opts    Options
 	lastErr string
 	link    *linkWatch // nil unless the listener is a LinkListener
+	server  string     // ID of the profile server it connects to
 }
 
 // New creates an engine. listener may be nil.
@@ -171,7 +172,7 @@ func (e *Engine) Start(profileJSON string, opts *Options) error {
 	e.mu.Unlock()
 	e.emitState(StateStarting, "")
 
-	inst, sm, err := e.start(profileJSON, o)
+	inst, sm, server, err := e.start(profileJSON, o)
 	var link *linkWatch
 	if ll, ok := e.listener.(LinkListener); ok && err == nil {
 		link = newLinkWatch(ll.OnLink)
@@ -193,7 +194,7 @@ func (e *Engine) Start(profileJSON string, opts *Options) error {
 		return err
 	}
 	e.mu.Lock()
-	e.inst, e.stats, e.opts, e.tunMode, e.link = inst, sm, o, o.Mode == ModeTUN, link
+	e.inst, e.stats, e.opts, e.tunMode, e.link, e.server = inst, sm, o, o.Mode == ModeTUN, link, server
 	e.state, e.lastErr = StateRunning, ""
 	if o.HealthIntervalSec > 0 {
 		var ctx context.Context
@@ -205,22 +206,28 @@ func (e *Engine) Start(profileJSON string, opts *Options) error {
 	return nil
 }
 
-func (e *Engine) start(profileJSON string, o Options) (*core.Instance, stats.Manager, error) {
+// start builds and starts xray; it returns the ID of the server it
+// connects to (the profile's first VLESS server, see xrayconf.Build).
+func (e *Engine) start(profileJSON string, o Options) (*core.Instance, stats.Manager, string, error) {
 	p, err := profile.Parse([]byte(profileJSON))
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	xo, err := xrayOptions(o)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	cfgJSON, err := xrayconf.Build(p, xo)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
+	}
+	srv, err := p.FirstVLESS()
+	if err != nil {
+		return nil, nil, "", err
 	}
 	cfg, err := serial.LoadJSONConfig(strings.NewReader(string(cfgJSON)))
 	if err != nil {
-		return nil, nil, fmt.Errorf("engine: xray config: %w", err)
+		return nil, nil, "", fmt.Errorf("engine: xray config: %w", err)
 	}
 	if o.MemoryLimitMB > 0 {
 		debug.SetMemoryLimit(int64(o.MemoryLimitMB) << 20)
@@ -229,12 +236,12 @@ func (e *Engine) start(profileJSON string, o Options) (*core.Instance, stats.Man
 
 	if o.Mode == ModeTUN {
 		if o.TunFd <= 0 {
-			return nil, nil, errors.New("engine: TUN mode needs a file descriptor")
+			return nil, nil, "", errors.New("engine: TUN mode needs a file descriptor")
 		}
 		tunOwner.Lock()
 		if tunOwner.e != nil && tunOwner.e != e {
 			tunOwner.Unlock()
-			return nil, nil, errors.New("engine: another engine owns the TUN")
+			return nil, nil, "", errors.New("engine: another engine owns the TUN")
 		}
 		tunOwner.e = e
 		// Read by xray's tun inbound when it starts (it dups the fd).
@@ -257,10 +264,10 @@ func (e *Engine) start(profileJSON string, o Options) (*core.Instance, stats.Man
 		tunOwner.Unlock()
 	}
 	if err != nil {
-		return nil, nil, fmt.Errorf("engine: start xray: %w", err)
+		return nil, nil, "", fmt.Errorf("engine: start xray: %w", err)
 	}
 	sm, _ := inst.GetFeature(stats.ManagerType()).(stats.Manager)
-	return inst, sm, nil
+	return inst, sm, srv.ID, nil
 }
 
 func xrayOptions(o Options) (xrayconf.Options, error) {
@@ -311,7 +318,7 @@ func (e *Engine) Stop() error {
 		tunOwner.Unlock()
 	}
 	e.mu.Lock()
-	e.inst, e.stats, e.state, e.link = nil, nil, StateStopped, nil
+	e.inst, e.stats, e.state, e.link, e.server = nil, nil, StateStopped, nil, ""
 	e.mu.Unlock()
 	debug.FreeOSMemory()
 	e.emitState(StateStopped, "")
@@ -323,6 +330,17 @@ func (e *Engine) State() int32 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.state
+}
+
+// Server returns the ID of the profile server the running engine connects
+// to (its first VLESS server), or "" when it is not running.
+func (e *Engine) Server() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.state != StateRunning {
+		return ""
+	}
+	return e.server
 }
 
 // LastError returns the message of the last failure, or "".

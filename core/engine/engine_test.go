@@ -337,10 +337,18 @@ func TestDialMode(t *testing.T) {
 	if _, err := e.DialContext(context.Background(), "tcp", "x:80"); err == nil {
 		t.Fatal("dial on a stopped engine")
 	}
+	if e.Server() != "" {
+		t.Fatal("server of a stopped engine")
+	}
 	if err := e.Start(prof, &Options{Mode: ModeDial}); err != nil {
 		t.Fatal(err)
 	}
 	defer e.Stop()
+	// The engine connects to the profile's first VLESS server.
+	p, _ := profile.Parse([]byte(prof))
+	if first, _ := p.FirstVLESS(); first == nil || first.ID == "" || e.Server() != first.ID {
+		t.Fatalf("server %q, profile %+v", e.Server(), p.Servers)
+	}
 	hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DialContext: e.DialContext, DisableKeepAlives: true}}
 	// The test server redirects every connection to its HTTP server; the
 	// name is never resolved locally (".invalid").
