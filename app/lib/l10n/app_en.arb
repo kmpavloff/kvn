@@ -168,6 +168,7 @@
   "reasonClientPaused": "The administrator has paused your access for now.",
   "reasonClientRevoked": "The administrator has turned your access off.",
   "reasonDeviceRevoked": "This device has been removed by the administrator.",
+  "reasonDeviceReset": "Access for this device was moved to another installation of the app. If you need it here, ask the administrator for a new invite.",
   "reasonExpired": "Your access period has ended. Ask the administrator to extend it.",
   "reasonQuotaExceeded": "The traffic limit for this month is used up. Access returns next month or when the administrator raises the limit.",
   "reasonDeviceLimit": "There are more devices than allowed. Ask the administrator.",
@@ -331,6 +332,16 @@
   "deviceCreateInvite": "Create invite",
   "deviceCreateConfig": "Create link",
   "deviceNewInvite": "New invite",
+  "deviceResetInvite": "New invite (reinstall)",
+  "deviceResetTitle": "New invite for {name}?",
+  "@deviceResetTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "deviceResetText": "For when the app was reinstalled or moved to another phone. The installation connected now stops working at once and shows that access moved elsewhere; whoever opens the new invite gets this device. Traffic, limits and the name stay.",
   "deviceShowConfig": "Show link",
   "deviceRevoke": "Remove device",
   "deviceRevokeTitle": "Remove {name}?",
@@ -437,7 +448,7 @@
   "errServerUnreachable": "The server does not answer. Check that it is on.",
   "errNotDelivered": "Saved, but no server got the change yet. It will be sent next time.",
   "errRejected": "The server refused the change.",
-  "errDeviceEnrolled": "This device is already connected; a new invite is not needed.",
+  "errDeviceEnrolled": "This device is already connected. If the app was reinstalled, use “New invite (reinstall)”.",
   "errNotRoot": "Only the main administrator can do this.",
   "errForeignCluster": "This server belongs to another kvn network. It was not changed.",
   "errSshAuthFailed": "The server did not accept the user name, password or key.",
@@ -450,7 +461,7 @@
   "errInviteInvalid": "This is not a valid invite link. Check that it was copied completely.",
   "errInviteExpired": "The invite has expired. Ask for a new one.",
   "errInviteUsed": "This invite has already been used. Ask for a new one.",
-  "errRateLimited": "Too many attempts. Wait ten minutes and try again.",
+  "errRateLimited": "Too many attempts. Wait a few minutes and try again.",
   "errNodeRefused": "The server refused the request from this device.",
   "errVpnRunning": "Already on.",
   "errVpnStartFailed": "Could not turn the connection on.",

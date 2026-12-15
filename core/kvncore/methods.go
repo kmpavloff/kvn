@@ -218,6 +218,7 @@ type deviceReq struct {
 type deviceInviteReq struct {
 	Device string `json:"device"`
 	TTLSec int64  `json:"ttl_sec,omitempty"`
+	Reset  bool   `json:"reset,omitempty"`
 }
 
 type deviceListReq struct {
@@ -369,7 +370,7 @@ func (c *Core) register() {
 		if r.TTLSec < 0 {
 			return nil, badRequest("ttl_sec must be positive")
 		}
-		return a.DeviceInvite(ctx, r.Device, time.Duration(r.TTLSec)*time.Second)
+		return a.DeviceInvite(ctx, adminops.DeviceInviteRequest{Device: r.Device, TTL: time.Duration(r.TTLSec) * time.Second, Reset: r.Reset})
 	}))
 	d.Register("device.list", method(func(ctx context.Context, r *deviceListReq) (any, error) {
 		l, err := a.DeviceList(ctx, r.Client)

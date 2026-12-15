@@ -198,13 +198,34 @@ func (h *harness) setup(clientStatus string) string {
 		h.sign(model.KindPolicy, "p-1", model.Policy{Name: "alice", QuotaBytes: 50e9, Period: model.PeriodMonth}, false),
 		h.sign(model.KindClient, "c-1", model.Client{Name: "alice", PolicyID: "p-1", Status: clientStatus}, false),
 		h.sign(model.KindDevice, "d-1", dev, false))
-	link, err := (&invite.Invite{RootKey: h.priv.Public().(ed25519.PublicKey), EnrollUUID: enrollUUID, DeviceID: "d-1",
+	return h.link("d-1", tok, exp)
+}
+
+// link makes the invite link of a device with token tok.
+func (h *harness) link(deviceID string, tok []byte, exp time.Time) string {
+	pub, _ := h.a.Identity().Public()
+	link, err := (&invite.Invite{RootKey: h.priv.Public().(ed25519.PublicKey), EnrollUUID: enrollUUID, DeviceID: deviceID,
 		Token: tok, ExpiresAt: exp, Nodes: []invite.Node{{Address: "203.0.113.1", Port: 443, PublicKey: pub.RealityPublicKey,
 			ShortID: "0123456789abcdef", SNI: "www.example.com"}}}).Encode()
 	if err != nil {
 		h.t.Fatal(err)
 	}
 	return link
+}
+
+// reset signs what "kvn device invite --reset" does: a new token and a new
+// credential for the device, the rest unchanged. It returns the new link
+// and the old credential.
+func (h *harness) reset(deviceID string) (string, string) {
+	rec, _ := h.rep.Get(model.KindDevice, deviceID)
+	var dev model.Device
+	json.Unmarshal(rec.Payload, &dev)
+	old := dev.VLESSUUID
+	tok, hash := model.NewInviteToken()
+	exp := time.Now().Add(time.Hour).Truncate(time.Second).UTC()
+	dev.VLESSUUID, dev.Invite = model.NewUUID(), &model.Invite{TokenHash: hash, ExpiresAt: exp}
+	h.apply(h.sign(model.KindDevice, deviceID, dev, false))
+	return h.link(deviceID, tok, exp), old
 }
 
 // tunnel simulates the node's xray: a credential that is not loaded gets
@@ -352,6 +373,68 @@ func TestAcceptRefreshPauseFallback(t *testing.T) {
 	h.apply(h.sign(model.KindDevice, "d-1", nil, true))
 	if out, err = c.Refresh(); err != nil || decodeState(t, out).Status.Reason != clientapi.ReasonDeviceRevoked {
 		t.Fatalf("refresh after revocation: %v %s", err, out)
+	}
+}
+
+// The admin resets the device (reinstall, new phone): the old
+// installation shows that access moved, through the enrollment user, and
+// also if a node still lets its old credential through; the new
+// installation takes over with the same device. A revoked installation may
+// accept a new invite.
+func TestDeviceReset(t *testing.T) {
+	h := newHarness(t)
+	link := h.setup(model.ClientActive)
+	old := h.newClient(t.TempDir())
+	if _, err := old.AcceptInvite(link); err != nil {
+		t.Fatal(err)
+	}
+	link2, oldUUID := h.reset("d-1")
+	want := clientapi.Status{State: clientapi.StateRevoked, Reason: clientapi.ReasonDeviceReset}
+	out, err := old.Refresh()
+	if err != nil || decodeState(t, out).Status != want || decodeState(t, out).LastError == "" {
+		t.Fatalf("old installation after the reset: %v %s", err, out)
+	}
+	// A node that still has the old credential loaded: the profile is
+	// refused with device_reset, and the app shows the same state.
+	h.xr.mu.Lock()
+	h.xr.users["d-1-stale"] = oldUUID
+	h.xr.mu.Unlock()
+	if out, err = old.Refresh(); err != nil || decodeState(t, out).Status != want {
+		t.Fatalf("old installation through a stale node: %v %s", err, out)
+	}
+	h.xr.mu.Lock()
+	delete(h.xr.users, "d-1-stale")
+	h.xr.mu.Unlock()
+	// The old link is dead; the new one enrolls a new installation.
+	if _, err := h.newClient(t.TempDir()).AcceptInvite(link); err == nil || !strings.Contains(err.Error(), clientapi.CodeInviteInvalid) {
+		t.Fatalf("old link after the reset: %v", err)
+	}
+	cur := h.newClient(t.TempDir())
+	out, err = cur.AcceptInvite(link2)
+	if err != nil || decodeState(t, out).Status.State != clientapi.StateActive || decodeState(t, out).DeviceID != "d-1" {
+		t.Fatalf("new installation: %v %s", err, out)
+	}
+	if out, err = cur.Refresh(); err != nil || decodeState(t, out).Status.State != clientapi.StateActive {
+		t.Fatalf("new installation refresh: %v %s", err, out)
+	}
+	// The old one still knows why (its key is remembered as replaced).
+	if out, err = old.Refresh(); err != nil || decodeState(t, out).Status != want {
+		t.Fatalf("old installation after the new one enrolled: %v %s", err, out)
+	}
+	// Access moves back to the old installation with a new invite: being
+	// revoked, it may accept one (same device key).
+	if _, err := cur.AcceptInvite(link2); !errors.Is(err, ErrAlreadyEnrolled) {
+		t.Fatalf("active installation accepted another invite: %v", err)
+	}
+	link3, _ := h.reset("d-1")
+	if out, err = old.AcceptInvite(link3); err != nil || decodeState(t, out).Status.State != clientapi.StateActive {
+		t.Fatalf("revoked installation accepting a new invite: %v %s", err, out)
+	}
+	if out, err = old.Refresh(); err != nil || decodeState(t, out).Status.State != clientapi.StateActive {
+		t.Fatalf("old installation back: %v %s", err, out)
+	}
+	if out, err = cur.Refresh(); err != nil || decodeState(t, out).Status != want {
+		t.Fatalf("second installation after moving back: %v %s", err, out)
 	}
 }
 

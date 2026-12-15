@@ -217,11 +217,18 @@ func (c *Client) deviceKey() (ed25519.PrivateKey, error) {
 
 // AcceptInvite enrolls this app as the invite's device through the
 // enrollment user and stores the verified profile. It returns State JSON.
+//
+// An app whose stored status is revoked (the device or client was revoked,
+// or access moved to another installation) may accept a new invite: that
+// access is gone, the new profile replaces it. The device key stays, so a
+// retry after a lost answer still proves the same key.
 func (c *Client) AcceptInvite(link string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, err := c.load(); err == nil {
-		return "", ErrAlreadyEnrolled
+	if s, err := c.load(); err == nil {
+		if s.Status.State != clientapi.StateRevoked {
+			return "", ErrAlreadyEnrolled
+		}
 	} else if !errors.Is(err, ErrNotEnrolled) {
 		return "", err
 	}
@@ -322,6 +329,16 @@ func (c *Client) refresh(ctx context.Context, dial func(ctx context.Context, net
 	}
 	if err != nil {
 		var apiErr *clientapi.Error
+		if errors.As(err, &apiErr) && apiErr.Code == clientapi.CodeDeviceReset {
+			// The admin reset the device: this installation's key no
+			// longer gives access (a node that has not dropped the old
+			// credential yet still let the tunnel through).
+			s.Status, s.UpdatedAt = clientapi.Status{State: clientapi.StateRevoked, Reason: clientapi.ReasonDeviceReset}, c.now().UTC()
+			if err := c.saveLocked(s); err != nil {
+				return "", err
+			}
+			return s.stateJSON(apiErr.Error())
+		}
 		if errors.As(err, &apiErr) {
 			// The node answered: the device credentials work; no point
 			// in asking again through the enrollment user.

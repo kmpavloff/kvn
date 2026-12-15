@@ -5,9 +5,12 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -187,38 +190,255 @@ func dbContains(t *testing.T, h *harness, needle []byte) bool {
 
 func jsonB64(b []byte) string { s, _ := json.Marshal(b); return strings.Trim(string(s), `"`) }
 
-func TestEnrollRateLimit(t *testing.T) {
+// Failed enrollments of others never block a valid token (docs/M2.md,
+// 3.3): neither floods with unknown device IDs nor wrong tokens aimed at
+// the real device ID; nothing about them is kept but bounded log counters.
+func TestEnrollFailuresDoNotBlock(t *testing.T) {
 	h := newHarness(t)
 	did, tok := h.inviteSetup(h.clock.Now().Add(72 * time.Hour))
+	var logs bytes.Buffer
+	h.a.opt.Log = slog.New(slog.NewTextHandler(&logs, nil))
 	enroll := h.a.EnrollHandler()
-	for i := 0; i < failPerDevice; i++ {
-		if code, _ := h.call(enroll, clientapi.PathEnroll, h.enrollReq(did, make([]byte, 16), newKey())); code != 403 {
-			t.Fatalf("attempt %d: %d", i, code)
+	key := newKey()
+	bad := make([]byte, 16)
+	for i := 0; i < 500; i++ {
+		// Unknown IDs (a new one each time) and the real one, wrong token.
+		for _, id := range []string{fmt.Sprintf("d-x%d", i), did} {
+			if code, body := h.call(enroll, clientapi.PathEnroll, h.enrollReq(id, bad, key)); code != 403 || errCode(t, body) != clientapi.CodeInviteInvalid {
+				t.Fatalf("attempt %d on %s: %d %s", i, id, code, body)
+			}
 		}
 	}
-	// The device's budget is spent: even the right token waits.
-	if code, body := h.call(enroll, clientapi.PathEnroll, h.enrollReq(did, tok, newKey())); code != 429 || errCode(t, body) != clientapi.CodeRateLimited {
-		t.Fatalf("over the limit: %d %s", code, body)
+	// No state per unknown ID: the log counters hold the device and "?".
+	if n := len(h.a.cs.rejects.keys); n != 2 {
+		t.Fatalf("reject log keys: %d", n)
 	}
-	// Unknown device IDs share one budget, separate from this device's.
-	for i := 0; i < failPerDevice; i++ {
-		h.call(enroll, clientapi.PathEnroll, h.enrollReq("d-x"+string(rune('a'+i)), tok, newKey()))
+	if n := h.a.cs.nonces.total; n != 0 {
+		t.Fatalf("failed attempts entered the replay cache: %d", n)
 	}
-	if code, _ := h.call(enroll, clientapi.PathEnroll, h.enrollReq("d-y", tok, newKey())); code != 429 {
-		t.Fatalf("unknown ids not limited: %d", code)
+	// Bounded log: one line per key in the window.
+	if n := strings.Count(logs.String(), "enrollment rejected"); n != 2 {
+		t.Fatalf("logged %d rejections:\n%s", n, logs.String())
 	}
-	h.clock.Advance(failWindow)
-	if code, _ := h.call(enroll, clientapi.PathEnroll, h.enrollReq(did, tok, newKey())); code != 200 {
+	if strings.Contains(logs.String(), "d-x1") {
+		t.Fatal("unknown device IDs are logged")
+	}
+	// The valid token right away.
+	if code, body := h.call(enroll, clientapi.PathEnroll, h.enrollReq(did, tok, key)); code != 200 {
+		t.Fatalf("valid token after a flood of failures: %d %s", code, body)
+	}
+	// The next window starts with a summary of what was left out.
+	h.clock.Advance(rejectLogWindow)
+	h.call(enroll, clientapi.PathEnroll, h.enrollReq("d-y", bad, key))
+	if !strings.Contains(logs.String(), "not logged individually") || !strings.Contains(logs.String(), "count=998") {
+		t.Fatalf("no summary:\n%s", logs.String())
+	}
+}
+
+// The replay cache has a budget per device key: one device exhausting its
+// own budget does not affect another device.
+func TestNonceBudgetPerKey(t *testing.T) {
+	c := newNonceCache(3, 5)
+	now := time.Now()
+	req := func() *clientapi.Request { return clientapi.NewRequest(clientapi.MethodStatus, "", "", "d-1", now) }
+	r := req()
+	if c.add("a", r, now) != nonceOK || c.add("a", r, now) != nonceReplay {
+		t.Fatal("replay")
+	}
+	c.add("a", req(), now)
+	c.add("a", req(), now)
+	if c.add("a", req(), now) != nonceFull {
+		t.Fatal("per-key budget")
+	}
+	if c.add("b", req(), now) != nonceOK || c.add("b", req(), now) != nonceOK {
+		t.Fatal("another key hit by the first one's budget")
+	}
+	// The global bound (memory) holds too.
+	if c.add("c", req(), now) != nonceFull {
+		t.Fatal("global bound")
+	}
+	// Entries leave with the window.
+	later := now.Add(clientapi.MaxClockSkew + 2*time.Second)
+	if c.add("a", clientapi.NewRequest(clientapi.MethodStatus, "", "", "d-1", later), later) != nonceOK || c.total != 1 || len(c.m) != 1 {
+		t.Fatalf("expired entries kept: total %d keys %d", c.total, len(c.m))
+	}
+}
+
+// A signed device floods status calls: it is limited, other devices are not.
+func TestSignedFloodLimitedPerDevice(t *testing.T) {
+	h := newHarness(t)
+	did, tok := h.inviteSetup(h.clock.Now().Add(72 * time.Hour))
+	tok2, hash2 := model.NewInviteToken()
+	d2 := device("c-1", h.clock.Now())
+	d2.Invite = &model.Invite{TokenHash: hash2, ExpiresAt: h.clock.Now().Add(time.Hour)}
+	h.apply(h.sign(model.KindDevice, "d-2", d2, false))
+	k1, k2 := newKey(), newKey()
+	enroll := h.a.EnrollHandler()
+	h.call(enroll, clientapi.PathEnroll, h.enrollReq(did, tok, k1))
+	h.call(enroll, clientapi.PathEnroll, h.enrollReq("d-2", tok2, k2))
+	for i := 0; i < noncesPerKey; i++ {
+		if code, _ := h.call(enroll, clientapi.PathStatus, h.signedReq(clientapi.MethodStatus, did, k1)); code != 200 {
+			t.Fatalf("status %d: %d", i, code)
+		}
+	}
+	if code, body := h.call(enroll, clientapi.PathStatus, h.signedReq(clientapi.MethodStatus, did, k1)); code != 429 || errCode(t, body) != clientapi.CodeRateLimited {
+		t.Fatalf("flood not limited: %d %s", code, body)
+	}
+	if code, _ := h.call(enroll, clientapi.PathStatus, h.signedReq(clientapi.MethodStatus, "d-2", k2)); code != 200 {
+		t.Fatalf("another device limited: %d", code)
+	}
+	h.clock.Advance(clientapi.MaxClockSkew + 2*time.Second)
+	if code, _ := h.call(enroll, clientapi.PathStatus, h.signedReq(clientapi.MethodStatus, did, k1)); code != 200 {
 		t.Fatalf("after the window: %d", code)
 	}
-	// The global budget.
-	l := newFailLimiter(10, 3, time.Minute)
-	now := time.Now()
-	for _, k := range []string{"a", "b", "c"} {
-		l.fail(k, now)
+}
+
+// Reset (a new invite with a new credential for an enrolled device): the
+// new installation enrolls and takes over; the old one is told why it lost
+// access and gets no credentials; the device keeps its usage.
+func TestReenrollAfterReset(t *testing.T) {
+	h := newHarness(t)
+	did, tok := h.inviteSetup(h.clock.Now().Add(72 * time.Hour))
+	enroll, client := h.a.EnrollHandler(), h.a.ClientHandler()
+	oldKey := newKey()
+	if code, _ := h.call(enroll, clientapi.PathEnroll, h.enrollReq(did, tok, oldKey)); code != 200 {
+		t.Fatal("enroll")
 	}
-	if l.allowed("d", now) || !l.allowed("d", now.Add(time.Minute)) {
-		t.Fatal("global limit")
+	h.tick()
+	h.xr.traffic(did, 100, 1000)
+	h.clock.Advance(10 * time.Second)
+	h.tick()
+	// Idle since long before the reset: a removal alone would not restart.
+	h.clock.Advance(10 * time.Minute)
+	h.tick()
+	restarts := h.xr.restarts
+
+	// The admin resets the device: new token, new credential.
+	rec, _ := h.rep.Get(model.KindDevice, did)
+	var dev model.Device
+	json.Unmarshal(rec.Payload, &dev)
+	oldUUID := dev.VLESSUUID
+	tok2, hash2 := model.NewInviteToken()
+	dev.VLESSUUID = model.NewUUID()
+	dev.Invite = &model.Invite{TokenHash: hash2, ExpiresAt: h.clock.Now().Add(72 * time.Hour)}
+	h.apply(h.sign(model.KindDevice, did, dev, false))
+	h.tick()
+	if got := h.xr.usersSnapshot()[did]; got != dev.VLESSUUID || got == oldUUID {
+		t.Fatalf("xray user after reset: %q", got)
+	}
+	// Connections of the old credential would count under the same user
+	// and go unnoticed later: they are closed now, idle or not.
+	if h.xr.restarts != restarts+1 {
+		t.Fatalf("restarts = %d, want %d", h.xr.restarts, restarts+1)
+	}
+	// Until the new installation enrolls, the old key learns why and
+	// gets no records (they carry the new credential).
+	if code, body := h.call(client, clientapi.PathProfile, h.signedReq(clientapi.MethodProfile, did, oldKey)); code != 403 || errCode(t, body) != clientapi.CodeDeviceReset {
+		t.Fatalf("profile with the old key before re-enrollment: %d %s", code, body)
+	}
+	wantReset := clientapi.Status{State: clientapi.StateRevoked, Reason: clientapi.ReasonDeviceReset}
+	status := func(key ed25519.PrivateKey) (int, clientapi.Status) {
+		t.Helper()
+		code, body := h.call(enroll, clientapi.PathStatus, h.signedReq(clientapi.MethodStatus, did, key))
+		var st clientapi.StatusResponse
+		json.Unmarshal(body, &st)
+		return code, st.Status
+	}
+	if code, st := status(oldKey); code != 200 || st != wantReset {
+		t.Fatalf("status with the old key before re-enrollment: %d %+v", code, st)
+	}
+	// The admin no longer sees the device as enrolled.
+	if st := h.a.Status().Devices[did]; st.EnrolledAt != nil {
+		t.Fatalf("superseded enrollment reported: %+v", st)
+	}
+	// The old link is dead; the old installation cannot take the new one
+	// without the new token.
+	if code, body := h.call(enroll, clientapi.PathEnroll, h.enrollReq(did, tok, oldKey)); code != 403 || errCode(t, body) != clientapi.CodeInviteInvalid {
+		t.Fatalf("old link after reset: %d %s", code, body)
+	}
+
+	// The new installation enrolls with the new link.
+	newKey1 := newKey()
+	code, body := h.call(enroll, clientapi.PathEnroll, h.enrollReq(did, tok2, newKey1))
+	if code != 200 {
+		t.Fatalf("re-enrollment: %d %s", code, body)
+	}
+	var p clientapi.Profile
+	json.Unmarshal(body, &p)
+	if p.Status.State != clientapi.StateActive || p.Usage.DeviceUp+p.Usage.DeviceDown != 1100 {
+		t.Fatalf("profile after re-enrollment (usage kept): %+v", p)
+	}
+	// The same app retrying (lost answer): same answer; another key: used.
+	if code, _ := h.call(enroll, clientapi.PathEnroll, h.enrollReq(did, tok2, newKey1)); code != 200 {
+		t.Fatalf("retry of the re-enrollment: %d", code)
+	}
+	if code, body := h.call(enroll, clientapi.PathEnroll, h.enrollReq(did, tok2, newKey())); code != 403 || errCode(t, body) != clientapi.CodeInviteUsed {
+		t.Fatalf("third installation with the new link: %d %s", code, body)
+	}
+	if code, _ := h.call(client, clientapi.PathProfile, h.signedReq(clientapi.MethodProfile, did, newKey1)); code != 200 {
+		t.Fatalf("profile of the new installation: %d", code)
+	}
+	if st := h.a.Status().Devices[did]; st.EnrolledAt == nil {
+		t.Fatal("re-enrollment not reported")
+	}
+	// The old key is remembered as replaced, also after a restart.
+	h.stop()
+	h.start()
+	h.tick()
+	enroll, client = h.a.EnrollHandler(), h.a.ClientHandler()
+	if code, st := status(oldKey); code != 200 || st != wantReset {
+		t.Fatalf("status with the replaced key: %d %+v", code, st)
+	}
+	if code, body := h.call(client, clientapi.PathProfile, h.signedReq(clientapi.MethodProfile, did, oldKey)); code != 403 || errCode(t, body) != clientapi.CodeDeviceReset {
+		t.Fatalf("profile with the replaced key: %d %s", code, body)
+	}
+	if code, st := status(newKey1); code != 200 || st.State != clientapi.StateActive {
+		t.Fatalf("status of the new installation: %d %+v", code, st)
+	}
+	// A foreign key is still just unauthorized.
+	if code, st := status(newKey()); code != 401 || st.State != "" {
+		t.Fatalf("foreign key: %d %+v", code, st)
+	}
+	// Revoked later: the old installation hears "revoked", like the new.
+	h.apply(h.sign(model.KindDevice, did, model.DeviceTombstone{ClientID: "c-1"}, true))
+	if _, st := status(oldKey); st.Reason != clientapi.ReasonDeviceRevoked {
+		t.Fatalf("replaced key after revocation: %+v", st)
+	}
+
+	// Resets: one to a new installation, one back to the first (its key
+	// leaves the replaced list), then more than the node remembers.
+	d3 := device("c-1", h.clock.Now())
+	tok3, hash3 := model.NewInviteToken()
+	d3.Invite = &model.Invite{TokenHash: hash3, ExpiresAt: h.clock.Now().Add(time.Hour)}
+	h.apply(h.sign(model.KindDevice, "d-3", d3, false))
+	k0, ka, kb, kc, kd := newKey(), newKey(), newKey(), newKey(), newKey()
+	if code, _ := h.call(enroll, clientapi.PathEnroll, h.enrollReq("d-3", tok3, k0)); code != 200 {
+		t.Fatal("enroll d-3")
+	}
+	for i, k := range []ed25519.PrivateKey{ka, k0, kb, kc, kd} {
+		h.clock.Advance(time.Second)
+		tk, hs := model.NewInviteToken()
+		d3.Invite = &model.Invite{TokenHash: hs, ExpiresAt: h.clock.Now().Add(time.Hour)}
+		d3.VLESSUUID = model.NewUUID()
+		h.apply(h.sign(model.KindDevice, "d-3", d3, false))
+		if code, body := h.call(enroll, clientapi.PathEnroll, h.enrollReq("d-3", tk, k)); code != 200 {
+			t.Fatalf("reset %d: %d %s", i, code, body)
+		}
+	}
+	pubs := func(ks ...ed25519.PrivateKey) [][]byte {
+		var out [][]byte
+		for _, k := range ks {
+			out = append(out, k.Public().(ed25519.PublicKey))
+		}
+		return out
+	}
+	want := pubs(kc, kb, k0) // newest first; ka fell out
+	replaced, _ := h.st.ReplacedKeys()
+	eq := func(a, b [][]byte) bool {
+		return len(a) == len(b) && slices.EqualFunc(a, b, func(x, y []byte) bool { return bytes.Equal(x, y) })
+	}
+	if !eq(replaced["d-3"], want) || !eq(h.a.cs.replaced["d-3"], want) {
+		t.Fatalf("replaced keys: store %d, memory %d, want %d", len(replaced["d-3"]), len(h.a.cs.replaced["d-3"]), len(want))
 	}
 }
 

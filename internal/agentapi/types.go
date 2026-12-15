@@ -26,6 +26,22 @@ type Info struct {
 	RootKey          []byte `json:"root_key,omitempty"`
 	AgentVersion     string `json:"agent_version"`
 	XrayVersion      string `json:"xray_version"`
+	// Features the agent supports beyond M2.2 (absent from older agents).
+	Features []string `json:"features,omitempty"`
+}
+
+// FeatureReenroll: the agent lets a reset device enroll again with its new
+// invite, replacing the earlier installation (docs/M2.md, 3.3).
+const FeatureReenroll = "reenroll"
+
+// Has reports whether the agent announces feature f.
+func (i *Info) Has(f string) bool {
+	for _, x := range i.Features {
+		if x == f {
+			return true
+		}
+	}
+	return false
 }
 
 // Health is a snapshot of node resources.

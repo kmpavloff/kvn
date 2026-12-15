@@ -130,7 +130,21 @@ class _ClientDetailScreenState extends State<ClientDetailScreen> with Loading<Cl
     final core = AppScope.read(context).core;
     switch (action) {
       case 'invite':
-        final r = await runBusy(context, () => core.call('device.invite', {'device': d.id}));
+      case 'reset':
+        // Reset: a new invite for an enrolled device (reinstall, new
+        // phone); the installation connected now loses access at once.
+        final reset = action == 'reset';
+        if (reset) {
+          final ok = await confirm(
+            context,
+            title: l.deviceResetTitle(d.name),
+            text: l.deviceResetText,
+            action: l.deviceCreateInvite,
+            destructive: true,
+          );
+          if (!ok || !mounted) return;
+        }
+        final r = await runBusy(context, () => core.call('device.invite', {'device': d.id, if (reset) 'reset': true}));
         if (r == null || !mounted) return;
         await Navigator.push(
           context,
@@ -301,6 +315,12 @@ class _ClientDetailScreenState extends State<ClientDetailScreen> with Loading<Cl
                               itemBuilder: (_) => [
                                 if (dev.type == 'app' && dev.enrolledAt == null)
                                   PopupMenuItem(value: 'invite', child: Text(l.deviceNewInvite)),
+                                if (dev.type == 'app' && dev.enrolledAt != null)
+                                  PopupMenuItem(
+                                    key: Key('device.${dev.name}.reset'),
+                                    value: 'reset',
+                                    child: Text(l.deviceResetInvite),
+                                  ),
                                 if (dev.type != 'app') PopupMenuItem(value: 'links', child: Text(l.deviceShowConfig)),
                                 PopupMenuItem(value: 'revoke', child: Text(l.deviceRevoke)),
                               ],

@@ -175,6 +175,20 @@ func TestMigrateFromM1Schema(t *testing.T) {
 	if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], e) {
 		t.Fatalf("enrollments: %+v %v", got, err)
 	}
+	// A reset device enrolls again (schema 2): the enrollment is replaced
+	// only if it is still the one the caller saw; the old key is kept.
+	next := Enrollment{DeviceID: "d-1", DeviceKey: []byte("k2"), TokenHash: []byte("h2"), EnrolledAt: now.Add(time.Second)}
+	if err := s.ReplaceEnrollment(Enrollment{DeviceID: "d-1", DeviceKey: []byte("k"), TokenHash: []byte("other")}, next, 3); !errors.Is(err, ErrExists) {
+		t.Fatalf("replace of a stale enrollment: %v", err)
+	}
+	if err := s.ReplaceEnrollment(e, next, 3); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = s.LoadEnrollments()
+	rk, err := s.ReplacedKeys()
+	if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], next) || len(rk["d-1"]) != 1 || string(rk["d-1"][0]) != "k" {
+		t.Fatalf("after replace: %+v %q %v", got, rk, err)
+	}
 	// A database from a newer agent is refused, not silently used.
 	if _, err := s.db.Exec(`PRAGMA user_version = 99`); err != nil {
 		t.Fatal(err)

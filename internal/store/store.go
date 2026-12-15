@@ -3,6 +3,7 @@
 package store
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -46,7 +47,7 @@ CREATE TABLE IF NOT EXISTS baselines (
 
 // schemaVersion is stored in PRAGMA user_version. Version 0 is the M1
 // schema above; each migration below brings the database one version up.
-const schemaVersion = 1
+const schemaVersion = 2
 
 var migrations = []string{
 	// 0 -> 1 (M2): devices enrolled through an invite. A node's
@@ -56,6 +57,15 @@ var migrations = []string{
 		device_key  BLOB NOT NULL,
 		token_hash  BLOB NOT NULL,
 		enrolled_at INTEGER NOT NULL
+	);`,
+	// 1 -> 2: device keys replaced by a re-enrollment after the admin
+	// reset the device (a new invite for an enrolled device), so the old
+	// installation learns why it lost access (docs/M2.md, 3.3).
+	`CREATE TABLE IF NOT EXISTS replaced_keys (
+		device_id   TEXT NOT NULL,
+		device_key  BLOB NOT NULL,
+		replaced_at INTEGER NOT NULL,
+		PRIMARY KEY (device_id, device_key)
 	);`,
 }
 
@@ -307,6 +317,66 @@ func (s *Store) AddEnrollment(e Enrollment) error {
 		return ErrExists
 	}
 	return err
+}
+
+// ReplaceEnrollment replaces a device's enrollment prev with next (the
+// device was reset and enrolled again with its new invite) and remembers
+// prev's key as replaced, keeping the newest keep replaced keys of the
+// device. It fails with ErrExists if the stored enrollment is no longer
+// prev.
+func (s *Store) ReplaceEnrollment(prev, next Enrollment, keep int) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE enrollments SET device_key = ?, token_hash = ?, enrolled_at = ?
+		WHERE device_id = ? AND device_key = ? AND token_hash = ?`,
+		next.DeviceKey, next.TokenHash, next.EnrolledAt.UnixMilli(), prev.DeviceID, prev.DeviceKey, prev.TokenHash)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 || next.DeviceID != prev.DeviceID {
+		return ErrExists
+	}
+	if _, err := tx.Exec(`DELETE FROM replaced_keys WHERE device_id = ? AND device_key = ?`, next.DeviceID, next.DeviceKey); err != nil {
+		return err
+	}
+	if !bytes.Equal(prev.DeviceKey, next.DeviceKey) {
+		if _, err := tx.Exec(`INSERT INTO replaced_keys (device_id, device_key, replaced_at) VALUES (?, ?, ?)
+			ON CONFLICT (device_id, device_key) DO UPDATE SET replaced_at = excluded.replaced_at`,
+			prev.DeviceID, prev.DeviceKey, next.EnrolledAt.UnixMilli()); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM replaced_keys WHERE device_id = ? AND device_key NOT IN
+		(SELECT device_key FROM replaced_keys WHERE device_id = ? ORDER BY replaced_at DESC, device_key LIMIT ?)`,
+		next.DeviceID, next.DeviceID, keep); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ReplacedKeys returns the replaced device keys of every device, newest
+// first.
+func (s *Store) ReplacedKeys() (map[string][][]byte, error) {
+	rows, err := s.db.Query(`SELECT device_id, device_key FROM replaced_keys ORDER BY device_id, replaced_at DESC, device_key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][][]byte{}
+	for rows.Next() {
+		var id string
+		var key []byte
+		if err := rows.Scan(&id, &key); err != nil {
+			return nil, err
+		}
+		out[id] = append(out[id], key)
+	}
+	return out, rows.Err()
 }
 
 // LoadEnrollments returns every enrollment.

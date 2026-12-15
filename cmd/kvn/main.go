@@ -52,7 +52,10 @@ commands:
   device add CLIENT [--name NAME] [--type app|router|third-party] [--invite [--invite-ttl 72h]] [--qr]
                                            add a device; prints its vless:// links, or with --invite a
                                            one-time kvn:// link for the kvn app (no device credentials in it)
-  device invite DEVICE [--ttl 72h] [--qr]  new invite link for a device that has not enrolled yet
+  device invite DEVICE [--ttl 72h] [--reset] [--qr]
+                                           new invite link for a device that has not enrolled yet;
+                                           --reset: also for an enrolled one (reinstall, new phone): the
+                                           installation that enrolled stops working, traffic and limits stay
   device list [CLIENT]                     devices with access state and app enrollment
   device link DEVICE [--qr]
   device revoke DEVICE

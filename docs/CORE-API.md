@@ -108,7 +108,7 @@ interface EventListener { OnEvent(eventJSON string) }
 | `server_unreachable` | нужный сервер или все серверы недоступны |
 | `not_delivered` | изменение сохранено локально, но ни один сервер его не получил (уйдёт при следующем вызове) |
 | `rejected` | сервер отклонил запись |
-| `device_enrolled` | устройство уже зарегистрировалось — новое приглашение не выдаётся |
+| `device_enrolled` | устройство уже зарегистрировалось — новое приглашение только с `reset` |
 | `not_root` | нужен корневой ключ кластера |
 | `already_revoked` | ключ админа уже отозван |
 | `root_key_irrevocable` | корневой ключ нельзя отозвать (только восстановление) |
@@ -117,14 +117,14 @@ interface EventListener { OnEvent(eventJSON string) }
 | `no_sudo` | пользователь не может выполнять команды через sudo |
 | `host_key_mismatch` | ключ хоста не совпал с закреплённым или с `host_key` |
 | `agent_binary_missing` | нет бинарника агента в `agent_dir` |
-| `agent_too_old` | агент на сервере не умеет восстановление |
+| `agent_too_old` | агент на сервере не умеет восстановление или перерегистрацию устройства (`device.invite` с `reset`) |
 | `xray_unavailable` | архив xray не найден, не скачался или не прошёл проверку |
 | `not_enrolled` | приложение ещё не приняло приглашение |
 | `already_enrolled` | приложение уже приняло приглашение |
 | `invite_invalid` | ссылка не разбирается или узел её не знает |
 | `invite_expired` | срок приглашения истёк |
 | `invite_used` | приглашение уже использовано |
-| `rate_limited` | узел ограничил число попыток регистрации |
+| `rate_limited` | узел ограничил число подписанных запросов этого устройства (неверные токены не ограничиваются) |
 | `node_refused` | узел отказал в подписанном запросе устройства (`unauthorized`, `wrong_node`) |
 | `no_profile` | `vpn.start` в `kvntunnel` без профиля |
 | `vpn_running` | VPN уже запущен |
@@ -373,7 +373,7 @@ interface EventListener { OnEvent(eventJSON string) }
 
 ### `device.invite`
 
-`{"device": "phone", "ttl_sec": 259200}` → `{"device_id", "link", "expires_at", "replaced": true}`. Новая ссылка для устройства, которое ещё не зарегистрировалось (прежняя перестаёт работать; `replaced`). Нужны все серверы. Ошибки: `device_enrolled`, `server_unreachable`, `no_servers`, `not_found`.
+`{"device": "phone", "ttl_sec": 259200, "reset": false}` → `{"device_id", "link", "expires_at", "replaced": true, "reset": true, "replaced_enrolled_at": "..."}`. Новая ссылка для устройства, которое ещё не зарегистрировалось (прежняя перестаёт работать; `replaced`). С `reset: true` — и для зарегистрированного (переустановка, новый телефон, `docs/M2.md`, п. 3.3): устройство сохраняет ID, имя, клиента, лимиты и трафик, но получает новые учётные данные VLESS — установка, которая регистрировалась (и статические ссылки), сразу теряет доступ и видит в профиле `revoked`/`device_reset`; новую ссылку принимает новая установка. В ответе `reset` и `replaced_enrolled_at` (когда регистрировалась вытесненная установка; нет, если её не было); в `log` — предупреждение. Нужны все серверы. Ошибки: `device_enrolled` (зарегистрировано, а `reset` нет), `agent_too_old` (агент сервера не умеет перерегистрацию — сначала обновить сервер), `server_unreachable`, `no_servers`, `not_found`.
 
 ### `device.list`
 
@@ -422,7 +422,7 @@ interface EventListener { OnEvent(eventJSON string) }
  "updated_at": "...", "root_changed_at": "...", "last_error": ""}
 ```
 
-`status.state`: `active`, `paused`, `revoked`, `expired`, `over_quota`, `blocked`; `reason`: `client_paused`, `client_revoked`, `device_revoked`, `expired`, `quota_exceeded`, `device_limit`, `policy_missing`, `client_missing`, `unknown`. `last_error` — почему не сработал собственный туннель устройства (тогда статус получен через пользователя регистрации).
+`status.state`: `active`, `paused`, `revoked`, `expired`, `over_quota`, `blocked`; `reason`: `client_paused`, `client_revoked`, `device_revoked`, `device_reset` (админ перевыпустил приглашение с `reset`: доступ перенесён в другую установку приложения), `expired`, `quota_exceeded`, `device_limit`, `policy_missing`, `client_missing`, `unknown`. `last_error` — почему не сработал собственный туннель устройства (тогда статус получен через пользователя регистрации).
 
 ### `profile.inspect`
 
@@ -430,11 +430,11 @@ interface EventListener { OnEvent(eventJSON string) }
 
 ### `profile.accept`
 
-`{"link": "kvn://i/..."}` → состояние профиля. Регистрирует приложение как устройство приглашения (до 30 с). Событие `profile.changed`. Ошибки: `invite_invalid`, `invite_expired`, `invite_used`, `rate_limited`, `already_enrolled`, `failed` (сеть; узел переведён на другой корневой ключ — нужна новая ссылка).
+`{"link": "kvn://i/..."}` → состояние профиля. Регистрирует приложение как устройство приглашения (до 30 с). Если у приложения уже есть профиль в состоянии `revoked` (любая причина, в том числе `device_reset`), новое приглашение его заменяет. Событие `profile.changed`. Ошибки: `invite_invalid`, `invite_expired`, `invite_used`, `rate_limited`, `already_enrolled` (профиль есть и не `revoked`), `failed` (сеть; узел переведён на другой корневой ключ — нужна новая ссылка).
 
 ### `profile.refresh`
 
-`{}` → состояние профиля. Обновляет профиль: через работающий VPN, если он запущен с профилем устройства, иначе через временный туннель; если туннель устройства не работает — статус через пользователя регистрации. Событие `profile.changed`. Ошибки: `not_enrolled`, `node_refused`, `failed`.
+`{}` → состояние профиля. Обновляет профиль: через работающий VPN, если он запущен с профилем устройства, иначе через временный туннель; если туннель устройства не работает — статус через пользователя регистрации. Если узел отвечает, что ключ этой установки вытеснен перевыпуском приглашения (`device_reset`), это не ошибка: состояние `revoked` с причиной `device_reset`. Событие `profile.changed`. Ошибки: `not_enrolled`, `node_refused`, `failed`.
 
 ### `profile.state`
 

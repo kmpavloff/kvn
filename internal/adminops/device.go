@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"kvn/internal/agentapi"
 	"kvn/internal/invite"
 	"kvn/internal/model"
 	"kvn/internal/policy"
@@ -45,6 +46,11 @@ type InviteInfo struct {
 	ExpiresAt time.Time `json:"expires_at"`
 	// Replaced: the device had an earlier invite, which no longer works.
 	Replaced bool `json:"replaced,omitempty"`
+	// Reset: the device got a new VLESS credential with this invite
+	// (DeviceInviteRequest.Reset); ReplacedEnrolledAt is when the app
+	// installation that lost access had enrolled, if one had.
+	Reset              bool       `json:"reset,omitempty"`
+	ReplacedEnrolledAt *time.Time `json:"replaced_enrolled_at,omitempty"`
 }
 
 // DeviceAddResult is a new device with its links or invite.
@@ -205,10 +211,26 @@ func (a *Admin) inviteLink(c *cluster, deviceID string, token []byte) (*InviteIn
 	return &InviteInfo{DeviceID: deviceID, Link: link, ExpiresAt: dev.Invite.ExpiresAt}, nil
 }
 
-// DeviceInvite gives a device that has not enrolled yet a new invite (the
-// previous link stops working). Every server must be reachable: enrollment
-// is a node's observation.
-func (a *Admin) DeviceInvite(ctx context.Context, ref string, ttl time.Duration) (*InviteInfo, error) {
+// DeviceInviteRequest asks for a new invite for a device.
+type DeviceInviteRequest struct {
+	Device string
+	// TTL is the invite's lifetime (default DefaultInviteTTL).
+	TTL time.Duration
+	// Reset allows a device whose app has already enrolled (reinstall,
+	// new phone): the device keeps its ID, name, client, policy and
+	// usage but gets a new VLESS credential, so the installation that
+	// enrolled (and any static link) stops working at once; the app that
+	// accepts the new invite takes over the device (docs/M2.md, 3.3).
+	Reset bool
+}
+
+// DeviceInvite gives a device a new invite (the previous link stops
+// working). A device whose app has enrolled gets one only with Reset.
+// Every server must be reachable: enrollment is a node's observation, and
+// with Reset every node must drop the old credential and accept the new
+// enrollment.
+func (a *Admin) DeviceInvite(ctx context.Context, req DeviceInviteRequest) (*InviteInfo, error) {
+	ttl := req.TTL
 	if ttl == 0 {
 		ttl = DefaultInviteTTL
 	}
@@ -223,7 +245,7 @@ func (a *Admin) DeviceInvite(ctx context.Context, ref string, ttl time.Duration)
 	}
 	defer c.Close()
 	v := c.view()
-	did, dev, err := findDevice(v, ref)
+	did, dev, err := findDevice(v, req.Device)
 	if err != nil {
 		return nil, err
 	}
@@ -233,9 +255,21 @@ func (a *Admin) DeviceInvite(ctx context.Context, ref string, ttl time.Duration)
 	if len(c.sessions) < len(c.servers) {
 		return nil, errorf(CodeServerUnreachable, "not every server is reachable; cannot tell whether the device has enrolled")
 	}
-	if at, ok := c.enrollments(ctx)[did]; ok {
-		return nil, errorf(CodeDeviceEnrolled, "device %s enrolled on %s; an enrolled device gets no new invite (revoke it and add a new one)",
-			did, at.Local().Format("2006-01-02 15:04"))
+	at, enrolled := c.enrollments(ctx)[did]
+	if enrolled && !req.Reset {
+		return nil, errorf(CodeDeviceEnrolled, "device %s enrolled on %s; to move it to a new app installation, reset it (\"kvn device invite %s --reset\"): the installation that enrolled stops working",
+			did, at.Local().Format("2006-01-02 15:04"), did)
+	}
+	if req.Reset {
+		for _, s := range c.sessions {
+			info, err := s.API.Info(ctx)
+			if err != nil {
+				return nil, errorf(CodeServerUnreachable, "%s: info: %v", s.Server.Name, err)
+			}
+			if !info.Has(agentapi.FeatureReenroll) {
+				return nil, errorf(CodeAgentTooOld, "the agent on %s cannot move an enrolled device to a new installation; update it first (run \"kvn server add\" for it again)", s.Server.Name)
+			}
+		}
 	}
 	recs, err := a.ensureEnrollment(c)
 	if err != nil {
@@ -244,6 +278,9 @@ func (a *Admin) DeviceInvite(ctx context.Context, ref string, ttl time.Duration)
 	token, hash := model.NewInviteToken()
 	nd := *dev
 	nd.Invite = &model.Invite{TokenHash: hash, ExpiresAt: time.Now().Add(ttl).Truncate(time.Second).UTC()}
+	if req.Reset {
+		nd.VLESSUUID = model.NewUUID()
+	}
 	if nd.Type == model.DeviceThird {
 		nd.Type = model.DeviceApp
 	}
@@ -254,7 +291,13 @@ func (a *Admin) DeviceInvite(ctx context.Context, ref string, ttl time.Duration)
 	if err := c.commit(ctx, append(recs, rec)...); err != nil {
 		return nil, err
 	}
-	if dev.Invite != nil {
+	switch {
+	case req.Reset && enrolled:
+		c.logf("device %s was reset: the app installation that enrolled on %s no longer has access; the one that accepts this invite takes over (traffic and limits stay)",
+			did, at.Local().Format("2006-01-02 15:04"))
+	case req.Reset:
+		c.logf("device %s was reset: its previous credentials no longer work", did)
+	case dev.Invite != nil:
 		c.logf("the previous invite of %s no longer works", did)
 	}
 	inv, err := a.inviteLink(c, did, token)
@@ -262,6 +305,10 @@ func (a *Admin) DeviceInvite(ctx context.Context, ref string, ttl time.Duration)
 		return nil, err
 	}
 	inv.Replaced = dev.Invite != nil
+	inv.Reset = req.Reset
+	if req.Reset && enrolled {
+		inv.ReplacedEnrolledAt = &at
+	}
 	return inv, nil
 }
 
@@ -336,7 +383,9 @@ func (a *Admin) DeviceRevoke(ctx context.Context, ref string) (string, string, e
 	if err != nil {
 		return "", "", err
 	}
-	rec, err := c.sign(model.KindDevice, did, nil, true)
+	// The tombstone names the client, so the device's traffic this period
+	// still counts for it.
+	rec, err := c.sign(model.KindDevice, did, model.DeviceTombstone{ClientID: dev.ClientID}, true)
 	if err != nil {
 		return "", "", err
 	}

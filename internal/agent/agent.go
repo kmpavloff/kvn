@@ -391,9 +391,11 @@ func (a *Agent) syncUsers(ctx context.Context, port int, want map[string]string)
 	}
 	var remove []string
 	var add []xray.User
+	credChanged := false
 	for email, uuid := range have {
 		if w, ok := want[email]; !ok || w != uuid {
 			remove = append(remove, email)
+			credChanged = credChanged || ok
 		}
 	}
 	for email, uuid := range want {
@@ -411,6 +413,12 @@ func (a *Agent) syncUsers(ctx context.Context, port int, want map[string]string)
 			a.opt.Log.Debug("poll before user removal failed", "err", err)
 		}
 		now := a.opt.Now()
+		if credChanged {
+			// A device got a new credential (reset): connections made with
+			// the old one count under the same user, so the poll cannot
+			// tell them apart later; close them all now.
+			a.needCut = true
+		}
 		for _, email := range remove {
 			if t, ok := a.lastActive[email]; ok && now.Sub(t) <= a.activeWindow() {
 				a.needCut = true
@@ -600,7 +608,9 @@ func (a *Agent) Status() agentapi.StatusResponse {
 	for id, d := range a.decisions {
 		_, loaded := a.loaded[id]
 		ds := agentapi.DeviceStatus{Allowed: d.Allowed, Reason: d.Reason, Loaded: loaded}
-		if e, ok := a.enrollment(id); ok {
+		// A superseded enrollment (the device was reset) is not reported:
+		// the device waits for its new installation.
+		if e, ok := a.currentEnrollment(id); ok {
 			t := e.EnrolledAt
 			ds.EnrolledAt = &t
 		}
@@ -626,6 +636,7 @@ func (a *Agent) Info() (agentapi.Info, error) {
 		RootKey:          pub.RootKey,
 		AgentVersion:     a.opt.AgentVersion,
 		XrayVersion:      xv,
+		Features:         []string{agentapi.FeatureReenroll},
 	}, nil
 }
 

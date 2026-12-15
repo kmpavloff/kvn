@@ -405,4 +405,23 @@ func TestInviteOffline(t *testing.T) {
 	if !bytes.Equal(v.Devices[inv.DeviceID].Invite.TokenHash, model.InviteTokenHash(inv2.Token)) {
 		t.Fatal("record not updated")
 	}
+	if v.Devices[inv.DeviceID].VLESSUUID != d.VLESSUUID {
+		t.Fatal("a plain re-issue changed the device credential")
+	}
+	// Reset: a new token and a new credential; the rest of the device stays.
+	out, e, code = kvn(t, home, "", "device", "invite", "phone", "--reset")
+	if code != 0 || !strings.Contains(e, "no longer work") {
+		t.Fatalf("device invite --reset: %d %s", code, e)
+	}
+	inv3, err := invite.Parse(strings.TrimSpace(out))
+	if err != nil || bytes.Equal(inv3.Token, inv2.Token) || inv3.DeviceID != inv.DeviceID {
+		t.Fatalf("reset invite: %v %+v", err, inv3)
+	}
+	rep, _ = h.Replica()
+	v, _ = model.NewView(rep)
+	nd := v.Devices[inv.DeviceID]
+	if nd.VLESSUUID == d.VLESSUUID || nd.Name != d.Name || nd.ClientID != d.ClientID || !nd.CreatedAt.Equal(d.CreatedAt) ||
+		!bytes.Equal(nd.Invite.TokenHash, model.InviteTokenHash(inv3.Token)) {
+		t.Fatalf("device after reset: %+v (before %+v)", nd, d)
+	}
 }

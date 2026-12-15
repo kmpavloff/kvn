@@ -253,9 +253,10 @@ class ProfileState {
   /// `active`, `paused`, `revoked`, `expired`, `over_quota`, `blocked`.
   final String state;
 
-  /// `client_paused`, `client_revoked`, `device_revoked`, `expired`,
-  /// `quota_exceeded`, `device_limit`, `policy_missing`, `client_missing`,
-  /// `unknown` (empty when active).
+  /// `client_paused`, `client_revoked`, `device_revoked`, `device_reset`
+  /// (access moved to another installation), `expired`, `quota_exceeded`,
+  /// `device_limit`, `policy_missing`, `client_missing`, `unknown` (empty
+  /// when active).
   final String reason;
   final String period;
   final int deviceUp;

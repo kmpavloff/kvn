@@ -34,14 +34,20 @@ type UsageSource interface {
 }
 
 // ClientUsage sums up+down traffic of all the client's devices across all
-// nodes for a period. Only live devices count: traffic of a deleted
-// (revoked) device no longer counts towards the quota. Only admins can
-// delete devices, so this is not a way for a client to dodge the quota.
+// nodes for a period, revoked devices included (when their tombstone names
+// the client): revoking a lost or replaced device must not hand the client
+// its traffic back or shrink the total it sees.
 func ClientUsage(v *model.View, u UsageSource, clientID, period string) uint64 {
 	var total uint64
 	for _, id := range v.ClientDevices(clientID) {
 		t := u.Total(id, period)
 		total += t.Up + t.Down
+	}
+	for id, cid := range v.RevokedDevices {
+		if cid == clientID {
+			t := u.Total(id, period)
+			total += t.Up + t.Down
+		}
 	}
 	return total
 }

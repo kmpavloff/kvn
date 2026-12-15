@@ -27,6 +27,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
@@ -253,6 +254,15 @@ func TestIntegrationInvite(t *testing.T) {
 		}
 		return out.String()
 	}
+	// kvnTry runs kvn and returns stdout, stderr and the error.
+	kvnTry := func(args ...string) (string, string, error) {
+		cmd := exec.Command(cliBin, append([]string{"--home", home}, args...)...)
+		var out, errb bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &out, &errb
+		err := cmd.Run()
+		t.Logf("kvn %s -> %v\n%s", strings.Join(args, " "), err, errb.String())
+		return out.String(), errb.String(), err
+	}
 	kvn("", "init", "--name", "invite-it")
 	start := time.Now()
 	kvn(password+"\n", "server", "add", "--host", "127.0.0.1", "--port", strconv.Itoa(v.sshPort), "--name", "vps1",
@@ -387,13 +397,127 @@ func TestIntegrationInvite(t *testing.T) {
 		t.Fatalf("enrollment API answer: %s %s", resp.Status, body)
 	}
 
-	// Nothing secret in the node's journal.
-	logs, _ := itSh("", "docker", "exec", v.container, "journalctl", "-u", "kvn-agent", "--no-pager")
-	tok := inv.Token
-	for _, needle := range []string{hex.EncodeToString(tok), base64.StdEncoding.EncodeToString(tok), string(tok), inv.EnrollUUID} {
-		if strings.Contains(logs, needle) {
-			t.Fatal("agent log contains a secret")
+	// Reset (issue #4): the app was reinstalled. Without --reset an
+	// enrolled device gets no new invite.
+	if _, e, err := kvnTry("device", "invite", "phone"); err == nil || !strings.Contains(e, "--reset") {
+		t.Fatalf("invite for an enrolled device without --reset: %v %s", err, e)
+	}
+	_, e, err := kvnTry("device", "invite", "phone", "--reset")
+	if err != nil || !strings.Contains(e, "no longer has access") {
+		t.Fatalf("device invite --reset: %v %s", err, e)
+	}
+	link2 := strings.TrimSpace(kvn("", "device", "invite", "phone", "--reset")) // a second reset before anyone enrolls: fine
+	inv2, err := profile.ParseInviteLink(link2)
+	if err != nil || inv2.DeviceID != inv.DeviceID {
+		t.Fatalf("reset link: %v %+v", err, inv2)
+	}
+	// The old installation's credential stops working on the node, and it
+	// learns why through the enrollment user.
+	waitAccess(t, proxy, false, "old installation after the reset")
+	out, err = c.Refresh()
+	if st = itState(t, out); err != nil || st.Status.State != clientapi.StateRevoked || st.Status.Reason != clientapi.ReasonDeviceReset {
+		t.Fatalf("old installation after the reset: %v %s", err, out)
+	}
+	t.Logf("old installation after the reset: %+v", st.Status)
+	if lst := kvn("", "device", "list"); !strings.Contains(lst, "invited until") {
+		t.Fatalf("device list after the reset:\n%s", lst)
+	}
+
+	// Issue #5: one party with the enrollment user (any link) floods the
+	// node with failed enrollments: unknown device IDs and wrong tokens
+	// for the real device, far beyond the old global limit (100/10 min).
+	flood := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: http.ProxyURL(leaked)}}
+	floodKey := func() ed25519.PrivateKey { _, k, _ := ed25519.GenerateKey(rand.Reader); return k }()
+	start = time.Now()
+	const floodN = 300
+	for i := 0; i < floodN; i++ {
+		did := inv.DeviceID
+		if i%4 != 0 {
+			did = "d-" + itRandHex(6)
 		}
+		req := clientapi.NewRequest(clientapi.MethodEnroll, inv.ClusterID(), "", did, time.Now())
+		req.DeviceKey = floodKey.Public().(ed25519.PublicKey)
+		req.Token = []byte(itRandHex(8))
+		req.Sign(floodKey)
+		body, _ := json.Marshal(req)
+		resp, err := flood.Post("http://"+clientapi.ServiceHost+clientapi.PathEnroll, "application/json", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("flood request %d: %v", i, err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(b), clientapi.CodeInviteInvalid) {
+			t.Fatalf("flood request %d: %s %s", i, resp.Status, b)
+		}
+	}
+	t.Logf("%d failed enrollments in %s, all invite_invalid", floodN, time.Since(start).Round(time.Millisecond))
+
+	// The reinstalled app enrolls right after the flood with the new link
+	// and takes over the device, with its traffic.
+	c3, _ := New(t.TempDir())
+	out, err = c3.AcceptInvite(link2)
+	if st = itState(t, out); err != nil || st.Status.State != clientapi.StateActive || st.DeviceID != inv.DeviceID ||
+		st.Usage.DeviceUp+st.Usage.DeviceDown < size {
+		t.Fatalf("reinstalled app after the flood: %v %s", err, out)
+	}
+	t.Logf("reinstalled app enrolled, device usage kept: %d bytes", st.Usage.DeviceUp+st.Usage.DeviceDown)
+	ep3, err := c3.EngineProfile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, proxy3 := startProxy(t, ep3)
+	waitAccess(t, proxy3, true, "reinstalled app")
+	if lst := kvn("", "device", "list"); !strings.Contains(lst, "enrolled ") {
+		t.Fatalf("device list after re-enrollment:\n%s", lst)
+	}
+	// The old installation still knows why; the old link is dead.
+	if out, err = c.Refresh(); err != nil || itState(t, out).Status.Reason != clientapi.ReasonDeviceReset {
+		t.Fatalf("old installation after re-enrollment: %v %s", err, out)
+	}
+	c4, _ := New(t.TempDir())
+	if _, err := c4.AcceptInvite(link); err == nil || !strings.Contains(err.Error(), clientapi.CodeInviteInvalid) {
+		t.Fatalf("old link after the reset: %v", err)
+	}
+
+	// Revoking the device keeps its traffic in the client's total. Wait
+	// until the counters (polled every 10 s) settle first.
+	used := func() string {
+		t.Helper()
+		for _, line := range strings.Split(kvn("", "client", "list"), "\n") {
+			if f := strings.Fields(line); len(f) > 5 && f[1] == "alice" {
+				return f[4] + " " + f[5] // USED
+			}
+		}
+		t.Fatal("alice not listed")
+		return ""
+	}
+	before := used()
+	for i := 0; i < 5; i++ {
+		time.Sleep(12 * time.Second)
+		now := used()
+		if now == before {
+			break
+		}
+		before = now
+	}
+	kvn("", "device", "revoke", "phone")
+	after := used()
+	t.Logf("client total before/after revoking the device: %s / %s", before, after)
+	if after != before || strings.HasSuffix(after, " B") {
+		t.Fatalf("client total changed on revoke: %s -> %s", before, after)
+	}
+
+	// Nothing secret in the node's journal, and the flood left a few lines.
+	logs, _ := itSh("", "docker", "exec", v.container, "journalctl", "-u", "kvn-agent", "--no-pager")
+	for _, tok := range [][]byte{inv.Token, inv2.Token} {
+		for _, needle := range []string{hex.EncodeToString(tok), base64.StdEncoding.EncodeToString(tok), string(tok), inv.EnrollUUID} {
+			if strings.Contains(logs, needle) {
+				t.Fatal("agent log contains a secret")
+			}
+		}
+	}
+	if n := strings.Count(logs, "enrollment rejected"); n > 6 {
+		t.Fatalf("%d rejection lines in the agent log for %d failures", n, floodN)
 	}
 	t.Logf("agent log (tail):\n%s", tail(logs, 12))
 }

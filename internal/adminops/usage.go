@@ -78,6 +78,12 @@ func (a *Admin) Usage(ctx context.Context, period string) ([]UsageRow, error) {
 			}
 		} else {
 			r.DeviceName = "(deleted)"
+			if cid, ok := v.RevokedDevices[k.Device]; ok {
+				r.ClientID = cid
+				if cl, ok := v.Clients[cid]; ok {
+					r.ClientName = cl.Name
+				}
+			}
 		}
 		rows = append(rows, r)
 	}

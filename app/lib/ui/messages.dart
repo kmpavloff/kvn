@@ -59,6 +59,8 @@ String reasonText(AppLocalizations l, String state, String reason) {
       return l.reasonClientRevoked;
     case 'device_revoked':
       return l.reasonDeviceRevoked;
+    case 'device_reset':
+      return l.reasonDeviceReset;
     case 'expired':
       return l.reasonExpired;
     case 'quota_exceeded':

@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/json"
 	"sort"
 
 	"kvn/internal/state"
@@ -15,6 +16,9 @@ type View struct {
 	Policies map[string]*Policy
 	Clients  map[string]*Client
 	Devices  map[string]*Device
+	// RevokedDevices maps deleted devices to their client, from tombstones
+	// that name it (DeviceTombstone).
+	RevokedDevices map[string]string
 }
 
 // Source is the subset of state.Replica a View is built from.
@@ -31,6 +35,19 @@ func NewView(src Source) (*View, []error) {
 		Policies: map[string]*Policy{},
 		Clients:  map[string]*Client{},
 		Devices:  map[string]*Device{},
+
+		RevokedDevices: map[string]string{},
+	}
+	if all, ok := src.(interface{ Records() []state.Record }); ok {
+		for _, rec := range all.Records() {
+			if rec.Kind != KindDevice || !rec.Deleted || len(rec.Payload) == 0 {
+				continue
+			}
+			var t DeviceTombstone
+			if json.Unmarshal(rec.Payload, &t) == nil && ValidID(t.ClientID) {
+				v.RevokedDevices[rec.ID] = t.ClientID
+			}
+		}
 	}
 	var errs []error
 	for _, kind := range []string{KindCluster, KindNode, KindPolicy, KindClient, KindDevice} {

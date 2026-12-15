@@ -132,6 +132,14 @@ type Device struct {
 	Invite *Invite `json:"invite,omitempty"`
 }
 
+// DeviceTombstone is the payload of a device's deletion (revocation): the
+// client it belonged to, so its traffic this period still counts for the
+// client (quota, totals). Tombstones without it (before M2) count for
+// nobody.
+type DeviceTombstone struct {
+	ClientID string `json:"client_id"`
+}
+
 // Invite is the admin-signed part of an invitation: the SHA-256 of the
 // one-time token (the token itself is only in the link) and its expiry.
 // Who used it is the node's observation, not part of the record.

@@ -181,6 +181,10 @@ const (
 	ReasonClientPaused  = "client_paused"
 	ReasonClientRevoked = "client_revoked"
 	ReasonDeviceRevoked = "device_revoked"
+	// ReasonDeviceReset (state revoked): the admin gave the device a new
+	// invite with --reset; access moved to the installation that uses it
+	// (or will). Sent only to the key the device enrolled with before.
+	ReasonDeviceReset   = "device_reset"
 	ReasonExpired       = "expired"
 	ReasonQuota         = "quota_exceeded"
 	ReasonDeviceLimit   = "device_limit"
@@ -270,10 +274,16 @@ const (
 	CodeInviteInvalid = "invite_invalid" // unknown device, no invite or wrong token
 	CodeInviteExpired = "invite_expired" // only after the token matched
 	CodeInviteUsed    = "invite_used"    // only after the token matched
-	CodeRateLimited   = "rate_limited"
-	CodeUnauthorized  = "unauthorized" // not enrolled, bad signature, stale or replayed
-	CodeWrongNode     = "wrong_node"
-	CodeInternal      = "internal"
+	// CodeRateLimited: too many signed requests of one device key in the
+	// replay window (enroll: of one device ID with its valid token). Wrong
+	// tokens are never rate limited (docs/M2.md, 3.3).
+	CodeRateLimited  = "rate_limited"
+	CodeUnauthorized = "unauthorized" // not enrolled, bad signature, stale or replayed
+	// CodeDeviceReset: profile signed with a key the device no longer has
+	// access with (the admin reset it; status says ReasonDeviceReset).
+	CodeDeviceReset = "device_reset"
+	CodeWrongNode   = "wrong_node"
+	CodeInternal    = "internal"
 )
 
 // Error is the body of a non-200 response.

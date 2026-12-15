@@ -54,19 +54,25 @@ func cmdDeviceInvite(ctx context.Context, e *env, args []string) error {
 	fs := newFlags(e, "device invite")
 	ttl := fs.Duration("ttl", adminops.DefaultInviteTTL, "how long the invite link stays usable")
 	qr := fs.Bool("qr", false, "also print the link as a QR code")
+	reset := fs.Bool("reset", false, "also for a device whose app has enrolled (reinstall, new phone): give it a new credential;\n"+
+		"the installation that enrolled stops working now, the one that accepts the new link takes over\n"+
+		"(the device keeps its ID, name, client, limits and traffic)")
 	pos, err := parseFlags(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return usageError("device invite DEVICE [--ttl 72h] [--qr]")
+		return usageError("device invite DEVICE [--ttl 72h] [--reset] [--qr]")
 	}
 	if *ttl <= 0 {
 		return usageError("--ttl must be positive")
 	}
-	inv, err := e.ops.DeviceInvite(ctx, pos[0], *ttl)
+	inv, err := e.ops.DeviceInvite(ctx, adminops.DeviceInviteRequest{Device: pos[0], TTL: *ttl, Reset: *reset})
 	if err != nil {
 		return err
+	}
+	if inv.Reset {
+		e.logf("WARNING: the device's previous credentials no longer work; the app that enrolled before shows that access moved to another installation")
 	}
 	return printInvite(e, inv, *qr)
 }

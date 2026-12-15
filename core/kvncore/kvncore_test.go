@@ -513,6 +513,42 @@ func TestAdminFlow(t *testing.T) {
 		t.Fatalf("profile.refresh: %+v", ps)
 	}
 
+	// Reset (the app was reinstalled): a new invite for the enrolled
+	// device. The old installation learns that access moved; a new one
+	// takes over the same device, with its traffic.
+	var reinv struct {
+		DeviceID           string     `json:"device_id"`
+		Link               string     `json:"link"`
+		Reset              bool       `json:"reset"`
+		ReplacedEnrolledAt *time.Time `json:"replaced_enrolled_at"`
+	}
+	env, _ = a.call("device.invite", map[string]any{"device": "phone", "reset": true})
+	if env.Error != nil {
+		t.Fatal(env.Error.Message)
+	}
+	json.Unmarshal(env.Result, &reinv)
+	if reinv.DeviceID != phone.DeviceID || !reinv.Reset || reinv.ReplacedEnrolledAt == nil || reinv.Link == phone.Invite.Link ||
+		!strings.Contains(strings.Join(env.Log, "\n"), "no longer has access") {
+		t.Fatalf("device.invite reset: %s %v", env.Result, env.Log)
+	}
+	node.Tick()
+	ps = profileState{}
+	b.must("profile.refresh", nil, &ps)
+	if ps.Status.State != "revoked" || ps.Status.Reason != "device_reset" {
+		t.Fatalf("old installation after the reset: %+v", ps)
+	}
+	b2 := openCore(t, filepath.Join(t.TempDir(), "reinstalled"), newKey(), node, "")
+	ps = profileState{}
+	b2.must("profile.accept", map[string]any{"link": reinv.Link}, &ps)
+	if ps.DeviceID != phone.DeviceID || ps.Status.State != "active" || ps.Usage.DeviceUp+ps.Usage.DeviceDown != 2_001_000 {
+		t.Fatalf("reinstalled app: %+v", ps)
+	}
+	a.must("client.list", nil, &clients)
+	if clients.Clients[0].UsedBytes != 2_001_000 || clients.Clients[0].Devices != 2 {
+		t.Fatalf("client after the reset: %+v", clients)
+	}
+	b = b2
+
 	// Pause: the node unloads the device; the client app learns why
 	// through the enrollment user.
 	a.must("client.pause", map[string]any{"client": "alice"}, &cl)

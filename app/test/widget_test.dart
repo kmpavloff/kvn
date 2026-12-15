@@ -117,6 +117,15 @@ void main() {
       expect(find.text('This device has been removed by the administrator.'), findsOneWidget);
     });
 
+    testWidgets('access moved to another installation is said plainly', (tester) async {
+      await pumpApp(tester, {
+        'cluster.state': (_) => clusterJson(),
+        'profile.state': (_) => profileJson(state: 'revoked', reason: 'device_reset'),
+      });
+      expect(find.textContaining('moved to another installation of the app'), findsOneWidget);
+      expect(find.text('This device has been removed by the administrator.'), findsNothing);
+    });
+
     testWidgets('a used invite is explained', (tester) async {
       late FakeTransport transport;
       final methods = clientMethods(() => transport)
@@ -713,6 +722,62 @@ void main() {
       await tapKey(tester, 'invite.share');
       await tester.pump();
       expect(p.shared.single, contains(testInvite));
+    });
+
+    testWidgets('a new invite for an enrolled device is a confirmed reset', (tester) async {
+      final (t, _, _) = await pumpApp(tester, {
+        'cluster.state': (_) => clusterJson(initialized: true, servers: 1),
+        'profile.state': notEnrolled,
+        'client.list': (_) => {
+          'clients': [
+            {'id': 'c-1', 'name': 'alice', 'status': 'active', 'devices': 1, 'used_bytes': 0, 'period': '2026-12'},
+          ],
+        },
+        'device.list': (_) => {
+          'devices': [
+            {
+              'id': 'd-1',
+              'name': 'phone',
+              'client_id': 'c-1',
+              'type': 'app',
+              'created_at': '2026-12-01T00:00:00Z',
+              'enrolled_at': '2026-12-02T00:00:00Z',
+              'allowed': true,
+            },
+          ],
+        },
+        'usage.list': (_) => {'period': '2026-12', 'rows': []},
+        'device.invite': (r) => {
+          'device_id': 'd-1',
+          'link': testInvite,
+          'expires_at': '2026-12-17T10:00:00Z',
+          'replaced': true,
+          'reset': true,
+        },
+      });
+      await tapKey(tester, 'client.alice');
+      await tester.pumpAndSettle();
+      Future<void> openReset() async {
+        await tapKey(tester, 'device.phone.menu');
+        await tester.pumpAndSettle();
+        await tapKey(tester, 'device.phone.reset');
+        await tester.pumpAndSettle();
+      }
+
+      await openReset();
+      expect(find.text('New invite for phone?'), findsOneWidget);
+      expect(find.textContaining('stops working at once'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+      expect(t.requestsOf('device.invite'), isEmpty);
+
+      await openReset();
+      await tester.tap(find.descendant(of: find.byType(AlertDialog), matching: find.text('Create invite')));
+      await tester.pumpAndSettle();
+      final req = t.requestsOf('device.invite').single;
+      expect(req, containsPair('device', 'd-1'));
+      expect(req, containsPair('reset', true));
+      expect(find.text(testInvite), findsOneWidget);
     });
 
     testWidgets('revoke is confirmed as destructive', (tester) async {
