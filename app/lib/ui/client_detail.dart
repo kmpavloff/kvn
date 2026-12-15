@@ -170,7 +170,7 @@ class _ClientDetailScreenState extends State<ClientDetailScreen> with Loading<Cl
         title: Text(data?.client.name ?? widget.name),
         actions: [IconButton(tooltip: l.refresh, onPressed: loading ? null : reload, icon: const Icon(Icons.refresh))],
       ),
-      body: loaded(context, (d) => _body(context, d)),
+      body: SafeArea(child: loaded(context, (d) => _body(context, d))),
     );
   }
 

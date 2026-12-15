@@ -48,7 +48,9 @@ class _Splash extends StatelessWidget {
   const _Splash();
 
   @override
-  Widget build(BuildContext context) => const Scaffold(body: Center(child: CircularProgressIndicator()));
+  Widget build(BuildContext context) => const Scaffold(
+    body: SafeArea(child: Center(child: CircularProgressIndicator())),
+  );
 }
 
 class _BootError extends StatelessWidget {
@@ -58,8 +60,10 @@ class _BootError extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => Scaffold(
-    body: Center(
-      child: ErrorPanel(title: context.l.bootFailedTitle, error: app.bootError!, onRetry: app.start),
+    body: SafeArea(
+      child: Center(
+        child: ErrorPanel(title: context.l.bootFailedTitle, error: app.bootError!, onRetry: app.start),
+      ),
     ),
   );
 }
@@ -142,7 +146,16 @@ class _HomeShellState extends State<HomeShell> {
               ],
             ),
             const VerticalDivider(width: 1),
-            Expanded(child: body),
+            // The rail keeps the display cutout on its side; the page
+            // next to it must not inset itself again.
+            Expanded(
+              child: MediaQuery.removePadding(
+                context: context,
+                removeLeft: Directionality.of(context) == TextDirection.ltr,
+                removeRight: Directionality.of(context) == TextDirection.rtl,
+                child: body,
+              ),
+            ),
           ],
         ),
       );

@@ -8,6 +8,7 @@ import 'client_detail.dart';
 import 'common.dart';
 import 'format.dart';
 import 'messages.dart';
+import 'theme.dart';
 
 /// People of the cluster (client.list) with traffic and status.
 class ClientsScreen extends StatefulWidget {
@@ -59,59 +60,66 @@ class _ClientsScreenState extends State<ClientsScreen> with Loading<ClientsScree
               label: Text(l.clientAdd),
             )
           : null,
-      body: Column(
-        children: [
-          if (noServers)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-              child: Constrained(
-                child: Card(
-                  color: Theme.of(context).colorScheme.tertiaryContainer,
-                  child: ListTile(
-                    leading: const Icon(Icons.info_outline),
-                    title: Text(l.clientsNoServerTitle),
-                    subtitle: Text(l.clientsNoServerText),
-                    trailing: TextButton(
-                      onPressed: () async {
-                        await Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AddServerScreen()));
-                        await reload();
-                      },
-                      child: Text(l.serverAddTitle),
+      body: SafeArea(
+        child: Column(
+          children: [
+            if (noServers)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: Constrained(
+                  child: Card(
+                    color: KvnTokens.of(context).palette.accentSoft,
+                    child: ListTile(
+                      iconColor: KvnTokens.of(context).palette.onAccentSoft,
+                      textColor: KvnTokens.of(context).palette.onAccentSoft,
+                      leading: const Icon(Icons.info_outline),
+                      title: Text(l.clientsNoServerTitle),
+                      subtitle: Text(l.clientsNoServerText),
+                      trailing: TextButton(
+                        onPressed: () async {
+                          await Navigator.push(
+                            context,
+                            MaterialPageRoute<void>(builder: (_) => const AddServerScreen()),
+                          );
+                          await reload();
+                        },
+                        child: Text(l.serverAddTitle),
+                      ),
                     ),
                   ),
                 ),
               ),
-            ),
-          Expanded(
-            child: loaded(
-              context,
-              (clients) => clients.isEmpty
-                  ? EmptyState(
-                      icon: Icons.people_outline,
-                      title: l.clientsEmptyTitle,
-                      text: l.clientsEmptyText,
-                      action: FilledButton.icon(
-                        key: const Key('clients.addFirst'),
-                        onPressed: _add,
-                        icon: const Icon(Icons.person_add_alt),
-                        label: Text(l.clientAdd),
+            Expanded(
+              child: loaded(
+                context,
+                (clients) => clients.isEmpty
+                    ? EmptyState(
+                        icon: Icons.people_outline,
+                        title: l.clientsEmptyTitle,
+                        text: l.clientsEmptyText,
+                        action: FilledButton.icon(
+                          key: const Key('clients.addFirst'),
+                          onPressed: _add,
+                          icon: const Icon(Icons.person_add_alt),
+                          label: Text(l.clientAdd),
+                        ),
+                      )
+                    : RefreshIndicator(
+                        onRefresh: reload,
+                        child: ListView(
+                          padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+                          children: [
+                            for (final c in clients)
+                              Constrained(
+                                child: _ClientTile(client: c, onTap: () => _open(c.id, c.name)),
+                              ),
+                          ],
+                        ),
                       ),
-                    )
-                  : RefreshIndicator(
-                      onRefresh: reload,
-                      child: ListView(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
-                        children: [
-                          for (final c in clients)
-                            Constrained(
-                              child: _ClientTile(client: c, onTap: () => _open(c.id, c.name)),
-                            ),
-                        ],
-                      ),
-                    ),
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -126,6 +134,7 @@ class _ClientTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final l = context.l;
+    final p = KvnTokens.of(context).palette;
     final c = client;
     final traffic = c.quotaBytes > 0
         ? l.trafficOfQuota(formatBytes(l, c.usedBytes), formatBytes(l, c.quotaBytes))
@@ -136,12 +145,28 @@ class _ClientTile extends StatelessWidget {
       child: ListTile(
         key: Key('client.${c.name}'),
         onTap: onTap,
-        leading: CircleAvatar(child: Text(c.name.isEmpty ? '?' : c.name.characters.first.toUpperCase())),
-        title: Text(c.name),
+        leading: CircleAvatar(
+          backgroundColor: p.accentSoft,
+          foregroundColor: p.onAccentSoft,
+          child: Text(
+            c.name.isEmpty ? '?' : c.name.characters.first.toUpperCase(),
+            style: Theme.of(context).textTheme.titleMedium?.copyWith(color: p.onAccentSoft),
+          ),
+        ),
+        // The status next to the name keeps the whole width for the
+        // traffic line.
+        title: Row(
+          children: [
+            Flexible(child: Text(c.name, overflow: TextOverflow.ellipsis)),
+            if (c.status != 'active') ...[
+              const SizedBox(width: 8),
+              StatusChip(label: clientStatusText(l, c.status), tone: clientTone(c.status)),
+            ],
+          ],
+        ),
         subtitle: Text('${l.devicesCount(c.devices)} · $traffic'),
-        trailing: c.status == 'active'
-            ? const Icon(Icons.chevron_right)
-            : StatusChip(label: clientStatusText(l, c.status), tone: clientTone(c.status)),
+        contentPadding: const EdgeInsets.fromLTRB(16, 6, 8, 6),
+        trailing: const Icon(Icons.chevron_right),
       ),
     );
   }
@@ -326,31 +351,33 @@ class _AddClientScreenState extends State<AddClientScreen> {
     final l = context.l;
     return Scaffold(
       appBar: AppBar(title: Text(l.clientAdd)),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: Constrained(
-          maxWidth: 560,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(l.clientAddIntro, style: Theme.of(context).textTheme.bodyLarge),
-              const SizedBox(height: 24),
-              TextField(
-                key: const Key('client.name'),
-                controller: _name,
-                textCapitalization: TextCapitalization.words,
-                decoration: InputDecoration(labelText: l.clientName, hintText: l.clientNameHint),
-              ),
-              SectionTitle(l.policyTitle),
-              PolicyFields(initial: _policy, onChanged: (p) => _policy = p),
-              if (_error != null) ...[const SizedBox(height: 16), InlineError(error: _error!)],
-              const SizedBox(height: 24),
-              FilledButton(
-                key: const Key('client.create'),
-                onPressed: _busy ? null : _create,
-                child: _busy ? const ButtonSpinner() : Text(l.clientCreate),
-              ),
-            ],
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Constrained(
+            maxWidth: 560,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(l.clientAddIntro, style: Theme.of(context).textTheme.bodyLarge),
+                const SizedBox(height: 24),
+                TextField(
+                  key: const Key('client.name'),
+                  controller: _name,
+                  textCapitalization: TextCapitalization.words,
+                  decoration: InputDecoration(labelText: l.clientName, hintText: l.clientNameHint),
+                ),
+                SectionTitle(l.policyTitle),
+                PolicyFields(initial: _policy, onChanged: (p) => _policy = p),
+                if (_error != null) ...[const SizedBox(height: 16), InlineError(error: _error!)],
+                const SizedBox(height: 24),
+                FilledButton(
+                  key: const Key('client.create'),
+                  onPressed: _busy ? null : _create,
+                  child: _busy ? const ButtonSpinner() : Text(l.clientCreate),
+                ),
+              ],
+            ),
           ),
         ),
       ),

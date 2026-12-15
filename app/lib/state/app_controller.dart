@@ -20,7 +20,7 @@ const proxyHttp = '127.0.0.1:10809';
 /// VPN) plus the UI's own settings. Screens read it through [AppScope]
 /// and call the core directly for their own data; there is no cluster
 /// logic here.
-class AppController extends ChangeNotifier {
+class AppController extends ChangeNotifier with WidgetsBindingObserver {
   AppController({required this.core, required this.platform});
 
   final KvnCore core;
@@ -56,6 +56,12 @@ class AppController extends ChangeNotifier {
   StreamSubscription<void>? _links;
   StreamSubscription<VpnNotice>? _notices;
   StreamSubscription<Map<String, dynamic>>? _vpnStatus;
+
+  /// The engine runs in this app's core (Android, the test proxy), not
+  /// in a platform extension (macOS): the core watches the link.
+  bool _coreRunsVpn = true;
+  bool _observing = false;
+  bool? _foreground;
 
   bool get isAdmin => cluster?.initialized == true;
   bool get isClient => profile != null;
@@ -93,6 +99,7 @@ class AppController extends ChangeNotifier {
         // A VPN started earlier (or by the system) may be on already.
         final s = await platform.vpnState();
         if (s != null) vpn = VpnState.fromJson(decodeEnvelope(s).result);
+        _coreRunsVpn = s == null;
       }
       phase = BootPhase.ready;
       bootError = null;
@@ -104,6 +111,43 @@ class AppController extends ChangeNotifier {
     if (phase == BootPhase.ready) {
       _links ??= platform.linkAvailable.listen((_) => _takeLink());
       unawaited(_takeLink());
+      if (!_observing) {
+        _observing = true;
+        WidgetsBinding.instance.addObserver(this);
+      }
+      final ls = WidgetsBinding.instance.lifecycleState;
+      _setForeground(ls == null || ls == AppLifecycleState.resumed);
+    }
+  }
+
+  // The core confirms the link often while the UI is visible, rarely in
+  // the background (vpn.monitor); coming back checks it at once.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.resumed:
+        _setForeground(true);
+      case AppLifecycleState.paused || AppLifecycleState.hidden || AppLifecycleState.detached:
+        _setForeground(false);
+      case AppLifecycleState.inactive:
+        break;
+    }
+  }
+
+  void _setForeground(bool fg) {
+    if (phase != BootPhase.ready || !_coreRunsVpn || _foreground == fg) return;
+    _foreground = fg;
+    unawaited(core.call('vpn.monitor', {'foreground': fg}).then((_) {}, onError: (_) {}));
+    if (fg && vpn.state == 'running') unawaited(checkLink());
+  }
+
+  /// Asks the core to confirm the link now (`vpn.check`).
+  Future<void> checkLink() async {
+    try {
+      final r = await core.call('vpn.check');
+      if (_coreRunsVpn) setVpn(VpnState.fromJson(r));
+    } on CoreException {
+      // An older core, or closed: the events still tell.
     }
   }
 
@@ -178,7 +222,11 @@ class AppController extends ChangeNotifier {
           state: state,
           lastError: e.data['message'] as String? ?? '',
           stats: state == 'starting' ? const VpnStats() : null,
+          link: state == 'running' ? null : '',
         );
+        notifyListeners();
+      case 'vpn.link':
+        vpn = vpn.copyWith(link: e.data['state'] as String? ?? '');
         notifyListeners();
       case 'vpn.stats':
         vpn = vpn.copyWith(stats: VpnStats.fromJson(e.data));
@@ -237,6 +285,7 @@ class AppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_observing) WidgetsBinding.instance.removeObserver(this);
     _events?.cancel();
     _links?.cancel();
     _notices?.cancel();

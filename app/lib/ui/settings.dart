@@ -32,84 +32,86 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
     final cluster = app.cluster;
     return Scaffold(
       appBar: AppBar(title: Text(l.navSettings)),
-      body: ListView(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        children: [
-          Constrained(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                SectionTitle(l.settingsLanguage),
-                RadioGroup<String>(
-                  groupValue: app.locale?.languageCode ?? '',
-                  onChanged: (code) => app.setLocale(code == null || code.isEmpty ? null : Locale(code)),
-                  child: Column(
-                    children: [
-                      RadioListTile<String>(key: const Key('lang.system'), value: '', title: Text(l.languageSystem)),
-                      const RadioListTile<String>(key: Key('lang.ru'), value: 'ru', title: Text('Русский')),
-                      const RadioListTile<String>(key: Key('lang.en'), value: 'en', title: Text('English')),
-                    ],
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          children: [
+            Constrained(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SectionTitle(l.settingsLanguage),
+                  RadioGroup<String>(
+                    groupValue: app.locale?.languageCode ?? '',
+                    onChanged: (code) => app.setLocale(code == null || code.isEmpty ? null : Locale(code)),
+                    child: Column(
+                      children: [
+                        RadioListTile<String>(key: const Key('lang.system'), value: '', title: Text(l.languageSystem)),
+                        const RadioListTile<String>(key: Key('lang.ru'), value: 'ru', title: Text('Русский')),
+                        const RadioListTile<String>(key: Key('lang.en'), value: 'en', title: Text('English')),
+                      ],
+                    ),
                   ),
-                ),
-                if (app.isAdmin && cluster != null) ...[
-                  SectionTitle(l.settingsNetwork),
+                  if (app.isAdmin && cluster != null) ...[
+                    SectionTitle(l.settingsNetwork),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Column(
+                        children: [
+                          InfoRow(label: l.clusterNameLabel, value: cluster.name),
+                          InfoRow(label: l.clusterId, value: cluster.id, mono: true),
+                          InfoRow(label: l.clusterRole, value: cluster.root ? l.clusterRoleRoot : l.clusterRoleAdmin),
+                          InfoRow(label: l.xrayForServers, value: app.xrayBundled ? l.xrayBundled : l.xrayDownloaded),
+                        ],
+                      ),
+                    ),
+                  ],
+                  SectionTitle(l.settingsMore),
+                  if (!app.isClient)
+                    ListTile(
+                      leading: const Icon(Icons.mail_outline),
+                      title: Text(l.welcomeHaveInvite),
+                      subtitle: Text(l.settingsInviteText),
+                      onTap: () =>
+                          Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AcceptInviteScreen())),
+                    ),
+                  if (!app.isAdmin)
+                    ListTile(
+                      leading: const Icon(Icons.dns_outlined),
+                      title: Text(l.welcomeSetup),
+                      subtitle: Text(l.settingsSetupText),
+                      onTap: () =>
+                          Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const CreateClusterScreen())),
+                    ),
+                  ListTile(
+                    key: const Key('settings.diagnostics'),
+                    leading: const Icon(Icons.bug_report_outlined),
+                    title: Text(l.diagnostics),
+                    subtitle: Text(l.diagnosticsText),
+                    onTap: () =>
+                        Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const DiagnosticsScreen())),
+                  ),
+                  SectionTitle(l.settingsAbout),
                   Padding(
                     padding: const EdgeInsets.symmetric(horizontal: 16),
                     child: Column(
                       children: [
-                        InfoRow(label: l.clusterNameLabel, value: cluster.name),
-                        InfoRow(label: l.clusterId, value: cluster.id, mono: true),
-                        InfoRow(label: l.clusterRole, value: cluster.root ? l.clusterRoleRoot : l.clusterRoleAdmin),
-                        InfoRow(label: l.xrayForServers, value: app.xrayBundled ? l.xrayBundled : l.xrayDownloaded),
+                        InfoRow(
+                          label: l.versionApp,
+                          value: '${info?.name ?? ''} ${info?.version ?? ''} (${info?.build ?? ''})',
+                        ),
+                        InfoRow(label: l.versionCore, value: v == null ? '…' : '${v.version} (API ${v.api})'),
+                        InfoRow(label: l.versionXrayClient, value: v?.xrayCore ?? '…'),
+                        InfoRow(label: l.versionXrayServer, value: v?.xrayNode ?? '…'),
+                        InfoRow(label: l.versionSystem, value: info?.os ?? ''),
                       ],
                     ),
                   ),
                 ],
-                SectionTitle(l.settingsMore),
-                if (!app.isClient)
-                  ListTile(
-                    leading: const Icon(Icons.mail_outline),
-                    title: Text(l.welcomeHaveInvite),
-                    subtitle: Text(l.settingsInviteText),
-                    onTap: () =>
-                        Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AcceptInviteScreen())),
-                  ),
-                if (!app.isAdmin)
-                  ListTile(
-                    leading: const Icon(Icons.dns_outlined),
-                    title: Text(l.welcomeSetup),
-                    subtitle: Text(l.settingsSetupText),
-                    onTap: () =>
-                        Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const CreateClusterScreen())),
-                  ),
-                ListTile(
-                  key: const Key('settings.diagnostics'),
-                  leading: const Icon(Icons.bug_report_outlined),
-                  title: Text(l.diagnostics),
-                  subtitle: Text(l.diagnosticsText),
-                  onTap: () =>
-                      Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const DiagnosticsScreen())),
-                ),
-                SectionTitle(l.settingsAbout),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: Column(
-                    children: [
-                      InfoRow(
-                        label: l.versionApp,
-                        value: '${info?.name ?? ''} ${info?.version ?? ''} (${info?.build ?? ''})',
-                      ),
-                      InfoRow(label: l.versionCore, value: v == null ? '…' : '${v.version} (API ${v.api})'),
-                      InfoRow(label: l.versionXrayClient, value: v?.xrayCore ?? '…'),
-                      InfoRow(label: l.versionXrayServer, value: v?.xrayNode ?? '…'),
-                      InfoRow(label: l.versionSystem, value: info?.os ?? ''),
-                    ],
-                  ),
-                ),
-              ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -210,24 +212,26 @@ class _DiagnosticsScreenState extends State<DiagnosticsScreen> with Loading<Diag
           ),
         ],
       ),
-      body: loaded(
-        context,
-        (t) => ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            Text(l.diagnosticsPrivacy, style: Theme.of(context).textTheme.bodyMedium),
-            const SizedBox(height: 12),
-            Card(
-              child: Padding(
-                padding: const EdgeInsets.all(12),
-                child: SelectableText(
-                  t,
-                  key: const Key('diagnostics.text'),
-                  style: Theme.of(context).textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
+      body: SafeArea(
+        child: loaded(
+          context,
+          (t) => ListView(
+            padding: const EdgeInsets.all(16),
+            children: [
+              Text(l.diagnosticsPrivacy, style: Theme.of(context).textTheme.bodyMedium),
+              const SizedBox(height: 12),
+              Card(
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: SelectableText(
+                    t,
+                    key: const Key('diagnostics.text'),
+                    style: Theme.of(context).textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
+                  ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

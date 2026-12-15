@@ -9,6 +9,8 @@
     <string name="vpn_connecting">Connecting…</string>
     <string name="vpn_connected">VPN is on</string>
     <string name="vpn_connected_text">All traffic goes through %1$s</string>
+    <string name="vpn_no_link">VPN is on, no connection to the server</string>
+    <string name="vpn_no_link_text">Traffic stays in the tunnel until the server answers.</string>
     <string name="vpn_disconnect">Disconnect</string>
     <string name="vpn_stopped">VPN is off</string>
     <string name="vpn_stopped_access">There is no access now: open the app to see why.</string>

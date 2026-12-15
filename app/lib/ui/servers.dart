@@ -41,52 +41,54 @@ class _ServersScreenState extends State<ServersScreen> with Loading<ServersScree
               label: Text(l.serverAddTitle),
             )
           : null,
-      body: loaded(
-        context,
-        (servers) => servers.isEmpty
-            ? EmptyState(
-                icon: Icons.dns_outlined,
-                title: l.serversEmptyTitle,
-                text: l.serversEmptyText,
-                action: FilledButton.icon(
-                  key: const Key('servers.addFirst'),
-                  onPressed: _add,
-                  icon: const Icon(Icons.add),
-                  label: Text(l.serverAddTitle),
-                ),
-              )
-            : RefreshIndicator(
-                onRefresh: reload,
-                child: ListView(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
-                  children: [
-                    for (final s in servers)
-                      Constrained(
-                        child: Card(
-                          margin: const EdgeInsets.only(bottom: 8),
-                          clipBehavior: Clip.antiAlias,
-                          child: ListTile(
-                            key: Key('server.${s.name}'),
-                            leading: const Icon(Icons.dns),
-                            title: Text(s.name),
-                            subtitle: Text(s.address.isEmpty ? s.host : '${s.address}:${s.vlessPort}'),
-                            trailing: StatusChip(
-                              label: serverStatusText(l, s.status),
-                              tone: s.status == 'active' ? Tone.good : Tone.warn,
+      body: SafeArea(
+        child: loaded(
+          context,
+          (servers) => servers.isEmpty
+              ? EmptyState(
+                  icon: Icons.dns_outlined,
+                  title: l.serversEmptyTitle,
+                  text: l.serversEmptyText,
+                  action: FilledButton.icon(
+                    key: const Key('servers.addFirst'),
+                    onPressed: _add,
+                    icon: const Icon(Icons.add),
+                    label: Text(l.serverAddTitle),
+                  ),
+                )
+              : RefreshIndicator(
+                  onRefresh: reload,
+                  child: ListView(
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
+                    children: [
+                      for (final s in servers)
+                        Constrained(
+                          child: Card(
+                            margin: const EdgeInsets.only(bottom: 8),
+                            clipBehavior: Clip.antiAlias,
+                            child: ListTile(
+                              key: Key('server.${s.name}'),
+                              leading: const Icon(Icons.dns),
+                              title: Text(s.name),
+                              subtitle: Text(s.address.isEmpty ? s.host : '${s.address}:${s.vlessPort}'),
+                              trailing: StatusChip(
+                                label: serverStatusText(l, s.status),
+                                tone: s.status == 'active' ? Tone.good : Tone.warn,
+                              ),
+                              onTap: () async {
+                                await Navigator.push(
+                                  context,
+                                  MaterialPageRoute<void>(builder: (_) => ServerDetailScreen(server: s)),
+                                );
+                                await reload();
+                              },
                             ),
-                            onTap: () async {
-                              await Navigator.push(
-                                context,
-                                MaterialPageRoute<void>(builder: (_) => ServerDetailScreen(server: s)),
-                              );
-                              await reload();
-                            },
                           ),
                         ),
-                      ),
-                  ],
+                    ],
+                  ),
                 ),
-              ),
+        ),
       ),
     );
   }
@@ -167,41 +169,43 @@ class _ServerDetailScreenState extends State<ServerDetailScreen> with Loading<Se
         title: Text(s.name),
         actions: [IconButton(tooltip: l.refresh, onPressed: loading ? null : reload, icon: const Icon(Icons.refresh))],
       ),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Constrained(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _healthCard(context),
-                const SizedBox(height: 16),
-                Card(
-                  child: Padding(
-                    padding: const EdgeInsets.all(16),
-                    child: Column(
-                      children: [
-                        InfoRow(label: l.serverStatus, value: serverStatusText(l, s.status)),
-                        InfoRow(label: l.serverSsh, value: '${s.host}:${s.sshPort}'),
-                        InfoRow(label: l.serverAddress, value: '${s.address}:${s.vlessPort}'),
-                        InfoRow(label: l.serverSni, value: s.sni),
-                        InfoRow(label: l.serverHostKey, value: s.hostKey, mono: true),
-                      ],
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Constrained(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _healthCard(context),
+                  const SizedBox(height: 16),
+                  Card(
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        children: [
+                          InfoRow(label: l.serverStatus, value: serverStatusText(l, s.status)),
+                          InfoRow(label: l.serverSsh, value: '${s.host}:${s.sshPort}'),
+                          InfoRow(label: l.serverAddress, value: '${s.address}:${s.vlessPort}'),
+                          InfoRow(label: l.serverSni, value: s.sni),
+                          InfoRow(label: l.serverHostKey, value: s.hostKey, mono: true),
+                        ],
+                      ),
                     ),
                   ),
-                ),
-                const SizedBox(height: 24),
-                OutlinedButton.icon(
-                  key: const Key('server.remove'),
-                  style: OutlinedButton.styleFrom(foregroundColor: Theme.of(context).colorScheme.error),
-                  onPressed: _remove,
-                  icon: const Icon(Icons.delete_outline),
-                  label: Text(l.serverRemove),
-                ),
-              ],
+                  const SizedBox(height: 24),
+                  OutlinedButton.icon(
+                    key: const Key('server.remove'),
+                    style: OutlinedButton.styleFrom(foregroundColor: Theme.of(context).colorScheme.error),
+                    onPressed: _remove,
+                    icon: const Icon(Icons.delete_outline),
+                    label: Text(l.serverRemove),
+                  ),
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -221,7 +225,7 @@ class _ServerDetailScreenState extends State<ServerDetailScreen> with Loading<Se
       );
     }
     final ok = h.problem.isEmpty && h.xrayRunning;
-    final (bg, fg) = (ok ? Tone.good : Tone.bad).colors(theme.colorScheme);
+    final (bg, fg) = (ok ? Tone.good : Tone.bad).colors(context);
     return Card(
       color: bg,
       child: Padding(

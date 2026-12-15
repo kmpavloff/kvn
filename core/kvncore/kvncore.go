@@ -26,6 +26,7 @@
 package kvncore
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -169,6 +170,7 @@ func open(cfg config, storageKey []byte, deliver func(string)) (*Core, error) {
 	c := &Core{cfg: cfg, admin: ops, client: cl}
 	c.d = callapi.NewDispatcher(deliver, classify)
 	c.vpn = vpnhost.New(c.d.Emit)
+	c.vpn.SetProber(c.probe)
 	c.vpn.Register(c.d, c.vpnProfile)
 	c.register()
 	return c, nil
@@ -194,6 +196,34 @@ func (c *Core) SetSocketProtector(p SocketProtector) {
 func (c *Core) Close() {
 	c.vpn.Stop()
 	c.d.Close(10 * time.Second)
+}
+
+// probeCallTimeout bounds each call of a link probe: through the running
+// tunnel, then (if that fails) through the enrollment user.
+const probeCallTimeout = 10 * time.Second
+
+// probe is the link monitor's probe (vpnhost.Prober): a profile refresh
+// through the running tunnel. It tells "the node answers" from "access
+// lost" (the node says why through the enrollment user; profile.changed
+// carries it to the platform, which stops the VPN) from "no answer".
+func (c *Core) probe(ctx context.Context, e *engine.Engine) vpnhost.ProbeResult {
+	st, err := c.client.CheckThrough(ctx, e, probeCallTimeout)
+	if err != nil {
+		if client.NodeAnswered(err) {
+			return vpnhost.ProbeUp
+		}
+		return vpnhost.ProbeDown
+	}
+	c.profileResult(st, nil)
+	var s struct {
+		Status struct {
+			State string `json:"state"`
+		} `json:"status"`
+	}
+	if json.Unmarshal([]byte(st), &s) == nil && s.Status.State != clientapi.StateActive {
+		return vpnhost.ProbeAccessLost
+	}
+	return vpnhost.ProbeUp
 }
 
 // Version is the kvn version.

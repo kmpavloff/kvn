@@ -96,7 +96,8 @@ type Client struct {
 	tunnel tunnelFunc
 	now    func() time.Time
 
-	mu sync.Mutex
+	mu        sync.Mutex // the state on disk
+	refreshMu sync.Mutex // one refresh at a time (taken before mu)
 }
 
 // New opens (creating if needed) the client directory dir, with the device
@@ -244,7 +245,7 @@ func (c *Client) AcceptInvite(link string) (string, error) {
 	req.Token = inv.Token
 	req.Sign(key)
 	var p clientapi.Profile
-	if err := c.call(ep, clientapi.PathEnroll, req, &p); err != nil {
+	if err := c.call(context.Background(), ep, clientapi.PathEnroll, req, &p, callTimeout); err != nil {
 		return "", fmt.Errorf("client: enroll: %w", err)
 	}
 	if p.RootChange != nil || p.ClusterID != inv.ClusterID() {
@@ -264,7 +265,9 @@ func (c *Client) AcceptInvite(link string) (string, error) {
 // device's own credentials. If that fails, it asks the node for the
 // device's status through the enrollment user, so a paused or revoked
 // device learns why instead of seeing a connection error.
-func (c *Client) Refresh() (string, error) { return c.refresh(nil) }
+func (c *Client) Refresh() (string, error) {
+	return c.refresh(context.Background(), nil, callTimeout)
+}
 
 // RefreshThrough is Refresh through an engine that is already running
 // with this device's profile (the working tunnel).
@@ -272,17 +275,31 @@ func (c *Client) RefreshThrough(e *engine.Engine) (string, error) {
 	if e == nil {
 		return c.Refresh()
 	}
-	return c.refresh(e.DialContext)
+	return c.refresh(context.Background(), e.DialContext, callTimeout)
 }
 
-func (c *Client) refresh(dial func(ctx context.Context, network, addr string) (net.Conn, error)) (string, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s, err := c.load()
-	if err != nil {
-		return "", err
+// CheckThrough is RefreshThrough for a quick health check of the running
+// tunnel: each of its calls (through the tunnel, then through the
+// enrollment user) is bounded by timeout, and all end with ctx.
+func (c *Client) CheckThrough(ctx context.Context, e *engine.Engine, timeout time.Duration) (string, error) {
+	if e == nil {
+		return "", errors.New("client: no running tunnel")
 	}
-	key, err := c.deviceKey()
+	return c.refresh(ctx, e.DialContext, timeout)
+}
+
+func (c *Client) refresh(ctx context.Context, dial func(ctx context.Context, network, addr string) (net.Conn, error), timeout time.Duration) (string, error) {
+	// Refreshes run one at a time; the state lock is held only around
+	// disk access, so State and EngineProfile do not wait for the network.
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	c.mu.Lock()
+	s, err := c.load()
+	var key ed25519.PrivateKey
+	if err == nil {
+		key, err = c.deviceKey()
+	}
+	c.mu.Unlock()
 	if err != nil {
 		return "", err
 	}
@@ -293,24 +310,27 @@ func (c *Client) refresh(dial func(ctx context.Context, network, addr string) (n
 	view, _ := model.NewView(rep)
 	ep, nodeIDs, err := engineProfile(view, s.DeviceID, false)
 	if err != nil {
-		return c.statusFallback(s, key, view, err)
+		return c.statusFallback(ctx, s, key, view, err, timeout)
 	}
 	req := clientapi.NewRequest(clientapi.MethodProfile, rep.ClusterID(), nodeIDs[0], s.DeviceID, c.now())
 	req.Sign(key)
 	var p clientapi.Profile
 	if dial != nil {
-		err = c.callDial(dial, clientapi.PathProfile, req, &p)
+		err = c.callDial(ctx, dial, clientapi.PathProfile, req, &p, timeout)
 	} else {
-		err = c.call(ep, clientapi.PathProfile, req, &p)
+		err = c.call(ctx, ep, clientapi.PathProfile, req, &p, timeout)
 	}
 	if err != nil {
 		var apiErr *clientapi.Error
 		if errors.As(err, &apiErr) {
 			// The node answered: the device credentials work; no point
 			// in asking again through the enrollment user.
-			return "", fmt.Errorf("client: profile: %w", err)
+			return "", &nodeRefused{err}
 		}
-		return c.statusFallback(s, key, view, err)
+		if ctx.Err() != nil {
+			return "", err
+		}
+		return c.statusFallback(ctx, s, key, view, err, timeout)
 	}
 	if p.ClusterID != rep.ClusterID() || p.RootChange != nil {
 		if err := s.acceptRootChange(view, &p, req.Nonce, c.now()); err != nil {
@@ -319,15 +339,35 @@ func (c *Client) refresh(dial func(ctx context.Context, network, addr string) (n
 	} else if err := s.merge(&p, c.now()); err != nil {
 		return "", err
 	}
-	if err := c.save(s); err != nil {
+	if err := c.saveLocked(s); err != nil {
 		return "", err
 	}
 	return s.stateJSON("")
 }
 
+func (c *Client) saveLocked(s *stored) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.save(s)
+}
+
+// nodeRefused: the node got a request through the device's own tunnel and
+// refused it.
+type nodeRefused struct{ err error }
+
+func (e *nodeRefused) Error() string { return "client: profile: " + e.err.Error() }
+func (e *nodeRefused) Unwrap() error { return e.err }
+
+// NodeAnswered reports whether err is the node refusing a request that
+// reached it through the device's own tunnel (so the tunnel works).
+func NodeAnswered(err error) bool {
+	var n *nodeRefused
+	return errors.As(err, &n)
+}
+
 // statusFallback asks for the status through the enrollment user after
 // the device's own tunnel failed with cause.
-func (c *Client) statusFallback(s *stored, key ed25519.PrivateKey, view *model.View, cause error) (string, error) {
+func (c *Client) statusFallback(ctx context.Context, s *stored, key ed25519.PrivateKey, view *model.View, cause error, timeout time.Duration) (string, error) {
 	ep, nodeIDs, err := engineProfile(view, s.DeviceID, true)
 	if err != nil {
 		return "", fmt.Errorf("client: device tunnel failed (%v) and no enrollment user to ask why: %w", cause, err)
@@ -335,14 +375,14 @@ func (c *Client) statusFallback(s *stored, key ed25519.PrivateKey, view *model.V
 	req := clientapi.NewRequest(clientapi.MethodStatus, s.clusterID(), nodeIDs[0], s.DeviceID, c.now())
 	req.Sign(key)
 	var st clientapi.StatusResponse
-	if err := c.call(ep, clientapi.PathStatus, req, &st); err != nil {
+	if err := c.call(ctx, ep, clientapi.PathStatus, req, &st, timeout); err != nil {
 		return "", fmt.Errorf("client: device tunnel failed (%v); status through the enrollment user failed too: %w", cause, err)
 	}
 	if st.DeviceID != s.DeviceID {
 		return "", errors.New("client: status for another device")
 	}
 	s.Status, s.UpdatedAt = st.Status, c.now().UTC()
-	if err := c.save(s); err != nil {
+	if err := c.saveLocked(s); err != nil {
 		return "", err
 	}
 	if st.Status.State == clientapi.StateActive {
@@ -565,7 +605,7 @@ func engineProfile(v *model.View, deviceID string, enroll bool) (*profile.Profil
 // call opens a tunnel with the engine profile, makes one client API call
 // through it and closes it. The engine connects to the profile's first
 // server, the node the request names.
-func (c *Client) call(ep *profile.Profile, path string, req, out any) error {
+func (c *Client) call(ctx context.Context, ep *profile.Profile, path string, req, out any, timeout time.Duration) error {
 	pj, err := ep.JSON()
 	if err != nil {
 		return err
@@ -575,15 +615,15 @@ func (c *Client) call(ep *profile.Profile, path string, req, out any) error {
 		return err
 	}
 	defer stop()
-	return c.callDial(dial, path, req, out)
+	return c.callDial(ctx, dial, path, req, out, timeout)
 }
 
-func (c *Client) callDial(dial func(ctx context.Context, network, addr string) (net.Conn, error), path string, req, out any) error {
+func (c *Client) callDial(ctx context.Context, dial func(ctx context.Context, network, addr string) (net.Conn, error), path string, req, out any, timeout time.Duration) error {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	hc := &http.Client{Transport: &http.Transport{
 		// Always the service name through the tunnel, never a local

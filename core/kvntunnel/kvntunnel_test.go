@@ -132,7 +132,7 @@ func TestTunnelProxyTraffic(t *testing.T) {
 	for _, m := range call(t, tn, "core.methods", nil)["result"].(map[string]any)["methods"].([]any) {
 		methods = append(methods, m)
 	}
-	if fmt.Sprint(methods) != "[core.methods core.version operation.cancel operation.get operation.list vpn.start vpn.state vpn.stop]" {
+	if fmt.Sprint(methods) != "[core.methods core.version operation.cancel operation.get operation.list vpn.check vpn.monitor vpn.start vpn.state vpn.stop]" {
 		t.Fatalf("methods: %v", methods)
 	}
 }

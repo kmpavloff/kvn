@@ -56,6 +56,7 @@ internal class PlatformBridge(private val activity: Activity, messenger: BinaryM
                     .setBeepEnabled(false)
                     .setOrientationLocked(false)
                     .setPrompt(call.argument<String>("prompt") ?: "")
+                    .setCaptureActivity(ScanActivity::class.java)
                 ScanContract().createIntent(activity, options)
             }
             "shareText" -> {

@@ -135,9 +135,11 @@ class _AcceptInviteScreenState extends State<AcceptInviteScreen> {
     final l = context.l;
     return Scaffold(
       appBar: AppBar(title: Text(l.inviteTitle)),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: Constrained(maxWidth: 560, child: _info == null ? _inputView(context) : _confirmView(context, _info!)),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Constrained(maxWidth: 560, child: _info == null ? _inputView(context) : _confirmView(context, _info!)),
+        ),
       ),
     );
   }
@@ -201,7 +203,7 @@ class _AcceptInviteScreenState extends State<AcceptInviteScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Icon(Icons.mark_email_read_outlined, size: 56, color: theme.colorScheme.primary),
+        const IconBadge(icon: Icons.mark_email_read_outlined, size: 80),
         const SizedBox(height: 16),
         Text(l.inviteConfirmTitle, style: theme.textTheme.headlineSmall, textAlign: TextAlign.center),
         const SizedBox(height: 8),

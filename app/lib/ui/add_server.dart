@@ -8,6 +8,7 @@ import '../state/app_controller.dart';
 import 'common.dart';
 import 'format.dart';
 import 'messages.dart';
+import 'theme.dart';
 
 enum _Phase { form, running, done, failed }
 
@@ -177,15 +178,17 @@ class _AddServerScreenState extends State<AddServerScreen> {
       child: Scaffold(
         appBar: AppBar(title: Text(l.serverAddTitle)),
         bottomNavigationBar: _actions(context),
-        body: SingleChildScrollView(
-          controller: _scroll,
-          padding: const EdgeInsets.all(24),
-          child: Constrained(
-            maxWidth: 600,
-            child: switch (_phase) {
-              _Phase.form => _formView(context),
-              _ => _progressView(context),
-            },
+        body: SafeArea(
+          child: SingleChildScrollView(
+            controller: _scroll,
+            padding: const EdgeInsets.all(24),
+            child: Constrained(
+              maxWidth: 600,
+              child: switch (_phase) {
+                _Phase.form => _formView(context),
+                _ => _progressView(context),
+              },
+            ),
           ),
         ),
       ),
@@ -489,14 +492,15 @@ class _StepTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final l = context.l;
     final scheme = Theme.of(context).colorScheme;
+    final p = KvnTokens.of(context).palette;
     final s = step;
     final Widget icon = switch (s?.status) {
       null => Icon(Icons.circle_outlined, color: scheme.outlineVariant),
       'running' when !active => Icon(Icons.stop_circle_outlined, color: scheme.error),
-      'running' => const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)),
-      'done' => Icon(Icons.check_circle, color: scheme.primary),
+      'running' => SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: p.primary)),
+      'done' => Icon(Icons.check_circle, color: p.good),
       'skipped' => Icon(Icons.remove_circle_outline, color: scheme.outline),
-      'warning' => Icon(Icons.warning_amber, color: scheme.tertiary),
+      'warning' => Icon(Icons.warning_amber, color: p.warn),
       'failed' => Icon(Icons.cancel, color: scheme.error),
       _ => Icon(Icons.circle_outlined, color: scheme.outline),
     };
@@ -520,8 +524,9 @@ class _ResultCard extends StatelessWidget {
     final l = context.l;
     final theme = Theme.of(context);
     final warnings = (result['warnings'] as List?)?.whereType<String>().toList() ?? const [];
+    final p = KvnTokens.of(context).palette;
     return Card(
-      color: theme.colorScheme.primaryContainer,
+      color: p.goodSoft,
       child: Padding(
         padding: const EdgeInsets.all(20),
         child: Column(
@@ -529,12 +534,12 @@ class _ResultCard extends StatelessWidget {
           children: [
             Row(
               children: [
-                Icon(Icons.check_circle, color: theme.colorScheme.onPrimaryContainer, size: 32),
+                Icon(Icons.check_circle, color: p.good, size: 32),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Text(
                     result['existing'] == true ? l.serverAddDoneExisting : l.serverAddDone,
-                    style: theme.textTheme.titleLarge?.copyWith(color: theme.colorScheme.onPrimaryContainer),
+                    style: theme.textTheme.titleLarge?.copyWith(color: p.onGoodSoft),
                   ),
                 ),
               ],

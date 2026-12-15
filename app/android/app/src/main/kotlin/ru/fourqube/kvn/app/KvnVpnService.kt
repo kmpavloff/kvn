@@ -4,19 +4,22 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.ServiceConnection
 import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
+import android.os.Message
+import android.os.Messenger
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import org.json.JSONObject
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.TimeUnit
 
 /**
  * The system VPN (docs/M2.md, section 7): takes a TUN from Android and
@@ -48,6 +51,17 @@ import java.util.concurrent.TimeUnit
  *   underlying one; the engine's sockets (outside the VPN) are destroyed
  *   with the old network, apps' connections through them end at once, and
  *   new ones go over the new network.
+ * - Link and access while running: the core watches whether the node
+ *   answers through the tunnel (vpn.link, docs/CORE-API.md "Связь с
+ *   узлом") and asks the node when in doubt; the notification says when
+ *   the node does not answer, and a profile.changed without access stops
+ *   the VPN with the reason.
+ * - Process death: the user's choice ("the tunnel should be up") is kept
+ *   in preferences. Android does not bring the service back by itself
+ *   after the process died with an established VPN (see [VpnWatch]), so a
+ *   small watcher process restarts it (ACTION_RESTORE); a restart with a
+ *   null intent (START_STICKY) is handled the same way. The tunnel comes
+ *   back only if it was up and the user did not turn it off.
  *
  * Threads: all VPN work runs on one worker thread, in order; callbacks to
  * callers come on the main thread. Logs name lifecycle steps and error
@@ -60,7 +74,7 @@ class KvnVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     private var running = false
     private var clusterName = ""
-    private var refreshTask: ScheduledFuture<*>? = null
+    private var linkDown = false
 
     // The latest start ID (main thread writes). A stop passes the ID that
     // was current when it was asked for to stopSelf, so a connect that came
@@ -69,10 +83,35 @@ class KvnVpnService : VpnService() {
     private var lastStartId = 0
 
     private val observer: (String, JSONObject) -> Unit = { type, data ->
-        if (type == "profile.changed") {
-            val state = data.optJSONObject("state")
-            val id = lastStartId
-            if (state != null) worker.execute { onProfile(state, id) }
+        when (type) {
+            "profile.changed" -> {
+                val state = data.optJSONObject("state")
+                val id = lastStartId
+                if (state != null) worker.execute { onProfile(state, id) }
+            }
+            "vpn.link" -> {
+                val state = data.optString("state")
+                worker.execute { onLink(state) }
+            }
+        }
+    }
+
+    // The watcher process (VpnWatch) restarts the service if this process
+    // dies while the tunnel is up. Main thread.
+    private var watch: Messenger? = null
+    private var watchBound = false
+    private val token = Messenger(Handler(Looper.getMainLooper()))
+    private val watchConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val m = Messenger(binder ?: return)
+            watch = m
+            send(m, VpnWatch.MSG_ARM)
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            // The watcher died; Android restarts it for the binding and
+            // onServiceConnected arms it again.
+            watch = null
         }
     }
 
@@ -87,14 +126,24 @@ class KvnVpnService : VpnService() {
         lastStartId = startId
         if (intent?.action == ACTION_DISCONNECT) {
             Log.i(TAG, "stop: notification")
+            wantOn(this, false)
             worker.execute { stop(null, startId) }
             return START_NOT_STICKY
         }
         // ACTION_CONNECT from the app; SERVICE_INTERFACE from the system
-        // (Always-on VPN); null intent: restarted after the process died.
+        // (Always-on VPN); ACTION_RESTORE from the watcher and a null
+        // intent (START_STICKY) after the process died.
         val fromUi = intent?.action == ACTION_CONNECT
-        Log.i(TAG, "start: " + if (fromUi) "app" else if (intent == null) "restart" else "system")
+        val restore = intent == null || intent.action == ACTION_RESTORE
+        Log.i(TAG, "start: " + if (fromUi) "app" else if (intent == null) "restart" else if (restore) "restore" else "system")
+        // A start with startForegroundService must reach startForeground
+        // even if it ends at once.
         goForeground(statusNotification(getString(R.string.vpn_connecting), ""))
+        if (restore && !wantsOn(this)) {
+            Log.i(TAG, "restore: the VPN was off")
+            worker.execute { if (!running) main.post { stopSelf(startId) } }
+            return START_NOT_STICKY
+        }
         worker.execute { connect(fromUi, startId) }
         return START_STICKY
     }
@@ -102,12 +151,14 @@ class KvnVpnService : VpnService() {
     override fun onRevoke() {
         // Another VPN app took over, or the user revoked the permission.
         Log.i(TAG, "revoked by the system")
+        wantOn(this, false)
         val id = lastStartId
         worker.execute { stop(Notice(CODE_REVOKED, getString(R.string.vpn_stopped_revoked)), id) }
     }
 
     override fun onDestroy() {
         CoreHolder.removeObserver(observer)
+        disarmWatch()
         instance = null
         worker.execute { if (running) stop(null, 0, stopService = false) }
         worker.shutdown()
@@ -160,13 +211,16 @@ class KvnVpnService : VpnService() {
         }
         tun = pfd
         running = true
+        linkDown = false
         Log.i(TAG, "running")
+        wantOn(this, true)
+        main.post { armWatch() }
         notifyStatus(getString(R.string.vpn_connected), getString(R.string.vpn_connected_text, clusterName))
         getSystemService(NotificationManager::class.java).cancel(NOTE_STOPPED) // an old "why it stopped"
-        // Check access at once through the tunnel (the stored state may be
-        // stale), then every few minutes: a paused device's tunnel carries
+        // Access is checked by the core's link monitor: at once through
+        // the tunnel (the stored state may be stale), when connections
+        // fail, and every few minutes; a paused device's tunnel carries
         // nothing, and the node tells why (profile.changed → onProfile).
-        refreshTask = worker.scheduleWithFixedDelay(::refresh, 0, REFRESH_MINUTES, TimeUnit.MINUTES)
         reply(out)
     }
 
@@ -188,25 +242,34 @@ class KvnVpnService : VpnService() {
         return out
     }
 
-    private fun refresh() {
-        if (!running) return
-        val out = JSONObject(CoreHolder.call("profile.refresh", "{}"))
-        // A failure here is a connection problem (the core asks the node
-        // through the enrollment user before giving up): keep the tunnel.
-        out.optJSONObject("error")?.let { Log.i(TAG, "access check failed: ${it.optString("code")}") }
-    }
-
     private fun onProfile(state: JSONObject, startId: Int) {
         if (!running || stateOf(state) == "active") return
         Log.i(TAG, "access lost: ${stateOf(state)}")
+        wantOn(this, false)
         val reason = state.optJSONObject("status")?.optString("reason") ?: ""
         stop(Notice(CODE_ACCESS_LOST, getString(R.string.vpn_stopped_access), stateOf(state), reason), startId)
     }
 
+    /**
+     * vpn.link: the node stopped answering through the tunnel (traffic
+     * stays in the tunnel: nothing leaks), or answers again.
+     */
+    private fun onLink(state: String) {
+        if (!running) return
+        val down = state == "down"
+        if (down == linkDown) return
+        linkDown = down
+        Log.i(TAG, "link: $state")
+        if (down) {
+            notifyStatus(getString(R.string.vpn_no_link), getString(R.string.vpn_no_link_text))
+        } else {
+            notifyStatus(getString(R.string.vpn_connected), getString(R.string.vpn_connected_text, clusterName))
+        }
+    }
+
     /** Stops the tunnel; [notice] says why when the user did not ask. */
     private fun stop(notice: Notice?, startId: Int, done: ((String) -> Unit)? = null, stopService: Boolean = true) {
-        refreshTask?.cancel(false)
-        refreshTask = null
+        main.post { disarmWatch() }
         val out = CoreHolder.call("vpn.stop", "{}")
         tun?.let { closeQuietly(it) }
         tun = null
@@ -224,6 +287,7 @@ class KvnVpnService : VpnService() {
         val e = JSONObject(envelope).optJSONObject("error") ?: JSONObject()
         val code = e.optString("code", "failed")
         Log.i(TAG, "start failed: $code")
+        if (code == CODE_ACCESS_DENIED || code == CODE_PERMISSION || code == "not_enrolled") wantOn(this, false)
         reply(envelope)
         if (!fromUi) {
             // Nobody is looking at the app: say it in a notification.
@@ -234,6 +298,39 @@ class KvnVpnService : VpnService() {
             showStopped(notice.text)
         }
         main.post { stopSelf(startId) }
+    }
+
+    // --- the watcher (main thread) ---
+
+    private fun armWatch() {
+        if (watchBound || instance !== this) return
+        watchBound = try {
+            bindService(Intent(this, VpnWatch::class.java), watchConnection, Context.BIND_AUTO_CREATE)
+        } catch (e: Exception) {
+            Log.w(TAG, "watch: ${e.javaClass.simpleName}")
+            false
+        }
+    }
+
+    private fun disarmWatch() {
+        watch?.let { send(it, VpnWatch.MSG_DISARM) }
+        watch = null
+        if (watchBound) {
+            watchBound = false
+            try {
+                unbindService(watchConnection)
+            } catch (e: Exception) {
+                // not bound
+            }
+        }
+    }
+
+    private fun send(m: Messenger, what: Int) {
+        try {
+            m.send(Message.obtain(null, what).also { it.replyTo = token })
+        } catch (e: Exception) {
+            Log.w(TAG, "watch: ${e.javaClass.simpleName}")
+        }
     }
 
     private fun startFailedText(code: String) = getString(
@@ -318,6 +415,9 @@ class KvnVpnService : VpnService() {
         const val ACTION_CONNECT = "ru.fourqube.kvn.app.vpn.CONNECT"
         const val ACTION_DISCONNECT = "ru.fourqube.kvn.app.vpn.DISCONNECT"
 
+        // From the watcher (VpnWatch): the process died with the tunnel up.
+        const val ACTION_RESTORE = "ru.fourqube.kvn.app.vpn.RESTORE"
+
         // Codes of the bridge (the UI localizes them).
         const val CODE_PERMISSION = "vpn_permission_denied"
         const val CODE_ESTABLISH = "vpn_establish_failed"
@@ -337,7 +437,6 @@ class KvnVpnService : VpnService() {
         // TLS (port 853) also goes through the tunnel instead of to a
         // private address that the engine sends direct.
         private const val TUN_DNS = "1.1.1.1"
-        private const val REFRESH_MINUTES = 5L
         private const val CHANNEL = "vpn"
         private const val NOTE_STATUS = 1
         private const val NOTE_STOPPED = 2
@@ -381,8 +480,22 @@ class KvnVpnService : VpnService() {
                 return
             }
             Log.i(TAG, "stop: app")
+            wantOn(s, false)
             val id = s.lastStartId
             s.worker.execute { s.stop(null, id, done) }
+        }
+
+        // "The tunnel should be up": set when it comes up, cleared when it
+        // is turned off or stops by itself (not when the process dies).
+        private const val PREFS = "vpn"
+        private const val WANT_ON = "want_on"
+
+        fun wantsOn(context: Context) =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(WANT_ON, false)
+
+        private fun wantOn(context: Context, on: Boolean) {
+            // commit, not apply: the process may die right after.
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(WANT_ON, on).commit()
         }
 
         fun createChannel(context: Context) {

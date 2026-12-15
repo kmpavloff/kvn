@@ -40,6 +40,12 @@
               android:name="io.flutter.embedding.android.NormalTheme"
               android:resource="@style/NormalTheme"
               />
+            <!-- Links are handled by the app (PlatformBridge), not pushed to
+                 Flutter's navigator as routes. FlutterActivity reads this
+                 from the activity's meta-data, not the application's. -->
+            <meta-data
+                android:name="flutter_deeplinking_enabled"
+                android:value="false" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
@@ -53,8 +59,8 @@
             </intent-filter>
         </activity>
         <!-- The system VPN (docs/M2.md, section 7). Started by the app, by
-             Android for "Always-on VPN" (the intent filter), or again by
-             Android after the process died (START_STICKY). -->
+             Android for "Always-on VPN" (the intent filter), or again after
+             the process died (VpnWatch; START_STICKY). -->
         <service
             android:name=".KvnVpnService"
             android:exported="false"
@@ -67,21 +73,32 @@
                 android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON"
                 android:value="true" />
         </service>
+        <!-- Restarts KvnVpnService if the app's process dies with the tunnel
+             up (Android itself does not, see VpnWatch.kt). Its own small
+             process; bound by the VPN service only. -->
+        <service
+            android:name=".VpnWatch"
+            android:exported="false"
+            android:process=":watch" />
         <!-- The camera screen of zxing-android-embedded is landscape-only by
-             default; follow the device instead. -->
+             default; follow the device instead. The app opens its subclass
+             (ScanActivity: insets for edge to edge). -->
         <activity
             android:name="com.journeyapps.barcodescanner.CaptureActivity"
             android:screenOrientation="fullSensor"
             tools:replace="screenOrientation" />
+        <activity
+            android:name=".ScanActivity"
+            android:exported="false"
+            android:screenOrientation="fullSensor"
+            android:stateNotNeeded="true"
+            android:theme="@style/zxing_CaptureTheme"
+            android:windowSoftInputMode="stateAlwaysHidden" />
         <!-- Don't delete the meta-data below.
              This is used by the Flutter tool to generate GeneratedPluginRegistrant.java -->
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
-        <!-- Links are handled by the app (MainActivity), not by Flutter's router. -->
-        <meta-data
-            android:name="flutter_deeplinking_enabled"
-            android:value="false" />
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../core/kvn_core.dart';
 import '../l10n/app_localizations.dart';
 import 'messages.dart';
+import 'theme.dart';
 
 extension L10nContext on BuildContext {
   AppLocalizations get l => AppLocalizations.of(this);
@@ -164,7 +165,7 @@ class EmptyState extends StatelessWidget {
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(icon, size: 56, color: theme.colorScheme.primary),
+              IconBadge(icon: icon, size: 88),
               const SizedBox(height: 16),
               Text(title, style: theme.textTheme.titleLarge, textAlign: TextAlign.center),
               const SizedBox(height: 8),
@@ -204,10 +205,10 @@ class StatusChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final (bg, fg) = tone.colors(Theme.of(context).colorScheme);
+    final (bg, fg) = tone.colors(context);
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(12)),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(kvnChipRadius)),
       child: Text(label, style: Theme.of(context).textTheme.labelMedium?.copyWith(color: fg)),
     );
   }
@@ -219,12 +220,16 @@ enum Tone {
   bad,
   neutral;
 
-  (Color, Color) colors(ColorScheme s) => switch (this) {
-    Tone.good => (s.primaryContainer, s.onPrimaryContainer),
-    Tone.warn => (s.tertiaryContainer, s.onTertiaryContainer),
-    Tone.bad => (s.errorContainer, s.onErrorContainer),
-    Tone.neutral => (s.surfaceContainerHighest, s.onSurfaceVariant),
-  };
+  /// Background and foreground of a label or panel in this tone.
+  (Color, Color) colors(BuildContext context) {
+    final p = KvnTokens.of(context).palette;
+    return switch (this) {
+      Tone.good => (p.goodSoft, p.onGoodSoft),
+      Tone.warn => (p.warnSoft, p.onWarnSoft),
+      Tone.bad => (p.badSoft, p.onBadSoft),
+      Tone.neutral => (p.neutralSoft, p.onNeutralSoft),
+    };
+  }
 }
 
 Tone clientTone(String status) => switch (status) {
@@ -396,4 +401,27 @@ class ButtonSpinner extends StatelessWidget {
   @override
   Widget build(BuildContext context) =>
       const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2));
+}
+
+/// An icon in a soft accent disc: the emblem of a screen or a state.
+class IconBadge extends StatelessWidget {
+  const IconBadge({super.key, required this.icon, this.size = 56, this.background, this.foreground});
+
+  final IconData icon;
+  final double size;
+  final Color? background;
+  final Color? foreground;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = KvnTokens.of(context).palette;
+    return Center(
+      child: Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(color: background ?? p.accentSoft, shape: BoxShape.circle),
+        child: Icon(icon, size: size * 0.5, color: foreground ?? p.onAccentSoft),
+      ),
+    );
+  }
 }

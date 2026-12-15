@@ -49,50 +49,52 @@ class _CreateClusterScreenState extends State<CreateClusterScreen> {
     final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(title: Text(l.setupTitle)),
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: Constrained(
-          maxWidth: 560,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(l.setupIntroTitle, style: theme.textTheme.titleLarge),
-              const SizedBox(height: 8),
-              Text(l.setupIntro, style: theme.textTheme.bodyLarge),
-              const SizedBox(height: 16),
-              Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(l.setupNeedTitle, style: theme.textTheme.titleSmall),
-                      const SizedBox(height: 8),
-                      Text(l.setupNeedText),
-                    ],
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(24),
+          child: Constrained(
+            maxWidth: 560,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(l.setupIntroTitle, style: theme.textTheme.titleLarge),
+                const SizedBox(height: 8),
+                Text(l.setupIntro, style: theme.textTheme.bodyLarge),
+                const SizedBox(height: 16),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(l.setupNeedTitle, style: theme.textTheme.titleSmall),
+                        const SizedBox(height: 8),
+                        Text(l.setupNeedText),
+                      ],
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 24),
-              TextField(
-                key: const Key('cluster.name'),
-                controller: _name,
-                textCapitalization: TextCapitalization.sentences,
-                decoration: InputDecoration(
-                  labelText: l.clusterNameLabel,
-                  hintText: l.clusterNameDefault,
-                  helperText: l.clusterNameHelp,
+                const SizedBox(height: 24),
+                TextField(
+                  key: const Key('cluster.name'),
+                  controller: _name,
+                  textCapitalization: TextCapitalization.sentences,
+                  decoration: InputDecoration(
+                    labelText: l.clusterNameLabel,
+                    hintText: l.clusterNameDefault,
+                    helperText: l.clusterNameHelp,
+                  ),
+                  onSubmitted: (_) => _create(),
                 ),
-                onSubmitted: (_) => _create(),
-              ),
-              if (_error != null) ...[const SizedBox(height: 16), InlineError(error: _error!)],
-              const SizedBox(height: 24),
-              FilledButton(
-                key: const Key('cluster.create'),
-                onPressed: _busy ? null : _create,
-                child: _busy ? const ButtonSpinner() : Text(l.continueAction),
-              ),
-            ],
+                if (_error != null) ...[const SizedBox(height: 16), InlineError(error: _error!)],
+                const SizedBox(height: 24),
+                FilledButton(
+                  key: const Key('cluster.create'),
+                  onPressed: _busy ? null : _create,
+                  child: _busy ? const ButtonSpinner() : Text(l.continueAction),
+                ),
+              ],
+            ),
           ),
         ),
       ),

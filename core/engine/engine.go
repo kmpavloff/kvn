@@ -142,6 +142,7 @@ type Engine struct {
 	stopHC  context.CancelFunc
 	opts    Options
 	lastErr string
+	link    *linkWatch // nil unless the listener is a LinkListener
 }
 
 // New creates an engine. listener may be nil.
@@ -171,6 +172,19 @@ func (e *Engine) Start(profileJSON string, opts *Options) error {
 	e.emitState(StateStarting, "")
 
 	inst, sm, err := e.start(profileJSON, o)
+	var link *linkWatch
+	if ll, ok := e.listener.(LinkListener); ok && err == nil {
+		link = newLinkWatch(ll.OnLink)
+		if werr := watchProxy(inst, link); werr != nil {
+			inst.Close()
+			tunOwner.Lock()
+			if tunOwner.e == e {
+				tunOwner.e = nil
+			}
+			tunOwner.Unlock()
+			err = fmt.Errorf("engine: link watch: %w", werr)
+		}
+	}
 	if err != nil {
 		e.mu.Lock()
 		e.state, e.lastErr = StateFailed, err.Error()
@@ -179,7 +193,7 @@ func (e *Engine) Start(profileJSON string, opts *Options) error {
 		return err
 	}
 	e.mu.Lock()
-	e.inst, e.stats, e.opts, e.tunMode = inst, sm, o, o.Mode == ModeTUN
+	e.inst, e.stats, e.opts, e.tunMode, e.link = inst, sm, o, o.Mode == ModeTUN, link
 	e.state, e.lastErr = StateRunning, ""
 	if o.HealthIntervalSec > 0 {
 		var ctx context.Context
@@ -297,7 +311,7 @@ func (e *Engine) Stop() error {
 		tunOwner.Unlock()
 	}
 	e.mu.Lock()
-	e.inst, e.stats, e.state = nil, nil, StateStopped
+	e.inst, e.stats, e.state, e.link = nil, nil, StateStopped, nil
 	e.mu.Unlock()
 	debug.FreeOSMemory()
 	e.emitState(StateStopped, "")
@@ -316,6 +330,20 @@ func (e *Engine) LastError() string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.lastErr
+}
+
+// LastAnswer returns when a TCP connection through the tunnel last got an
+// answer from the server side, in Unix milliseconds (the start time if
+// none did yet); 0 when the engine is not running or its listener is not
+// a LinkListener.
+func (e *Engine) LastAnswer() int64 {
+	e.mu.Lock()
+	w := e.link
+	e.mu.Unlock()
+	if w == nil {
+		return 0
+	}
+	return w.last().UnixMilli()
 }
 
 // Stats returns traffic counters since Start (zero when not running).

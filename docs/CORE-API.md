@@ -153,6 +153,7 @@ interface EventListener { OnEvent(eventJSON string) }
 | `operation.done` | `{"operation_id", "method", "result"}` |
 | `operation.failed` | `{"operation_id", "method", "error": {"code", "message"}}` |
 | `vpn.state` | `{"state": "stopped|starting|running|stopping|failed", "message"}` (`message` объясняет `failed`) |
+| `vpn.link` | `{"state": "checking|up|down"}` — отвечает ли узел через работающий туннель (раздел 5, «Связь с узлом»); только при изменении |
 | `vpn.health` | `{"ok": true, "latency_ms"}` или `{"ok": false, "error"}` — периодическая проверка (`health_interval_sec`) |
 | `vpn.stats` | `{"uplink", "downlink", "direct_uplink", "direct_downlink"}` — байты с запуска, раз в `stats_interval_sec` |
 | `profile.changed` | `{"state": <состояние профиля, как в profile.state>}` — после `profile.accept` и `profile.refresh` |
@@ -376,11 +377,11 @@ interface EventListener { OnEvent(eventJSON string) }
 `mode`: `proxy` (локальные SOCKS5/HTTP; нужен `socks_listen` или `http_listen`) или `tun` (`tun_fd` — дескриптор TUN от платформы; движок делает dup, исходный остаётся у вызывающего). `profile` — профиль движка (JSON `core/profile`); в `kvncore` без него берётся профиль принятого приглашения, в `kvntunnel` он обязателен. `stats_interval_sec`: по умолчанию 1, -1 — без событий `vpn.stats`. `log_level`: `none`, `error`, `warning`, `info`, `debug`. → состояние VPN:
 
 ```json
-{"state": "running", "last_error": "", "mode": "proxy", "source": "enrolled", "started_at": "...",
+{"state": "running", "last_error": "", "mode": "proxy", "source": "enrolled", "started_at": "...", "link": "up",
  "stats": {"uplink": 0, "downlink": 0, "direct_uplink": 0, "direct_downlink": 0}}
 ```
 
-`source`: `enrolled` (профиль приглашения) или `request`. События: `vpn.state`, `vpn.stats`, `vpn.health`. Ошибки: `bad_request`, `not_enrolled`, `no_profile`, `vpn_running`, `vpn_start_failed`. Android: дескриптор — от `VpnService.Builder.establish()`, `mtu` — тот же, что у TUN. Сокеты движка не должны попасть в собственный TUN: приложение kvn исключает себя из VPN (`addDisallowedApplication`, `docs/M2.md`, п. 7.1) и протектор не ставит; встраивающему, чей процесс не исключён, нужен `SetSocketProtector` до `vpn.start` (имя узла тогда тоже надо разрешать мимо туннеля).
+`source`: `enrolled` (профиль приглашения) или `request`. `link` (только пока VPN работает и за связью следят) — `checking`, `up` или `down`, как в событии `vpn.link`. События: `vpn.state`, `vpn.stats`, `vpn.health`, `vpn.link`. Ошибки: `bad_request`, `not_enrolled`, `no_profile`, `vpn_running`, `vpn_start_failed`. Android: дескриптор — от `VpnService.Builder.establish()`, `mtu` — тот же, что у TUN. Сокеты движка не должны попасть в собственный TUN: приложение kvn исключает себя из VPN (`addDisallowedApplication`, `docs/M2.md`, п. 7.1) и протектор не ставит; встраивающему, чей процесс не исключён, нужен `SetSocketProtector` до `vpn.start` (имя узла тогда тоже надо разрешать мимо туннеля).
 
 ### `vpn.stop`
 
@@ -390,10 +391,27 @@ interface EventListener { OnEvent(eventJSON string) }
 
 `{}` → состояние VPN со счётчиками.
 
+### `vpn.check`
+
+`{}` → состояние VPN (как `vpn.state`, с `link`). Проверяет связь с узлом сейчас (или ждёт идущей проверки) и отвечает её итогом, до 40 с. Без слежения за связью (VPN выключен, `kvntunnel`, профиль из запроса) отвечает сразу. Платформа зовёт его, когда пользователь открыл приложение.
+
+### `vpn.monitor`
+
+`{"foreground": true}` → состояние VPN. Говорит ядру, виден ли интерфейс: на переднем плане связь подтверждается каждые 15 с (если трафик и так получает ответы — не чаще), в фоне — раз в 15 минут. Значение действует и на следующие запуски VPN; по умолчанию `false`.
+
+#### Связь с узлом
+
+Пока VPN работает с профилем приглашения (`source` = `enrolled`, только `kvncore`), ядро следит, отвечает ли узел, без своего фонового трафика:
+
+- **Признак.** Движок смотрит на TCP-соединения, которые и так открывают приложения: «ответ» — первый байт от узла, «отказ» — соединение закрылось или 5 с ждёт без единого байта. Три отказа подряд (или один после 10 с без ответов) — подозрение. Смотрятся только размеры, не адреса и не содержимое; UDP не учитывается.
+- **Проверка.** При подозрении, при запуске VPN, по `vpn.check` и по таймеру ядро делает `profile.refresh` через туннель (до 10 с), а если туннель не отвечает — спрашивает статус через пользователя регистрации (до 10 с). Итог: узел отвечает — `up`; узел говорит, что доступа нет (пауза, отзыв, квота, срок), — `profile.changed` с этим состоянием и `down` (платформа выключает VPN, слежение заканчивается); не отвечает никто — `down`.
+- **Восстановление.** Как только соединения снова получают ответы, состояние сразу `up` без проверки; иначе проверки повторяются через 5, 10, 20 с … до 5 минут (на переднем плане — не реже чем раз в 15 с).
+- **Цена.** Проверка — один запрос к узлу (несколько КБ). В фоне без подозрений — раз в 15 минут; подозрение, которое проверка не подтвердила, откладывает следующую проверку по подозрению вдвое (от 5 с до 10 минут). Таймеры не будят спящее устройство.
+
 ### `vpn.config`
 
 `{}` → `{"profile": {...}}` — профиль движка устройства из проверенных записей; **содержит учётные данные устройства**. Для Apple: приложение передаёт его расширению (Network Extension) файлом 0600 в контейнере группы приложений (не через `providerConfiguration`, который система хранит в общедоступном файле; `docs/M2.md`, п. 7.2), а расширение — в `vpn.start` своего `kvntunnel`. Ошибки: `not_enrolled`.
 
 ## 6. Расширение на Apple (`kvntunnel`)
 
-Методы: `vpn.start`, `vpn.stop`, `vpn.state`, `core.version`, `core.methods`, `operation.get`, `operation.list`, `operation.cancel` — с теми же запросами, ответами, событиями (`vpn.*`) и кодами ошибок. Профиль обязателен в `vpn.start` (`no_profile`). Замеры на macOS arm64 (программа на Swift, вызывающая `core.version`): бинарник 29,3 МБ без символов против 30,4 МБ с полным ядром, пиковый footprint 8,6 МБ против 9,1 МБ. Выигрыш небольшой (xray занимает почти всё), но в расширении нет кода админа, SSH и ключей кластера.
+Методы: `vpn.start`, `vpn.stop`, `vpn.state`, `vpn.check`, `vpn.monitor`, `core.version`, `core.methods`, `operation.get`, `operation.list`, `operation.cancel` — с теми же запросами, ответами, событиями (`vpn.*`) и кодами ошибок. Слежения за связью с узлом в расширении пока нет (нет ключа устройства для проверки): `vpn.check` отвечает сразу, `link` пустой. Профиль обязателен в `vpn.start` (`no_profile`). Замеры на macOS arm64 (программа на Swift, вызывающая `core.version`): бинарник 29,3 МБ без символов против 30,4 МБ с полным ядром, пиковый footprint 8,6 МБ против 9,1 МБ. Выигрыш небольшой (xray занимает почти всё), но в расширении нет кода админа, SSH и ключей кластера.

@@ -47,17 +47,20 @@ app/
                  errors.dart (коды ошибок), models.dart (типы ответов)
     state/       AppController (ChangeNotifier) и AppScope (InheritedNotifier)
     ui/          экраны: welcome, accept_invite, connection, create_cluster, add_server, servers,
-                 clients, client_detail, new_device, settings; common, format, messages
+                 clients, client_detail, new_device, settings; theme (палитра и тема), common, format, messages
     l10n/        app_en.arb, app_ru.arb
     platform.dart  каналы kvn/platform (информация, файлы, QR, «Поделиться», ссылки kvn://)
                    и kvn/vpn (системный VPN: подключить, отключить, почему выключился сам)
   android/app/src/main/kotlin/ru/fourqube/kvn/app/
     CoreBridge.kt    каналы kvn/core и kvn/core/events; ядро — одно на процесс (и для VPN)
-    KvnVpnService.kt системный VPN: TUN → движок, уведомление, проверка доступа, always-on
+    KvnVpnService.kt системный VPN: TUN → движок, уведомление, связь и доступ (vpn.link), always-on,
+                     восстановление после смерти процесса
+    VpnWatch.kt      процесс-сторож :watch: поднимает VPN, если процесс приложения умер с туннелем
     VpnBridge.kt     канал kvn/vpn: разрешение VPN (системное окно), запуск и остановка сервиса
     StorageKey.kt    ключ хранилища, обёрнутый ключом Android Keystore
     NodeAssets.kt    распаковка агентов и xray из APK по первому требованию
     PlatformBridge.kt  файлы, QR (камера и картинка, ZXing), «Поделиться», сохранение, ссылки
+    ScanActivity.kt  экран сканера ZXing с отступами под системные панели (edge-to-edge)
   macos/Runner/
     CoreBridge.swift  каналы ядра; агенты и xray читаются прямо из бандла
     StorageKey.swift  ключ хранилища в связке ключей (generic password приложения)
@@ -68,7 +71,8 @@ app/
   macos/PacketTunnel/ расширение Network Extension: utun → движок (KvnTunnel.xcframework)
   macos/Shared/       TunnelShared.swift: группа приложений и файл профиля для расширения
   integration_test/  сквозные сценарии против настоящего узла (Docker)
-  test/              модульные тесты клиента ядра и виджет-тесты с поддельным ядром
+  test/              модульные тесты клиента ядра и виджет-тесты с поддельным ядром; insets_test —
+                     ничего не лежит под системными панелями и вырезом (Android 15 рисует edge-to-edge)
   tool/              node_assets.sh (файлы серверов), it_node.sh (узел в Docker для проверок),
                      macos_vpn_check.sh (проверка системного VPN на macOS)
 ```
@@ -82,6 +86,15 @@ cd app
 flutter analyze
 flutter test                     # модульные и виджет-тесты (поддельное ядро)
 ```
+
+Внешний вид задаёт `lib/ui/theme.dart`: палитра (`KvnPalette`, светлая и тёмная; виджеты берут цвета из неё через `KvnTokens`), шрифты и стили компонентов. `theme_test` проверяет контраст цветов палитры (WCAG AA). Снимки основных экранов, в том числе подключения без связи с сервером и во время проверки связи (светлая и тёмная тема, телефон 390×844 @2x, русский язык), и сводный лист:
+
+```sh
+cd app
+flutter test test/theme_screens_test.dart --dart-define=KVN_SCREENSHOTS=/tmp/kvn-screens
+```
+
+Без `KVN_SCREENSHOTS` этот файл пропускается. Шрифты (Roboto, значки Material) берутся из Flutter SDK; стрелки — из системного шрифта macOS, если он есть.
 
 Сквозная проверка с настоящим ядром и узлом в Docker (как интеграционные тесты Go; нужен Docker и интернет):
 

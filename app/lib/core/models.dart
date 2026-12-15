@@ -286,6 +286,7 @@ class VpnState {
     this.lastError = '',
     this.stats = const VpnStats(),
     this.warning = '',
+    this.link = '',
   });
 
   VpnState.fromJson(Map<String, dynamic> j)
@@ -293,7 +294,8 @@ class VpnState {
       mode = _str(j['mode']),
       lastError = _str(j['last_error']).isNotEmpty ? _str(j['last_error']) : _str(j['message']),
       stats = j['stats'] is Map ? VpnStats.fromJson((j['stats'] as Map).cast<String, dynamic>()) : const VpnStats(),
-      warning = _str(j['warning']);
+      warning = _str(j['warning']),
+      link = _str(j['link']);
 
   /// `stopped`, `starting`, `running`, `stopping`, `failed`.
   final String state;
@@ -305,12 +307,20 @@ class VpnState {
   /// system sends traffic past the tunnel (another VPN's routes win).
   final String warning;
 
-  VpnState copyWith({String? state, String? lastError, VpnStats? stats}) => VpnState(
+  /// Whether the server answers through the running tunnel (`vpn.link`):
+  /// `checking`, `up`, `down`; empty when nothing watches (VPN off, macOS
+  /// extension). `down`: the tunnel is up, the server does not answer.
+  final String link;
+
+  bool get noLink => state == 'running' && link == 'down';
+
+  VpnState copyWith({String? state, String? lastError, VpnStats? stats, String? link}) => VpnState(
     state: state ?? this.state,
     mode: mode,
     lastError: lastError ?? this.lastError,
     stats: stats ?? this.stats,
     warning: warning,
+    link: link ?? this.link,
   );
 }
 

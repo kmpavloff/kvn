@@ -6,3 +6,5 @@
 .env*
 .kvn-home/
 .tools/
+# Claude Code: agent worktrees and local settings.
+.claude/

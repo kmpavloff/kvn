@@ -1,6 +1,8 @@
 // Package vpnhost runs the VPN engine (kvn/core/engine) behind the JSON
-// call interface: vpn.start, vpn.stop and vpn.state, with vpn.state,
-// vpn.health and vpn.stats events. Both app-facing surfaces use it: the
+// call interface: vpn.start, vpn.stop, vpn.state, vpn.check and
+// vpn.monitor, with vpn.state, vpn.link, vpn.health and vpn.stats events.
+// With a Prober (the full core), it watches whether the server answers
+// through the running tunnel (monitor.go). Both app-facing surfaces use it: the
 // full core (in the app process, and on Android also for the VpnService)
 // and the engine-only surface for the Apple Network Extension. It does not
 // import the admin side.
@@ -11,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kvn/core/engine"
@@ -71,8 +74,11 @@ type Stats struct {
 
 // Status is the vpn.state result.
 type Status struct {
-	State     string     `json:"state"`
-	LastError string     `json:"last_error,omitempty"`
+	State     string `json:"state"`
+	LastError string `json:"last_error,omitempty"`
+	// Link: whether the server answers through the tunnel (Link*
+	// constants); empty when the VPN is not running or nothing watches.
+	Link      string     `json:"link,omitempty"`
 	Mode      string     `json:"mode,omitempty"`
 	Source    string     `json:"source,omitempty"`
 	StartedAt *time.Time `json:"started_at,omitempty"`
@@ -89,19 +95,59 @@ type Host struct {
 	source    string
 	startedAt *time.Time
 	stopStats context.CancelFunc
+	prober    Prober
+
+	// The link monitor of the current run (nil: none), and whether the UI
+	// is in the foreground (vpn.monitor).
+	mon        atomic.Pointer[monitor]
+	foreground atomic.Bool
+	timings    timings
 }
 
 // New returns a host emitting events through emit.
 func New(emit func(typ string, data any)) *Host {
-	h := &Host{emit: emit}
+	h := &Host{emit: emit, timings: defaultTimings}
 	h.eng = engine.New(listener{h})
 	return h
+}
+
+// SetProber enables the link monitor for runs with the enrolled
+// device's profile (SourceEnrolled). Call before vpn.start.
+func (h *Host) SetProber(p Prober) {
+	h.mu.Lock()
+	h.prober = p
+	h.mu.Unlock()
+}
+
+// SetForeground tells the link monitor whether the UI is visible: then
+// it confirms the link every few seconds instead of every few minutes.
+func (h *Host) SetForeground(fg bool) {
+	h.foreground.Store(fg)
+	if m := h.mon.Load(); m != nil {
+		m.setForeground(fg)
+	}
+}
+
+// Check probes the server now (or joins a probe under way) and returns
+// the state. Without a monitor it returns the state at once.
+func (h *Host) Check(ctx context.Context) *Status {
+	if m := h.mon.Load(); m != nil {
+		m.check(ctx)
+	}
+	return h.Status()
 }
 
 type listener struct{ h *Host }
 
 func (l listener) OnStateChanged(state int32, message string) {
 	l.h.emit("vpn.state", map[string]string{"state": stateNames[state], "message": message})
+}
+
+// OnLink makes the host's listener an engine.LinkListener.
+func (l listener) OnLink(ok bool) {
+	if m := l.h.mon.Load(); m != nil {
+		m.onLink(ok)
+	}
 }
 
 func (l listener) OnHealth(latencyMs int64, errMessage string) {
@@ -162,6 +208,13 @@ func (h *Host) Start(req StartRequest, profileJSON, source string) (*Status, err
 		h.stopStats = cancel
 		go h.statsLoop(ctx, every)
 	}
+	if h.prober != nil && source == SourceEnrolled {
+		eng, probe := h.eng, h.prober
+		h.mon.Store(newMonitor(h.timings, h.foreground.Load(),
+			func(ctx context.Context) ProbeResult { return probe(ctx, eng) },
+			func() time.Time { return time.UnixMilli(eng.LastAnswer()) },
+			func(state string) { h.emit("vpn.link", map[string]string{"state": state}) }))
+	}
 	return h.statusLocked(), nil
 }
 
@@ -192,6 +245,9 @@ func (h *Host) Stop() (*Status, error) {
 		h.stopStats()
 		h.stopStats = nil
 	}
+	if m := h.mon.Swap(nil); m != nil {
+		m.close()
+	}
 	err := h.eng.Stop()
 	h.mode, h.source, h.startedAt = "", "", nil
 	if err != nil {
@@ -208,8 +264,12 @@ func (h *Host) Status() *Status {
 }
 
 func (h *Host) statusLocked() *Status {
-	return &Status{State: stateNames[h.eng.State()], LastError: h.eng.LastError(), Mode: h.mode, Source: h.source,
+	st := &Status{State: stateNames[h.eng.State()], LastError: h.eng.LastError(), Mode: h.mode, Source: h.source,
 		StartedAt: h.startedAt, Stats: stats(h.eng.Stats())}
+	if m := h.mon.Load(); m != nil && st.State == "running" {
+		st.Link = m.linkState()
+	}
+	return st
 }
 
 // RunningWith returns the engine if it runs a profile from source.
@@ -234,7 +294,17 @@ func RequestProfile(req *StartRequest) (string, string, error) {
 	return string(req.Profile), SourceRequest, nil
 }
 
-// Register adds vpn.start, vpn.stop and vpn.state to d.
+// monitorRequest is the vpn.monitor request.
+type monitorRequest struct {
+	Foreground bool `json:"foreground"`
+}
+
+// checkTimeout bounds vpn.check (a probe asks the device tunnel, then
+// the enrollment user: two calls of up to 10 s each, plus tunnel starts).
+const checkTimeout = 40 * time.Second
+
+// Register adds vpn.start, vpn.stop, vpn.state, vpn.check and vpn.monitor
+// to d.
 func (h *Host) Register(d *callapi.Dispatcher, profile ProfileFunc) {
 	d.Register("vpn.start", callapi.Method{Prepare: func(raw []byte) (*callapi.Prepared, error) {
 		var req StartRequest
@@ -260,5 +330,25 @@ func (h *Host) Register(d *callapi.Dispatcher, profile ProfileFunc) {
 			return nil, err
 		}
 		return &callapi.Prepared{Run: func(context.Context, *callapi.Reporter) (any, error) { return h.Status(), nil }}, nil
+	}})
+	d.Register("vpn.check", callapi.Method{Prepare: func(raw []byte) (*callapi.Prepared, error) {
+		if err := callapi.Decode(raw, &struct{}{}); err != nil {
+			return nil, err
+		}
+		return &callapi.Prepared{Run: func(ctx context.Context, _ *callapi.Reporter) (any, error) {
+			ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+			defer cancel()
+			return h.Check(ctx), nil
+		}}, nil
+	}})
+	d.Register("vpn.monitor", callapi.Method{Prepare: func(raw []byte) (*callapi.Prepared, error) {
+		var req monitorRequest
+		if err := callapi.Decode(raw, &req); err != nil {
+			return nil, err
+		}
+		return &callapi.Prepared{Run: func(context.Context, *callapi.Reporter) (any, error) {
+			h.SetForeground(req.Foreground)
+			return h.Status(), nil
+		}}, nil
 	}})
 }
