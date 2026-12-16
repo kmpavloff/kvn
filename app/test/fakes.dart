@@ -69,7 +69,7 @@ class FakeTransport implements CoreTransport {
   Stream<String> get events => _events.stream;
 }
 
-class FakePlatform implements PlatformServices {
+class FakePlatform implements PlatformServices, VpnServerSelector {
   FakePlatform({this.systemVpn = false});
 
   String? link;
@@ -114,6 +114,16 @@ class FakePlatform implements PlatformServices {
 
   @override
   Future<String?> vpnState() async => vpnStateResponse;
+
+  /// What vpnSelect was told, in order; [onVpnSelect] answers it.
+  final List<String> vpnSelects = [];
+  FutureOr<String?> Function(String server) onVpnSelect = (_) => null;
+
+  @override
+  Future<String?> vpnSelect(String server) async {
+    vpnSelects.add(server);
+    return onVpnSelect(server);
+  }
 
   @override
   Stream<Map<String, dynamic>> get vpnStatus => _status.stream;

@@ -171,6 +171,8 @@ func open(cfg config, storageKey []byte, deliver func(string)) (*Core, error) {
 	c.d = callapi.NewDispatcher(deliver, classify)
 	c.vpn = vpnhost.New(c.d.Emit)
 	c.vpn.SetProber(c.probe)
+	c.vpn.SetPinStore(cl)
+	c.vpn.SetCandidateCheck(cl.Probe)
 	c.vpn.Register(c.d, c.vpnProfile)
 	c.register()
 	return c, nil

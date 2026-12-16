@@ -56,11 +56,8 @@ class AppInfo {
 class VpnNotice {
   const VpnNotice(this.code, {this.state = '', this.reason = ''});
 
-  factory VpnNotice.fromMap(Map<Object?, Object?> m) => VpnNotice(
-    m['code'] as String? ?? '',
-    state: m['state'] as String? ?? '',
-    reason: m['reason'] as String? ?? '',
-  );
+  factory VpnNotice.fromMap(Map<Object?, Object?> m) =>
+      VpnNotice(m['code'] as String? ?? '', state: m['state'] as String? ?? '', reason: m['reason'] as String? ?? '');
 
   /// `access_lost` (the node says there is no access; [state] and
   /// [reason] as in the profile), `vpn_revoked` (the system gave the VPN
@@ -140,7 +137,19 @@ abstract class PlatformServices {
   Future<void> setAppLanguage(String code);
 }
 
-class ChannelPlatformServices implements PlatformServices {
+/// A platform whose system VPN runs outside the app's core (macOS: the
+/// packet tunnel extension) and has to be told the user's server choice.
+/// Separate from [PlatformServices], so platforms without one (and test
+/// stand-ins) need not implement it.
+abstract interface class VpnServerSelector {
+  /// Tells the system VPN the choice: '' automatic, else the server's ID
+  /// (`vpn.select`). Answers a `vpn.state`-like envelope, or null where
+  /// there is no such VPN (Android: the core runs the engine and knows
+  /// the choice).
+  Future<String?> vpnSelect(String server);
+}
+
+class ChannelPlatformServices implements PlatformServices, VpnServerSelector {
   ChannelPlatformServices([
     this._channel = const MethodChannel('kvn/platform'),
     this._vpn = const MethodChannel('kvn/vpn'),
@@ -216,6 +225,15 @@ class ChannelPlatformServices implements PlatformServices {
       return await _vpn.invokeMethod<String>('state');
     } on MissingPluginException {
       return null; // Android: the core knows.
+    }
+  }
+
+  @override
+  Future<String?> vpnSelect(String server) async {
+    try {
+      return await _vpn.invokeMethod<String>('select', {'server': server});
+    } on MissingPluginException {
+      return null;
     }
   }
 

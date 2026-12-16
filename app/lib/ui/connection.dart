@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../core/models.dart';
@@ -6,6 +8,7 @@ import '../state/app_controller.dart';
 import 'common.dart';
 import 'format.dart';
 import 'messages.dart';
+import 'server_sheet.dart';
 import 'settings.dart';
 import 'theme.dart';
 
@@ -33,6 +36,14 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
       if (mounted) showError(context, e);
     } finally {
       if (mounted) setState(() => _refreshing = false);
+    }
+  }
+
+  Future<void> _automatic(AppController app) async {
+    try {
+      await app.selectServer('');
+    } catch (e) {
+      if (mounted) showError(context, e);
     }
   }
 
@@ -96,6 +107,10 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
                             active: p.state == 'active',
                             busy: _switching,
                             onToggle: () => _toggle(app),
+                            servers: app.servers,
+                            profileServers: p.servers,
+                            onChooseServer: () => showServerSheet(context),
+                            onAutomatic: () => _automatic(app),
                           ),
                           const SizedBox(height: 16),
                           _DetailsCard(profile: p),
@@ -182,6 +197,10 @@ class _ConnectCard extends StatelessWidget {
     required this.active,
     required this.busy,
     required this.onToggle,
+    this.servers = const ServerList(),
+    this.profileServers = const [],
+    this.onChooseServer,
+    this.onAutomatic,
   });
 
   final VpnState vpn;
@@ -190,6 +209,13 @@ class _ConnectCard extends StatelessWidget {
   final bool active;
   final bool busy;
   final VoidCallback onToggle;
+
+  /// The profile's servers and the mode (`vpn.servers`), and the names
+  /// from the profile state (shown before the list is loaded).
+  final ServerList servers;
+  final List<String> profileServers;
+  final VoidCallback? onChooseServer;
+  final VoidCallback? onAutomatic;
 
   @override
   Widget build(BuildContext context) {
@@ -219,6 +245,9 @@ class _ConnectCard extends StatelessWidget {
         ? (l.vpnStateOn, p.good, p.text)
         : (l.vpnStateOff, p.outline, p.muted);
     final error = TextStyle(color: theme.colorScheme.error);
+    final count = servers.servers.isNotEmpty ? servers.servers.length : profileServers.length;
+    final current = on ? vpn.server : null;
+    final pinned = current?.pinned == true ? current!.id : servers.pinned;
     return Card(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 18, 20, 24),
@@ -254,6 +283,7 @@ class _ConnectCard extends StatelessWidget {
                 if (!systemVpn) ...[const SizedBox(width: 8), StatusChip(label: l.testMode, tone: Tone.neutral)],
               ],
             ),
+            if (current != null && !working) _FailoverNote(server: current),
             const SizedBox(height: 28),
             _ConnectButton(
               on: on,
@@ -262,9 +292,41 @@ class _ConnectCard extends StatelessWidget {
               onPressed: working || (!on && !active) ? null : onToggle,
               label: systemVpn ? (on ? l.vpnDisconnect : l.vpnConnect) : (on ? l.proxyStop : l.proxyStart),
             ),
-            const SizedBox(height: 24),
+            if (count > 0) ...[
+              const SizedBox(height: 14),
+              _ServerRow(
+                text: count == 1
+                    ? l.serverRow(
+                        current?.name ??
+                            (servers.servers.isNotEmpty ? servers.servers.first.name : profileServers.first),
+                      )
+                    : pinned.isNotEmpty
+                    ? l.serverRow(
+                        servers.nameOf(pinned).isNotEmpty ? servers.nameOf(pinned) : (current?.name ?? pinned),
+                      )
+                    : l.serverRow(
+                        current != null && current.name.isNotEmpty ? l.serverAutoWith(current.name) : l.serverAuto,
+                      ),
+                onTap: count > 1 ? onChooseServer : null,
+              ),
+              const SizedBox(height: 14),
+            ] else
+              const SizedBox(height: 24),
             if (noLink)
-              _NoLinkPanel(text: l.vpnNoLinkText)
+              _NoLinkPanel(
+                text: count < 2
+                    ? l.vpnNoLinkText
+                    : pinned.isNotEmpty
+                    ? '${l.vpnNoLinkText} ${l.vpnNoLinkPinned}'
+                    : '${l.vpnNoLinkText} ${l.vpnNoLinkTrying}',
+                action: count > 1 && pinned.isNotEmpty
+                    ? TextButton(
+                        key: const Key('connection.auto'),
+                        onPressed: onAutomatic,
+                        child: Text(l.vpnTurnOnAuto),
+                      )
+                    : null,
+              )
             else
               Text(
                 systemVpn ? (on ? l.vpnOnText : l.vpnText) : l.testModeText,
@@ -316,18 +378,20 @@ class _ConnectCard extends StatelessWidget {
   }
 }
 
-/// What "no connection to the server" means, in the warning tone.
+/// What "no connection to the server" means, in the warning tone; with a
+/// pinned server, an [action] turns automatic choice on.
 class _NoLinkPanel extends StatelessWidget {
-  const _NoLinkPanel({required this.text});
+  const _NoLinkPanel({required this.text, this.action});
 
   final String text;
+  final Widget? action;
 
   @override
   Widget build(BuildContext context) {
     final (bg, fg) = Tone.warn.colors(context);
     return Container(
       key: const Key('connection.nolink'),
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+      padding: EdgeInsets.fromLTRB(14, 12, 14, action == null ? 12 : 4),
       decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(kvnChipRadius)),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -335,9 +399,137 @@ class _NoLinkPanel extends StatelessWidget {
           Icon(Icons.cloud_off_outlined, size: 20, color: fg),
           const SizedBox(width: 12),
           Expanded(
-            child: Text(text, style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: fg)),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(text, style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: fg)),
+                if (action != null)
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: TextButtonTheme(
+                      data: TextButtonThemeData(
+                        style: TextButton.styleFrom(
+                          foregroundColor: fg,
+                          padding: const EdgeInsets.symmetric(horizontal: 0, vertical: 8),
+                          textStyle: Theme.of(context).textTheme.labelLarge
+                              ?.copyWith(decoration: TextDecoration.underline),
+                        ),
+                      ),
+                      child: action!,
+                    ),
+                  ),
+              ],
+            ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// "Server: Automatic · vps-ams" (or the pinned server's name) under the
+/// connect button; it opens the server choice when there is a choice.
+class _ServerRow extends StatelessWidget {
+  const _ServerRow({required this.text, this.onTap});
+
+  final String text;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = KvnTokens.of(context).palette;
+    final style = Theme.of(context).textTheme.bodyMedium?.copyWith(color: p.muted);
+    final row = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: Text(text, style: style, overflow: TextOverflow.ellipsis),
+          ),
+          if (onTap != null) ...[const SizedBox(width: 4), Icon(Icons.chevron_right, size: 18, color: p.muted)],
+        ],
+      ),
+    );
+    return Center(
+      child: onTap == null
+          ? KeyedSubtree(key: const Key('connection.server'), child: row)
+          : InkWell(
+              key: const Key('connection.server'),
+              onTap: onTap,
+              borderRadius: BorderRadius.circular(kvnChipRadius),
+              child: row,
+            ),
+    );
+  }
+}
+
+/// After an automatic switch, a quiet line under the state for a minute:
+/// "vps-ams is not answering — switched to vps-fra". It goes when the
+/// minute is over (a timer; no animation).
+class _FailoverNote extends StatefulWidget {
+  const _FailoverNote({required this.server});
+
+  final VpnServer server;
+
+  static const shownFor = Duration(minutes: 1);
+
+  @override
+  State<_FailoverNote> createState() => _FailoverNoteState();
+}
+
+class _FailoverNoteState extends State<_FailoverNote> {
+  Timer? _timer;
+
+  /// The switch (its time) whose minute is over.
+  DateTime? _expired;
+
+  DateTime? get _since => widget.server.reason == 'failover' ? widget.server.since : null;
+
+  @override
+  void initState() {
+    super.initState();
+    _schedule();
+  }
+
+  @override
+  void didUpdateWidget(_FailoverNote old) {
+    super.didUpdateWidget(old);
+    if (old.server.since != widget.server.since || old.server.reason != widget.server.reason) _schedule();
+  }
+
+  void _schedule() {
+    _timer?.cancel();
+    final since = _since;
+    if (since == null) return;
+    final left = _FailoverNote.shownFor - DateTime.now().difference(since);
+    if (left <= Duration.zero) {
+      _expired = since;
+      return;
+    }
+    _timer = Timer(left, () {
+      if (mounted) setState(() => _expired = since);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final since = _since;
+    final s = widget.server;
+    if (since == null || since == _expired || s.fromName.isEmpty) return const SizedBox.shrink();
+    final p = KvnTokens.of(context).palette;
+    return Padding(
+      padding: const EdgeInsets.only(left: 20, top: 6),
+      child: Text(
+        context.l.vpnFailover(s.fromName, s.name),
+        key: const Key('connection.failover'),
+        style: Theme.of(context).textTheme.bodySmall?.copyWith(color: p.muted),
       ),
     );
   }

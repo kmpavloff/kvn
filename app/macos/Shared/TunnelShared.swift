@@ -107,6 +107,12 @@ struct TunnelConfig {
   /// The last access state the app knows (profile.state "status.state"):
   /// the extension starts only when it is "active".
   var access: String
+  /// The chosen server (core vpn.servers "pinned"): "" for automatic
+  /// choice, else a profile server ID to pin (vpn.start "server").
+  var server: String = ""
+  /// The server to try first in automatic mode: the last working one,
+  /// the first of the core's profile (vpn.start "prefer").
+  var prefer: String = ""
 
   enum LoadError: Error {
     case noContainer, missing, damaged
@@ -123,7 +129,9 @@ struct TunnelConfig {
       obj["version"] as? Int == version,
       let profile = obj["profile"] as? [String: Any]
     else { throw LoadError.damaged }
-    return TunnelConfig(profile: profile, access: obj["access"] as? String ?? "")
+    return TunnelConfig(
+      profile: profile, access: obj["access"] as? String ?? "", server: obj["server"] as? String ?? "",
+      prefer: obj["prefer"] as? String ?? "")
   }
 
   /// Writes the file atomically, readable by the user only.
@@ -134,7 +142,7 @@ struct TunnelConfig {
 
   func save(to url: URL) throws {
     let data = try JSONSerialization.data(withJSONObject: [
-      "version": Self.version, "profile": profile, "access": access,
+      "version": Self.version, "profile": profile, "access": access, "server": server, "prefer": prefer,
     ])
     let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(TunnelShared.configName).tmp")
     _ = try? FileManager.default.removeItem(at: tmp)
@@ -159,5 +167,56 @@ struct TunnelConfig {
   var serverHosts: [String] {
     let servers = profile["servers"] as? [[String: Any]] ?? []
     return servers.compactMap { ($0["vless"] as? [String: Any])?["address"] as? String }.filter { !$0.isEmpty }
+  }
+
+  /// The ID of the profile's first server (the core puts the last working
+  /// one first), or "".
+  var firstServerID: String {
+    ((profile["servers"] as? [[String: Any]])?.first?["id"] as? String) ?? ""
+  }
+}
+
+/// Messages from the app to the extension (sendProviderMessage), as
+/// UTF-8 text (docs/M3.md, 6.7):
+/// - "state": the engine's vpn.state envelope (state, counters, link,
+///   server);
+/// - "select:<server ID>" ("select:" for automatic): vpn.select, answered
+///   with its envelope;
+/// - "reload": the app wrote a changed profile; the extension takes it
+///   (vpn.update), first widening the routes it keeps outside the tunnel
+///   if the profile gained a node.
+enum TunnelMessage: Equatable {
+  case state
+  case select(String)
+  case reload
+
+  init?(_ text: String) {
+    switch text {
+    case "state": self = .state
+    case "reload": self = .reload
+    default:
+      guard text.hasPrefix("select:") else { return nil }
+      self = .select(String(text.dropFirst("select:".count)))
+    }
+  }
+
+  var text: String {
+    switch self {
+    case .state: return "state"
+    case .reload: return "reload"
+    case .select(let id): return "select:" + id
+    }
+  }
+}
+
+/// The hosts of a new profile that the tunnel's excluded routes do not
+/// cover yet (names compared as given, case-insensitively): when any,
+/// the extension applies new network settings before the engine may move
+/// to such a node.
+func uncoveredHosts(_ hosts: [String], excluded: Set<String>) -> [String] {
+  var seen = Set<String>()
+  return hosts.filter { h in
+    let k = h.lowercased()
+    return !excluded.contains(k) && seen.insert(k).inserted
   }
 }

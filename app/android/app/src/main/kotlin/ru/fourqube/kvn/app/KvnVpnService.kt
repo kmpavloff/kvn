@@ -57,6 +57,12 @@ import java.util.concurrent.Executors
  *   узлом") and asks the node when in doubt; the notification says when
  *   the node does not answer, and a profile.changed without access stops
  *   the VPN with the reason.
+ * - Servers (docs/M3.md, 6.6): the core chooses the server and moves to
+ *   another one by restarting its engine on the same TUN descriptor; the
+ *   service, routes, the app's exclusion and the watcher are not
+ *   involved. "down" (and with it "no link" here) comes only when no other
+ *   server answered. After process death and for Always-on the core
+ *   starts with the user's pinned server or the last working one.
  * - Process death: the user's choice ("the tunnel should be up") is kept
  *   in preferences. Android does not bring the service back by itself
  *   after the process died with an established VPN (see [VpnWatch]), so a
@@ -94,6 +100,9 @@ class KvnVpnService : VpnService() {
                 val state = data.optString("state")
                 worker.execute { onLink(state) }
             }
+            // The core moved the engine to another server (same TUN, the
+            // service is not involved); logged without names or addresses.
+            "vpn.server" -> Log.i(TAG, "server: " + data.optString("reason"))
         }
     }
 

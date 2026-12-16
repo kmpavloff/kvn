@@ -5,7 +5,8 @@
 // the call machinery only: no admin code, SSH, provisioning or client
 // enrollment.
 //
-// The interface is the full core's, restricted to the vpn methods:
+// The interface is the full core's, restricted to the vpn methods
+// (including server choice and failover, docs/M3.md 6.7):
 //
 //	t := kvntunnel.NewTunnel(listener)
 //	t.Call("vpn.start", `{"mode":"tun","tun_fd":5,"profile":{...}}`)
@@ -47,6 +48,12 @@ func NewTunnel(listener EventListener) *Tunnel {
 	}
 	t := &Tunnel{d: callapi.NewDispatcher(deliver, nil)}
 	t.vpn = vpnhost.New(t.d.Emit)
+	// No device key here: the link is checked with any answer of the node
+	// through the running tunnel, and candidates one at a time (the
+	// extension's memory budget). The app checks access and keeps the
+	// chosen mode (vpn.start "server", vpn.select).
+	t.vpn.SetRequestProber(vpnhost.EngineProber)
+	t.vpn.SetSequentialProbes(true)
 	t.vpn.Register(t.d, vpnhost.RequestProfile)
 	registerCommon(t.d)
 	return t

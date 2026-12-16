@@ -38,6 +38,10 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   ProfileState? profile;
   VpnState vpn = const VpnState();
 
+  /// The profile's servers with their last check and the chosen mode
+  /// (`vpn.servers`); empty until loaded (or with an older core).
+  ServerList servers = const ServerList();
+
   /// Why the system VPN stopped by itself; cleared by the next connect.
   VpnNotice? vpnNotice;
 
@@ -104,6 +108,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       }
       phase = BootPhase.ready;
       bootError = null;
+      await _loadServers();
     } on CoreException catch (e) {
       phase = BootPhase.failed;
       bootError = e;
@@ -170,6 +175,45 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  /// The servers and the mode, without checking them.
+  Future<void> _loadServers() async {
+    if (profile == null) return;
+    try {
+      servers = _withCurrent(ServerList.fromJson(await core.call('vpn.servers', {'probe': false})));
+    } on CoreException {
+      // Not enrolled, or an older core: the profile's names still show.
+    }
+  }
+
+  /// The engine outside the app's core (the macOS extension) runs the
+  /// server it reports; the app's core does not know it.
+  ServerList _withCurrent(ServerList l) => _coreRunsVpn ? l : l.withCurrent(vpn.server?.id ?? '');
+
+  /// Checks every server of the profile now (short tunnels of their own;
+  /// the VPN is not touched) and returns the list.
+  Future<ServerList> probeServers() async {
+    servers = _withCurrent(ServerList.fromJson(await core.call('vpn.servers', {'probe': true})));
+    notifyListeners();
+    return servers;
+  }
+
+  /// The user's choice: '' automatic, else the server's ID. The app's core
+  /// keeps it; a VPN running outside it (macOS) is told too.
+  Future<void> selectServer(String id) async {
+    final r = await core.call('vpn.select', {'server': id});
+    servers = servers.withPinned(id);
+    if (_coreRunsVpn) {
+      vpn = VpnState.fromJson(r);
+    } else if (systemVpn && platform is VpnServerSelector) {
+      final out = await (platform as VpnServerSelector).vpnSelect(id);
+      if (out != null) {
+        final r = decodeEnvelope(out).result;
+        if (r['state'] == 'running') setVpn(VpnState.fromJson(r));
+      }
+    }
+    notifyListeners();
+  }
+
   /// Asks the node for a fresh profile (status, traffic, quota).
   Future<void> refreshProfile() async {
     profile = ProfileState.fromJson(await core.call('profile.refresh'));
@@ -216,6 +260,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         if (st is Map) {
           profile = ProfileState.fromJson(st.cast<String, dynamic>());
           notifyListeners();
+          // Servers may have come or gone.
+          unawaited(_loadServers().then((_) => notifyListeners()));
         }
       case 'vpn.state':
         final state = e.data['state'] as String? ?? vpn.state;
@@ -224,7 +270,27 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
           lastError: e.data['message'] as String? ?? '',
           stats: state == 'starting' ? const VpnStats() : null,
           link: state == 'running' ? null : '',
+          clearServer: state == 'stopped' || state == 'failed',
         );
+        if (vpn.server == null) servers = servers.withCurrent('');
+        notifyListeners();
+      case 'vpn.server':
+        final next = VpnServer.fromJson(e.data);
+        final prev = vpn.server;
+        // The event has no time: a change of server or reason is now.
+        final same = prev != null && prev.id == next.id && prev.reason == next.reason;
+        vpn = vpn.copyWith(
+          server: VpnServer(
+            id: next.id,
+            name: next.name,
+            pinned: next.pinned,
+            reason: next.reason,
+            fromId: next.fromId,
+            fromName: next.fromName,
+            since: same ? prev.since : (next.since ?? DateTime.now()),
+          ),
+        );
+        servers = servers.withPinned(next.pinned ? next.id : '').withCurrent(next.id);
         notifyListeners();
       case 'vpn.link':
         vpn = vpn.copyWith(link: e.data['state'] as String? ?? '');
@@ -237,6 +303,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   void setVpn(VpnState v) {
     vpn = v;
+    servers = servers.withCurrent(v.server?.id ?? '');
     notifyListeners();
   }
 

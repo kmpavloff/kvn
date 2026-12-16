@@ -1,16 +1,25 @@
 // Package vpnhost runs the VPN engine (kvn/core/engine) behind the JSON
-// call interface: vpn.start, vpn.stop, vpn.state, vpn.check and
-// vpn.monitor, with vpn.state, vpn.link, vpn.health and vpn.stats events.
-// With a Prober (the full core), it watches whether the server answers
-// through the running tunnel (monitor.go). Both app-facing surfaces use it: the
-// full core (in the app process, and on Android also for the VpnService)
-// and the engine-only surface for the Apple Network Extension. It does not
-// import the admin side.
+// call interface: vpn.start, vpn.stop, vpn.state, vpn.check, vpn.monitor,
+// vpn.select, vpn.servers and vpn.update, with vpn.state, vpn.link,
+// vpn.server, vpn.health and vpn.stats events.
+//
+// The engine runs one server of the profile at a time; the host chooses
+// it and moves to another one by restarting the engine with the same
+// options (in TUN mode the same descriptor: the engine duplicates it, the
+// platform is not involved), see servers.go and docs/M3.md, 6. With a
+// Prober it watches whether the server answers through the running tunnel
+// (monitor.go) and, in automatic mode, moves to a server that answers when
+// the current one stops answering.
+//
+// Both app-facing surfaces use it: the full core (in the app process, and
+// on Android also for the VpnService) and the engine-only surface for the
+// Apple Network Extension. It does not import the admin side.
 package vpnhost
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -18,6 +27,8 @@ import (
 
 	"kvn/core/engine"
 	"kvn/core/internal/callapi"
+	"kvn/core/internal/nodeprobe"
+	"kvn/core/profile"
 )
 
 // Error codes.
@@ -62,6 +73,12 @@ type StartRequest struct {
 	// Profile is an engine profile (kvn/core/profile JSON). The full core
 	// uses the enrolled device's profile when it is absent.
 	Profile json.RawMessage `json:"profile,omitempty"`
+	// Server: "" for automatic choice, else the ID of a server of the
+	// profile to pin; absent: the stored choice (PinStore).
+	Server *string `json:"server,omitempty"`
+	// Prefer is the server to try first in automatic mode (the last
+	// working one; the full core knows it itself).
+	Prefer string `json:"prefer,omitempty"`
 }
 
 // Stats are traffic counters since the start, in bytes.
@@ -70,6 +87,10 @@ type Stats struct {
 	Downlink       int64 `json:"downlink"`
 	DirectUplink   int64 `json:"direct_uplink"`
 	DirectDownlink int64 `json:"direct_downlink"`
+}
+
+func (s Stats) add(o Stats) Stats {
+	return Stats{s.Uplink + o.Uplink, s.Downlink + o.Downlink, s.DirectUplink + o.DirectUplink, s.DirectDownlink + o.DirectDownlink}
 }
 
 // Status is the vpn.state result.
@@ -82,7 +103,30 @@ type Status struct {
 	Mode      string     `json:"mode,omitempty"`
 	Source    string     `json:"source,omitempty"`
 	StartedAt *time.Time `json:"started_at,omitempty"`
-	Stats     Stats      `json:"stats"`
+	// Server is the server the engine runs, while the VPN runs.
+	Server *ServerInfo `json:"server,omitempty"`
+	Stats  Stats       `json:"stats"`
+}
+
+// PinStore keeps the chosen mode: "" for automatic, else the pinned
+// server's ID. The full core keeps it with the device's state; without
+// one, the host keeps it in memory.
+type PinStore interface {
+	Pinned() (string, error)
+	SetPinned(server string) error
+}
+
+type memPins struct {
+	mu sync.Mutex
+	v  string
+}
+
+func (m *memPins) Pinned() (string, error) { m.mu.Lock(); defer m.mu.Unlock(); return m.v, nil }
+func (m *memPins) SetPinned(s string) error {
+	m.mu.Lock()
+	m.v = s
+	m.mu.Unlock()
+	return nil
 }
 
 // Host owns one engine.
@@ -90,32 +134,80 @@ type Host struct {
 	emit func(typ string, data any)
 	eng  *engine.Engine
 
-	mu        sync.Mutex // serializes start/stop and guards the fields below
-	mode      string
-	source    string
-	startedAt *time.Time
+	mu        sync.Mutex // serializes start/stop/switches and guards the fields below
+	sess      *session   // the running VPN; nil when stopped
 	stopStats context.CancelFunc
-	prober    Prober
+	prober    Prober      // runs with the enrolled profile
+	reqProber Prober      // runs with a profile from the request
+	pins      PinStore    // never nil
+	profileFn ProfileFunc // the profile vpn.servers lists while stopped (Register)
+
+	// candidate checks one server through a short tunnel of its own
+	// (docs/M3.md, 6.2); tests replace it.
+	candidate func(ctx context.Context, profileJSON string) (time.Duration, error)
+	// sequential: candidates are checked one by one (the Apple extension,
+	// for its memory budget), else all at once.
+	sequential bool
 
 	// The link monitor of the current run (nil: none), and whether the UI
 	// is in the foreground (vpn.monitor).
 	mon        atomic.Pointer[monitor]
 	foreground atomic.Bool
-	timings    timings
+	// switching: the engine is being restarted with another server; its
+	// stop and start are not reported as vpn.state.
+	switching atomic.Bool
+	timings   timings
+	sw        switchTimings
+
+	resMu   sync.Mutex
+	results map[string]probeResult // the last check of each server, by ID
 }
 
 // New returns a host emitting events through emit.
 func New(emit func(typ string, data any)) *Host {
-	h := &Host{emit: emit, timings: defaultTimings}
+	h := &Host{emit: emit, timings: defaultTimings, sw: defaultSwitchTimings, pins: &memPins{},
+		candidate: nodeprobe.Probe, results: map[string]probeResult{}}
 	h.eng = engine.New(listener{h})
 	return h
 }
 
-// SetProber enables the link monitor for runs with the enrolled
-// device's profile (SourceEnrolled). Call before vpn.start.
+// SetProber enables the link monitor (and with it automatic failover) for
+// runs with the enrolled device's profile (SourceEnrolled). Call before
+// vpn.start.
 func (h *Host) SetProber(p Prober) {
 	h.mu.Lock()
 	h.prober = p
+	h.mu.Unlock()
+}
+
+// SetRequestProber enables the link monitor for runs with a profile from
+// the request (the Apple extension, which has no other kind: EngineProber).
+func (h *Host) SetRequestProber(p Prober) {
+	h.mu.Lock()
+	h.reqProber = p
+	h.mu.Unlock()
+}
+
+// SetPinStore sets where the chosen mode is kept.
+func (h *Host) SetPinStore(s PinStore) {
+	h.mu.Lock()
+	h.pins = s
+	h.mu.Unlock()
+}
+
+// SetCandidateCheck replaces how a candidate server is checked (default:
+// nodeprobe.Probe, a short tunnel of its own); the full core checks
+// through its client's tunnels, which tests replace.
+func (h *Host) SetCandidateCheck(fn func(ctx context.Context, profileJSON string) (time.Duration, error)) {
+	h.mu.Lock()
+	h.candidate = fn
+	h.mu.Unlock()
+}
+
+// SetSequentialProbes makes the host check candidates one at a time.
+func (h *Host) SetSequentialProbes(on bool) {
+	h.mu.Lock()
+	h.sequential = on
 	h.mu.Unlock()
 }
 
@@ -140,6 +232,9 @@ func (h *Host) Check(ctx context.Context) *Status {
 type listener struct{ h *Host }
 
 func (l listener) OnStateChanged(state int32, message string) {
+	if l.h.switching.Load() {
+		return // a switch: the VPN stays up for the platform and the UI
+	}
 	l.h.emit("vpn.state", map[string]string{"state": stateNames[state], "message": message})
 }
 
@@ -158,7 +253,9 @@ func (l listener) OnHealth(latencyMs int64, errMessage string) {
 	l.h.emit("vpn.health", map[string]any{"ok": true, "latency_ms": latencyMs})
 }
 
-// Start starts the engine with profileJSON.
+// Start starts the engine with profileJSON: with the pinned server, else
+// (automatic) with req.Prefer if the profile has it, else with the
+// profile's first VLESS server.
 func (h *Host) Start(req StartRequest, profileJSON, source string) (*Status, error) {
 	opts := engine.NewOptions()
 	switch req.Mode {
@@ -185,8 +282,16 @@ func (h *Host) Start(req StartRequest, profileJSON, source string) (*Status, err
 	}
 	opts.MTU, opts.LogLevel, opts.HealthIntervalSec, opts.HealthURL, opts.MemoryLimitMB =
 		req.MTU, lvl, req.HealthIntervalSec, req.HealthURL, req.MemoryLimitMB
-	if err := engine.ValidateProfile(profileJSON); err != nil {
+	p, err := profile.Parse([]byte(profileJSON))
+	if err != nil {
 		return nil, callapi.Errorf(callapi.CodeBadRequest, "invalid profile: %v", err)
+	}
+	servers := vlessServers(p)
+	if len(servers) == 0 {
+		return nil, callapi.Errorf(callapi.CodeBadRequest, "invalid profile: no vless server")
+	}
+	if req.Server != nil && *req.Server != "" && find(servers, *req.Server) < 0 {
+		return nil, callapi.Errorf(callapi.CodeBadRequest, "server %q is not in the profile", *req.Server)
 	}
 
 	h.mu.Lock()
@@ -194,11 +299,31 @@ func (h *Host) Start(req StartRequest, profileJSON, source string) (*Status, err
 	if st := h.eng.State(); st == engine.StateStarting || st == engine.StateRunning || st == engine.StateStopping {
 		return nil, callapi.Errorf(CodeRunning, "the VPN is already %s", stateNames[st])
 	}
-	if err := h.eng.Start(profileJSON, opts); err != nil {
+	var pin string
+	if req.Server != nil {
+		pin = *req.Server
+		if err := h.pins.SetPinned(pin); err != nil {
+			return nil, err
+		}
+	} else if pin, _ = h.pins.Pinned(); pin != "" && find(servers, pin) < 0 {
+		// The pinned server left the profile: automatic again.
+		pin = ""
+		h.pins.SetPinned("")
+	}
+	first := pin
+	if first == "" {
+		first = servers[0].ID
+		if req.Prefer != "" && find(servers, req.Prefer) >= 0 {
+			first = req.Prefer
+		}
+	}
+	if err := h.eng.Start(withFirst(p, first), opts); err != nil {
 		return nil, callapi.Errorf(CodeStart, "%v", err)
 	}
 	now := time.Now().UTC()
-	h.mode, h.source, h.startedAt = req.Mode, source, &now
+	s := &session{mode: req.Mode, source: source, startedAt: now, opts: *opts, prof: p, servers: servers,
+		cur: first, pinned: pin != "", reason: ReasonStart, since: now, hold: h.sw.hold}
+	h.sess = s
 	every := time.Second
 	if req.StatsIntervalSec > 0 {
 		every = time.Duration(req.StatsIntervalSec) * time.Second
@@ -208,13 +333,8 @@ func (h *Host) Start(req StartRequest, profileJSON, source string) (*Status, err
 		h.stopStats = cancel
 		go h.statsLoop(ctx, every)
 	}
-	if h.prober != nil && source == SourceEnrolled {
-		eng, probe := h.eng, h.prober
-		h.mon.Store(newMonitor(h.timings, h.foreground.Load(),
-			func(ctx context.Context) ProbeResult { return probe(ctx, eng) },
-			func() time.Time { return time.UnixMilli(eng.LastAnswer()) },
-			func(state string) { h.emit("vpn.link", map[string]string{"state": state}) }))
-	}
+	h.startMonitorLocked(s)
+	h.emitServerLocked(s, "")
 	return h.statusLocked(), nil
 }
 
@@ -226,8 +346,15 @@ func (h *Host) statsLoop(ctx context.Context, every time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			if h.eng.State() == engine.StateRunning {
-				h.emit("vpn.stats", stats(h.eng.Stats()))
+			h.mu.Lock()
+			var st *Stats
+			if h.sess != nil && h.eng.State() == engine.StateRunning {
+				v := h.sess.base.add(stats(h.eng.Stats()))
+				st = &v
+			}
+			h.mu.Unlock()
+			if st != nil {
+				h.emit("vpn.stats", *st)
 			}
 		}
 	}
@@ -249,7 +376,7 @@ func (h *Host) Stop() (*Status, error) {
 		m.close()
 	}
 	err := h.eng.Stop()
-	h.mode, h.source, h.startedAt = "", "", nil
+	h.sess = nil
 	if err != nil {
 		return nil, fmt.Errorf("stop: %w", err)
 	}
@@ -264,8 +391,12 @@ func (h *Host) Status() *Status {
 }
 
 func (h *Host) statusLocked() *Status {
-	st := &Status{State: stateNames[h.eng.State()], LastError: h.eng.LastError(), Mode: h.mode, Source: h.source,
-		StartedAt: h.startedAt, Stats: stats(h.eng.Stats())}
+	st := &Status{State: stateNames[h.eng.State()], LastError: h.eng.LastError(), Stats: stats(h.eng.Stats())}
+	if s := h.sess; s != nil {
+		t := s.startedAt
+		st.Mode, st.Source, st.StartedAt, st.Server = s.mode, s.source, &t, s.info()
+		st.Stats = s.base.add(st.Stats)
+	}
 	if m := h.mon.Load(); m != nil && st.State == "running" {
 		st.Link = m.linkState()
 	}
@@ -276,7 +407,7 @@ func (h *Host) statusLocked() *Status {
 func (h *Host) RunningWith(source string) *engine.Engine {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.source == source && h.eng.State() == engine.StateRunning {
+	if h.sess != nil && h.sess.source == source && h.eng.State() == engine.StateRunning {
 		return h.eng
 	}
 	return nil
@@ -299,56 +430,76 @@ type monitorRequest struct {
 	Foreground bool `json:"foreground"`
 }
 
+type selectRequest struct {
+	Server string `json:"server"`
+}
+
+type serversRequest struct {
+	Probe bool `json:"probe"`
+}
+
+type updateRequest struct {
+	Profile json.RawMessage `json:"profile"`
+}
+
 // checkTimeout bounds vpn.check (a probe asks the device tunnel, then
 // the enrollment user: two calls of up to 10 s each, plus tunnel starts).
 const checkTimeout = 40 * time.Second
 
-// Register adds vpn.start, vpn.stop, vpn.state, vpn.check and vpn.monitor
-// to d.
+func simple[Req any](fn func(ctx context.Context, req *Req) (any, error)) callapi.Method {
+	return callapi.Method{Prepare: func(raw []byte) (*callapi.Prepared, error) {
+		req := new(Req)
+		if err := callapi.Decode(raw, req); err != nil {
+			return nil, err
+		}
+		return &callapi.Prepared{Run: func(ctx context.Context, _ *callapi.Reporter) (any, error) { return fn(ctx, req) }}, nil
+	}}
+}
+
+// Register adds vpn.start, vpn.stop, vpn.state, vpn.check, vpn.monitor,
+// vpn.select, vpn.servers and vpn.update to d.
 func (h *Host) Register(d *callapi.Dispatcher, profile ProfileFunc) {
-	d.Register("vpn.start", callapi.Method{Prepare: func(raw []byte) (*callapi.Prepared, error) {
-		var req StartRequest
-		if err := callapi.Decode(raw, &req); err != nil {
+	h.mu.Lock()
+	h.profileFn = profile
+	h.mu.Unlock()
+	d.Register("vpn.start", simple(func(_ context.Context, req *StartRequest) (any, error) {
+		p, src, err := profile(req)
+		if err != nil {
 			return nil, err
 		}
-		return &callapi.Prepared{Run: func(context.Context, *callapi.Reporter) (any, error) {
-			p, src, err := profile(&req)
-			if err != nil {
-				return nil, err
-			}
-			return h.Start(req, p, src)
-		}}, nil
-	}})
-	d.Register("vpn.stop", callapi.Method{Prepare: func(raw []byte) (*callapi.Prepared, error) {
-		if err := callapi.Decode(raw, &struct{}{}); err != nil {
+		return h.Start(*req, p, src)
+	}))
+	d.Register("vpn.stop", simple(func(context.Context, *struct{}) (any, error) { return h.Stop() }))
+	d.Register("vpn.state", simple(func(context.Context, *struct{}) (any, error) { return h.Status(), nil }))
+	d.Register("vpn.check", simple(func(ctx context.Context, _ *struct{}) (any, error) {
+		ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+		defer cancel()
+		return h.Check(ctx), nil
+	}))
+	d.Register("vpn.monitor", simple(func(_ context.Context, req *monitorRequest) (any, error) {
+		h.SetForeground(req.Foreground)
+		return h.Status(), nil
+	}))
+	d.Register("vpn.select", simple(func(_ context.Context, req *selectRequest) (any, error) { return h.Select(req.Server) }))
+	d.Register("vpn.servers", simple(func(ctx context.Context, req *serversRequest) (any, error) {
+		return h.Servers(ctx, req.Probe)
+	}))
+	d.Register("vpn.update", simple(func(_ context.Context, req *updateRequest) (any, error) {
+		if len(req.Profile) == 0 {
+			return nil, callapi.Errorf(callapi.CodeBadRequest, "vpn.update needs a profile")
+		}
+		if err := h.UpdateRequestProfile(string(req.Profile)); err != nil {
 			return nil, err
 		}
-		return &callapi.Prepared{Run: func(context.Context, *callapi.Reporter) (any, error) { return h.Stop() }}, nil
-	}})
-	d.Register("vpn.state", callapi.Method{Prepare: func(raw []byte) (*callapi.Prepared, error) {
-		if err := callapi.Decode(raw, &struct{}{}); err != nil {
-			return nil, err
-		}
-		return &callapi.Prepared{Run: func(context.Context, *callapi.Reporter) (any, error) { return h.Status(), nil }}, nil
-	}})
-	d.Register("vpn.check", callapi.Method{Prepare: func(raw []byte) (*callapi.Prepared, error) {
-		if err := callapi.Decode(raw, &struct{}{}); err != nil {
-			return nil, err
-		}
-		return &callapi.Prepared{Run: func(ctx context.Context, _ *callapi.Reporter) (any, error) {
-			ctx, cancel := context.WithTimeout(ctx, checkTimeout)
-			defer cancel()
-			return h.Check(ctx), nil
-		}}, nil
-	}})
-	d.Register("vpn.monitor", callapi.Method{Prepare: func(raw []byte) (*callapi.Prepared, error) {
-		var req monitorRequest
-		if err := callapi.Decode(raw, &req); err != nil {
-			return nil, err
-		}
-		return &callapi.Prepared{Run: func(context.Context, *callapi.Reporter) (any, error) {
-			h.SetForeground(req.Foreground)
-			return h.Status(), nil
-		}}, nil
-	}})
+		return h.Status(), nil
+	}))
+}
+
+// codeOf is the call error code of err, if it has one.
+func codeOf(err error) string {
+	var ce *callapi.Error
+	if errors.As(err, &ce) {
+		return ce.Code
+	}
+	return ""
 }

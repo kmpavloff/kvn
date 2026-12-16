@@ -21,8 +21,15 @@ import os
 ///   dead tunnel does not hide the node's answer.
 ///
 /// The engine's state for the UI comes from the system (NEVPNStatus) and
-/// from the extension (vpn.state through sendProviderMessage: counters),
-/// mapped to the core's vpn.state model.
+/// from the extension (vpn.state through sendProviderMessage: counters,
+/// link, the server it runs), mapped to the core's vpn.state model.
+///
+/// Servers (docs/M3.md, 6.7): the extension chooses and switches servers
+/// itself (kvntunnel). The app's core keeps the user's choice (vpn.select)
+/// and the last working node; the profile file carries both to the
+/// extension's start, a manual choice goes as a "select" message, a
+/// changed profile as "reload", and access checks ask the node the
+/// extension runs first.
 ///
 /// Main thread, except the core calls (blocking) on `work`. Logs: steps and
 /// error codes only.
@@ -41,6 +48,10 @@ final class SystemVpn {
   private var lastStatus: NEVPNStatus = .invalid
   private var stats: [String: Any] = ["uplink": 0, "downlink": 0]
   private var warning: String?
+  /// From the extension's vpn.state: the server it runs ("server") and
+  /// whether the node answers ("link").
+  private var server: [String: Any]?
+  private var link: String?
   private var refreshTimer: Timer?
   private var statsTimer: Timer?
   /// The app asked for this stop, with this notice (nil: the user).
@@ -131,6 +142,8 @@ final class SystemVpn {
   func state() -> [String: Any] {
     var r: [String: Any] = ["state": Self.stateName(manager?.connection.status ?? .invalid), "mode": "tun", "stats": stats]
     if let warning { r["warning"] = warning }
+    if let server { r["server"] = server }
+    if let link { r["link"] = link }
     return r
   }
 
@@ -185,13 +198,18 @@ final class SystemVpn {
     return writeConfig() ? nil : CoreHolder.error("vpn_unavailable", "cannot write the profile for the VPN extension")
   }
 
-  /// Writes the current device profile for the extension. `work` queue.
+  /// Writes the current device profile for the extension, with the
+  /// chosen server and the last working one (the core's profile starts
+  /// with it). `work` queue.
   @discardableResult
   private func writeConfig() -> Bool {
     let out = CoreHolder.shared.call("vpn.config", "{}")
     guard let profile = Self.result(out)?["profile"] as? [String: Any] else { return false }
+    let pinned = Self.result(CoreHolder.shared.call("vpn.servers", "{}"))?["pinned"] as? String ?? ""
+    var cfg = TunnelConfig(profile: profile, access: "active", server: pinned)
+    cfg.prefer = cfg.firstServerID
     do {
-      try TunnelConfig(profile: profile, access: "active").save()
+      try cfg.save()
       return true
     } catch {
       log.error("config: write failed")
@@ -313,6 +331,8 @@ final class SystemVpn {
     if s == .disconnected || s == .invalid {
       stats = ["uplink": 0, "downlink": 0]
       warning = nil
+      server = nil
+      link = nil
       if !connectWaiters.isEmpty && connectBegan {
         // The start failed: say why if the system knows.
         connectBegan = false
@@ -362,8 +382,12 @@ final class SystemVpn {
   }
 
   private func refresh() {
+    // The node the extension runs first: its answer is the one that
+    // matters for this tunnel.
+    let current = server?["id"] as? String ?? ""
     work.async {
-      let out = CoreHolder.shared.call("profile.refresh", "{}")
+      let req = current.isEmpty ? "{}" : Self.json(["server": current])
+      let out = CoreHolder.shared.call("profile.refresh", req)
       // A failure is a connection problem (the core asks the node through
       // the enrollment user before giving up): keep the tunnel. A state
       // that is not active also comes as profile.changed (onProfile).
@@ -376,14 +400,11 @@ final class SystemVpn {
   private func poll() {
     guard let session = manager?.connection as? NETunnelProviderSession, session.status == .connected else { return }
     do {
-      try session.sendProviderMessage(Data("state".utf8)) { data in
+      try session.sendProviderMessage(Data(TunnelMessage.state.text.utf8)) { data in
         guard let data, let s = String(data: data, encoding: .utf8), let r = Self.result(s),
           let st = r["stats"] as? [String: Any]
         else { return }
-        DispatchQueue.main.async {
-          self.stats = ["uplink": st["uplink"] ?? 0, "downlink": st["downlink"] ?? 0]
-          self.onStatus?(self.state())
-        }
+        DispatchQueue.main.async { self.took(r, st) }
       }
     } catch {
       // The extension is going away; the status change follows.
@@ -396,14 +417,64 @@ final class SystemVpn {
     }
   }
 
+  /// The extension's vpn.state: counters, link and server. When the
+  /// node stops answering, access is checked at once: a pause looks like
+  /// a dead link to the extension (it has no device key).
+  private func took(_ r: [String: Any], _ st: [String: Any]) {
+    stats = ["uplink": st["uplink"] ?? 0, "downlink": st["downlink"] ?? 0]
+    let newLink = r["link"] as? String
+    if newLink == "down" && link != "down" {
+      log.notice("link: down")
+      refresh()
+    }
+    link = newLink
+    server = r["server"] as? [String: Any]
+    onStatus?(state())
+  }
+
+  /// The user's choice of server, stored in the core already: the profile
+  /// file for the next start, and the running extension switches now.
+  /// `done` gets the extension's vpn.state-like envelope.
+  func select(_ id: String, _ done: @escaping (String) -> Void) {
+    work.async {
+      if (try? TunnelConfig.load()) != nil { self.writeConfig() }
+      DispatchQueue.main.async {
+        guard let session = self.manager?.connection as? NETunnelProviderSession, session.status == .connected else {
+          return done(Self.ok(self.state()))
+        }
+        self.log.notice("select: \(id.isEmpty ? "automatic" : "pinned", privacy: .public)")
+        do {
+          try session.sendProviderMessage(Data(TunnelMessage.select(id).text.utf8)) { data in
+            let out = data.flatMap { String(data: $0, encoding: .utf8) } ?? Self.ok(self.state())
+            DispatchQueue.main.async {
+              self.poll()
+              done(out)
+            }
+          }
+        } catch {
+          done(Self.ok(self.state()))
+        }
+      }
+    }
+  }
+
   // MARK: access
 
   private func onProfile(_ state: [String: Any]) {
     let access = Self.access(state)
     if access == "active" {
-      // Keep the extension's profile fresh for its next start (nodes may
-      // have changed); only if the app already handed one over.
-      if (try? TunnelConfig.load()) != nil { work.async { self.writeConfig() } }
+      // Keep the extension's profile fresh (nodes may have changed); only
+      // if the app already handed one over. A running extension takes it
+      // at once ("reload": new nodes become candidates, a node that left
+      // is left).
+      guard (try? TunnelConfig.load()) != nil else { return }
+      work.async {
+        guard self.writeConfig() else { return }
+        DispatchQueue.main.async {
+          guard let session = self.manager?.connection as? NETunnelProviderSession, session.status == .connected else { return }
+          try? session.sendProviderMessage(Data(TunnelMessage.reload.text.utf8)) { _ in }
+        }
+      }
       return
     }
     TunnelConfig.setAccess(access)
@@ -432,6 +503,11 @@ final class SystemVpn {
   }
 
   static func ok(_ result: [String: Any]) -> String { CoreHolder.ok(result) }
+
+  static func json(_ obj: [String: Any]) -> String {
+    guard let d = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: d, encoding: .utf8) else { return "{}" }
+    return s
+  }
 
   static func accessDenied(_ profile: [String: Any]) -> String {
     let e: [String: Any] = ["code": "access_denied", "message": "access is \(access(profile))", "profile": profile]
@@ -471,6 +547,10 @@ final class VpnBridge: NSObject {
         return
       }
       vpn.load { result(CoreHolder.ok(vpn.state())) }
+    case "select":
+      // The UI stored the choice in the core (vpn.select) first.
+      let id = (call.arguments as? [String: Any])?["server"] as? String ?? ""
+      vpn.select(id) { result($0) }
     default:
       result(FlutterMethodNotImplemented)
     }

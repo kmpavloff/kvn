@@ -77,6 +77,13 @@ type monitor struct {
 	probe      func(ctx context.Context) ProbeResult
 	lastAnswer func() time.Time
 	emit       func(state string)
+	// onDown, if set, is asked before a probe's "no answer" becomes the
+	// state (the host tries another server, docs/M3.md 6.3): switched
+	// means the run is over (the host restarted the engine and this
+	// monitor is closed); retryIn > 0 asks for the next probe no later
+	// than that. Runs on the loop goroutine and must give up when ctx
+	// ends.
+	onDown func(ctx context.Context) (switched bool, retryIn time.Duration)
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -93,10 +100,12 @@ type monitor struct {
 	lastProbe  time.Time
 	retry      time.Duration
 	suspectGap time.Duration
+	retryAt    time.Time // an earlier re-check while down (onDown), if set
 }
 
-func newMonitor(t timings, fg bool, probe func(ctx context.Context) ProbeResult, lastAnswer func() time.Time, emit func(string)) *monitor {
-	m := &monitor{t: t, probe: probe, lastAnswer: lastAnswer, emit: emit, kick: make(chan struct{}, 1),
+func newMonitor(t timings, fg bool, probe func(ctx context.Context) ProbeResult, lastAnswer func() time.Time, emit func(string),
+	onDown func(ctx context.Context) (bool, time.Duration)) *monitor {
+	m := &monitor{t: t, probe: probe, lastAnswer: lastAnswer, emit: emit, onDown: onDown, kick: make(chan struct{}, 1),
 		state: LinkChecking, fg: fg, suspectGap: t.suspectMin}
 	m.ctx, m.cancel = context.WithCancel(context.Background())
 	emit(LinkChecking)
@@ -221,7 +230,11 @@ func (m *monitor) due(s snapshot) time.Time {
 		if s.fg && r > m.t.foreground {
 			r = m.t.foreground
 		}
-		return m.lastProbe.Add(r)
+		next := m.lastProbe.Add(r)
+		if !m.retryAt.IsZero() && m.retryAt.Before(next) {
+			next = m.retryAt
+		}
+		return next
 	}
 	return m.lastProbe // checking: a probe is owed
 }
@@ -263,12 +276,26 @@ func (m *monitor) runProbe(suspicion bool) {
 	if suspicion {
 		m.setState(LinkChecking)
 	}
+	m.retryAt = time.Time{}
 	ctx, cancel := context.WithTimeout(m.ctx, m.t.probeTimeout)
 	res := m.probe(ctx)
 	cancel()
 	m.lastProbe = time.Now()
 	if m.ctx.Err() != nil {
 		return
+	}
+	if res == ProbeDown && m.onDown != nil {
+		// Confirmed: the server does not answer. The host may move to
+		// another one; "down" is said only if it does not.
+		switched, retryIn := m.onDown(m.ctx)
+		m.lastProbe = time.Now()
+		if switched || m.ctx.Err() != nil {
+			m.release()
+			return
+		}
+		if retryIn > 0 {
+			m.retryAt = m.lastProbe.Add(retryIn)
+		}
 	}
 	switch res {
 	case ProbeUp:

@@ -292,6 +292,108 @@ class VpnStats {
   final int downlink;
 }
 
+/// The server the engine runs (`vpn.state` "server", event `vpn.server`).
+class VpnServer {
+  const VpnServer({
+    required this.id,
+    this.name = '',
+    this.pinned = false,
+    this.reason = '',
+    this.fromId = '',
+    this.fromName = '',
+    this.since,
+  });
+
+  VpnServer.fromJson(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      name = _str(j['name']),
+      pinned = j['pinned'] == true,
+      reason = _str(j['reason']),
+      fromId = _str(j['from_id']),
+      fromName = _str(j['from_name']),
+      since = _time(j['since']);
+
+  /// `vless:<node ID>`.
+  final String id;
+  final String name;
+
+  /// Pinned by the user (no automatic failover).
+  final bool pinned;
+
+  /// How the engine came to run it: `start`, `failover`, `user`,
+  /// `profile`; [fromName] is the server before, if another one.
+  final String reason;
+  final String fromId;
+  final String fromName;
+  final DateTime? since;
+
+  static VpnServer? maybe(Object? v) {
+    if (v is! Map) return null;
+    final s = VpnServer.fromJson(v.cast<String, dynamic>());
+    return s.id.isEmpty ? null : s;
+  }
+}
+
+/// A server of the profile with its last check (`vpn.servers`).
+class ServerCandidate {
+  const ServerCandidate({
+    required this.id,
+    this.name = '',
+    this.state = 'unknown',
+    this.latencyMs = 0,
+    this.current = false,
+  });
+
+  ServerCandidate.fromJson(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      name = _str(j['name']),
+      state = _str(j['state']).isEmpty ? 'unknown' : _str(j['state']),
+      latencyMs = _int(j['latency_ms']),
+      current = j['current'] == true;
+
+  final String id;
+  final String name;
+
+  /// `up` (answered), `down` (did not answer), `unknown` (not checked).
+  final String state;
+  final int latencyMs;
+
+  /// The engine runs it.
+  final bool current;
+
+  ServerCandidate withCurrent(bool c) =>
+      ServerCandidate(id: id, name: name, state: state, latencyMs: latencyMs, current: c);
+}
+
+/// `vpn.servers`: the profile's servers and the chosen mode.
+class ServerList {
+  const ServerList({this.servers = const [], this.pinned = ''});
+
+  ServerList.fromJson(Map<String, dynamic> j)
+    : servers = _list(j['servers']).map(ServerCandidate.fromJson).toList(),
+      pinned = _str(j['pinned']);
+
+  final List<ServerCandidate> servers;
+
+  /// The pinned server's ID; empty: automatic.
+  final String pinned;
+
+  bool get automatic => pinned.isEmpty;
+
+  String nameOf(String id) {
+    for (final s in servers) {
+      if (s.id == id) return s.name;
+    }
+    return '';
+  }
+
+  /// The same list with [current] marked as the one the engine runs.
+  ServerList withCurrent(String current) =>
+      ServerList(servers: [for (final s in servers) s.withCurrent(s.id == current)], pinned: pinned);
+
+  ServerList withPinned(String id) => ServerList(servers: servers, pinned: id);
+}
+
 /// The engine's state (`vpn.start`, `vpn.stop`, `vpn.state`).
 class VpnState {
   const VpnState({
@@ -301,6 +403,7 @@ class VpnState {
     this.stats = const VpnStats(),
     this.warning = '',
     this.link = '',
+    this.server,
   });
 
   VpnState.fromJson(Map<String, dynamic> j)
@@ -309,7 +412,8 @@ class VpnState {
       lastError = _str(j['last_error']).isNotEmpty ? _str(j['last_error']) : _str(j['message']),
       stats = j['stats'] is Map ? VpnStats.fromJson((j['stats'] as Map).cast<String, dynamic>()) : const VpnStats(),
       warning = _str(j['warning']),
-      link = _str(j['link']);
+      link = _str(j['link']),
+      server = VpnServer.maybe(j['server']);
 
   /// `stopped`, `starting`, `running`, `stopping`, `failed`.
   final String state;
@@ -326,15 +430,27 @@ class VpnState {
   /// extension). `down`: the tunnel is up, the server does not answer.
   final String link;
 
+  /// The server the engine runs, while it runs.
+  final VpnServer? server;
+
   bool get noLink => state == 'running' && link == 'down';
 
-  VpnState copyWith({String? state, String? lastError, VpnStats? stats, String? link}) => VpnState(
+  /// [clearServer] drops [server] (the VPN stopped).
+  VpnState copyWith({
+    String? state,
+    String? lastError,
+    VpnStats? stats,
+    String? link,
+    VpnServer? server,
+    bool clearServer = false,
+  }) => VpnState(
     state: state ?? this.state,
     mode: mode,
     lastError: lastError ?? this.lastError,
     stats: stats ?? this.stats,
     warning: warning,
     link: link ?? this.link,
+    server: clearServer ? null : (server ?? this.server),
   );
 }
 

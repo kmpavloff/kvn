@@ -179,13 +179,19 @@ func (a *Admin) ensureEnrollment(c *cluster) ([]state.Record, error) {
 	return []state.Record{rec}, nil
 }
 
-// inviteNodes are the nodes an invite lists: active ones with VLESS, at
-// most invite.MaxNodes.
+// InviteMaxNodes bounds the nodes an invite lists (docs/M3.md, 5.1): the
+// app needs one that answers to enroll and gets the others with the
+// profile; three keep the QR code small (version 13 at level L). The
+// link format allows invite.MaxNodes.
+const InviteMaxNodes = 3
+
+// inviteNodes are the nodes an invite lists: active ones with VLESS, in
+// node ID order, at most InviteMaxNodes.
 func inviteNodes(v *model.View) []invite.Node {
 	var out []invite.Node
 	for _, nid := range sortedKeys(v.Nodes) {
 		n := v.Nodes[nid]
-		if n.VLESS == nil || n.Status != model.NodeActive || len(out) == invite.MaxNodes {
+		if n.VLESS == nil || n.Status != model.NodeActive || len(out) == InviteMaxNodes {
 			continue
 		}
 		fp := n.VLESS.Fingerprint

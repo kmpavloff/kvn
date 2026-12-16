@@ -411,5 +411,19 @@
   "smSelfCheckNotListening": "Порт {port} никто не слушает.",
   "smRerootAlreadyDone": "Уже сделано раньше",
   "smRerootResigned": "Данные сети переподписаны новым ключом: {count}",
-  "smRerootDone": "Сервер переведён на новый ключ; его старая база сохранена на сервере"
+  "smRerootDone": "Сервер переведён на новый ключ; его старая база сохранена на сервере",
+  "serverRow": "Сервер: {value}",
+  "serverAuto": "Автоматически",
+  "serverAutoWith": "Автоматически · {name}",
+  "serversTitle": "Выбор сервера",
+  "serversAutoText": "Подключаемся к отвечающему серверу и переходим на другой, если он перестал отвечать.",
+  "serverNow": "сейчас",
+  "serverLatency": "{ms} мс",
+  "serverNotAnswering": "не отвечает",
+  "serverNotChecked": "не проверялся",
+  "serversChecking": "проверяем серверы…",
+  "vpnFailover": "{from} не отвечает — переключились на {to}",
+  "vpnNoLinkTrying": "Пробуем другие серверы.",
+  "vpnNoLinkPinned": "Этот сервер выбран вручную, другие не пробуем.",
+  "vpnTurnOnAuto": "Включить автоматический выбор"
 }

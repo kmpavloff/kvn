@@ -1073,5 +1073,84 @@
   "smRerootDone": "The server moved to the new key; its old database is kept on the server",
   "@smRerootDone": {
     "description": "Setup step message reroot.done (docs/CORE-API.md, section 4)"
+  },
+  "serverRow": "Server: {value}",
+  "@serverRow": {
+    "description": "The server row under the connect button: the mode or the server's name",
+    "placeholders": {
+      "value": {
+        "type": "String"
+      }
+    }
+  },
+  "serverAuto": "Automatic",
+  "@serverAuto": {
+    "description": "Automatic server choice"
+  },
+  "serverAutoWith": "Automatic · {name}",
+  "@serverAutoWith": {
+    "description": "Automatic choice, with the server the VPN runs now",
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "serversTitle": "Choose a server",
+  "@serversTitle": {
+    "description": "Title of the server choice sheet"
+  },
+  "serversAutoText": "Connect to a server that answers and move to another one if it stops answering.",
+  "@serversAutoText": {
+    "description": "One-line explanation of automatic choice"
+  },
+  "serverNow": "now",
+  "@serverNow": {
+    "description": "Marks the server the VPN runs now"
+  },
+  "serverLatency": "{ms} ms",
+  "@serverLatency": {
+    "description": "A server's answer time",
+    "placeholders": {
+      "ms": {
+        "type": "int"
+      }
+    }
+  },
+  "serverNotAnswering": "not answering",
+  "@serverNotAnswering": {
+    "description": "A server that did not answer the check"
+  },
+  "serverNotChecked": "not checked",
+  "@serverNotChecked": {
+    "description": "A server not checked yet"
+  },
+  "serversChecking": "checking the servers…",
+  "@serversChecking": {
+    "description": "While the sheet checks the servers"
+  },
+  "vpnFailover": "{from} is not answering — switched to {to}",
+  "@vpnFailover": {
+    "description": "Quiet line after an automatic switch",
+    "placeholders": {
+      "from": {
+        "type": "String"
+      },
+      "to": {
+        "type": "String"
+      }
+    }
+  },
+  "vpnNoLinkTrying": "Trying other servers.",
+  "@vpnNoLinkTrying": {
+    "description": "No link, automatic choice: other servers are checked"
+  },
+  "vpnNoLinkPinned": "This server was chosen by hand, so others are not tried.",
+  "@vpnNoLinkPinned": {
+    "description": "No link with a pinned server"
+  },
+  "vpnTurnOnAuto": "Turn on automatic choice",
+  "@vpnTurnOnAuto": {
+    "description": "Button in the no-link panel with a pinned server"
   }
 }

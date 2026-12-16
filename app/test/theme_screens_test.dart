@@ -166,6 +166,60 @@ Map<String, FakeMethod> _tunnel(String link) {
   return {..._client(), 'vpn.state': (_) => vpn, 'vpn.check': (_) => vpn, 'vpn.monitor': (_) => {}};
 }
 
+const _cities = [('n1', 'Амстердам'), ('n2', 'Франкфурт'), ('n3', 'Хельсинки')];
+
+/// A client of a cluster with [nodes] servers, the tunnel up in this app's
+/// core on [current] (an index into [_cities]) with the link in [link];
+/// [pinned]: the user chose it; [from]: it got there by an automatic
+/// switch from that server.
+Map<String, FakeMethod> _servers({int nodes = 2, int current = 0, String link = 'up', bool pinned = false, int? from}) {
+  final cities = _cities.take(nodes).toList();
+  final cur = cities[current];
+  final vpn = {
+    'state': 'running',
+    'mode': 'tun',
+    'link': link,
+    'server': {
+      'id': 'vless:${cur.$1}',
+      'name': cur.$2,
+      'pinned': pinned,
+      'reason': from != null ? 'failover' : (pinned ? 'user' : 'start'),
+      if (from != null) 'from_id': 'vless:${cities[from].$1}',
+      if (from != null) 'from_name': cities[from].$2,
+      'since': _iso(DateTime.now()),
+    },
+    'stats': {'uplink': 48200000, 'downlink': 912000000},
+  };
+  return {
+    ..._client(),
+    'profile.state': (_) => {
+      ..._profile(),
+      'nodes': [
+        for (final c in cities) {'id': c.$1, 'name': c.$2, 'address': '203.0.113.5'},
+      ],
+    },
+    'vpn.state': (_) => vpn,
+    'vpn.check': (_) => vpn,
+    'vpn.monitor': (_) => {},
+    'vpn.servers': (r) {
+      final probe = r['probe'] == true;
+      return {
+        'pinned': pinned ? 'vless:${cur.$1}' : '',
+        'servers': [
+          for (final (i, c) in cities.indexed)
+            {
+              'id': 'vless:${c.$1}',
+              'name': c.$2,
+              'state': !probe || i == 2 ? 'unknown' : (i == current ? 'up' : 'down'),
+              'latency_ms': probe && i == current ? 45 : 0,
+              'current': i == current,
+            },
+        ],
+      };
+    },
+  };
+}
+
 Future<(FakeTransport, FakePlatform)> _pump(
   WidgetTester tester,
   Map<String, FakeMethod> methods, {
@@ -218,6 +272,20 @@ final _screens = <(String, Future<void> Function(WidgetTester))>[
       await tester.pumpAndSettle();
     },
   ),
+  ('04b-connection-servers', (tester) async => _pump(tester, _servers())),
+  (
+    '04c-servers-sheet',
+    (tester) async {
+      await _pump(tester, _servers(nodes: 3));
+      await tester.ensureVisible(find.byKey(const Key('connection.server')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('connection.server')));
+      await tester.pumpAndSettle();
+    },
+  ),
+  ('04d-connection-failover', (tester) async => _pump(tester, _servers(current: 1, from: 0))),
+  ('04e-nolink-automatic', (tester) async => _pump(tester, _servers(link: 'down'))),
+  ('04f-nolink-pinned', (tester) async => _pump(tester, _servers(link: 'down', pinned: true))),
   (
     '06-welcome',
     (tester) async => _pump(tester, {

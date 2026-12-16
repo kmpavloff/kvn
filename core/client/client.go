@@ -36,6 +36,7 @@ import (
 	"time"
 
 	"kvn/core/engine"
+	"kvn/core/internal/nodeprobe"
 	"kvn/core/profile"
 	"kvn/internal/clientapi"
 	"kvn/internal/invite"
@@ -148,6 +149,10 @@ type stored struct {
 	// (docs/M3.md, 5.7 and 12.3). One entry per node, at most
 	// maxPendingRoots.
 	PendingRoots []pendingRoot `json:"pending_roots,omitempty"`
+	// Pinned is the server the user pinned (profile server ID,
+	// "vless:<node ID>"); empty: automatic choice (docs/M3.md, 6.4).
+	// Only SetPinned changes it.
+	Pinned string `json:"pinned_server,omitempty"`
 }
 
 // pendingRoot is one node's announcement of a new root, verified like a
@@ -304,7 +309,7 @@ func (c *Client) AcceptInvite(link string) (string, error) {
 // could let a second key in.
 func (c *Client) enroll(inv *invite.Invite, ep *profile.Profile, key ed25519.PrivateKey) (*clientapi.Profile, error) {
 	var first error
-	for i := range ep.Servers {
+	for _, i := range c.answering(ep) {
 		req := clientapi.NewRequest(clientapi.MethodEnroll, inv.ClusterID(), "", inv.DeviceID, c.now())
 		req.DeviceKey = key.Public().(ed25519.PublicKey)
 		req.Token = inv.Token
@@ -328,6 +333,69 @@ func (c *Client) enroll(inv *invite.Invite, ep *profile.Profile, key ed25519.Pri
 	return nil, fmt.Errorf("client: enroll: %w", first)
 }
 
+// enrollProbeTimeout bounds the check of an invite's nodes before
+// enrolling (a variable for tests).
+var enrollProbeTimeout = 5 * time.Second
+
+// answering orders the servers of an invite's profile for enrolling: with
+// several, all are checked at once (nodeprobe, through the enrollment
+// user's tunnel: any answer of the agent), and those that answered come
+// first, then the others, each group in the link's order. So a node that
+// drops packets costs the check's few seconds instead of a whole call's
+// timeout, and the enrollment goes to the first node of the link that
+// answers.
+func (c *Client) answering(ep *profile.Profile) []int {
+	n := len(ep.Servers)
+	order := make([]int, 0, n)
+	if n < 2 {
+		return append(order, 0)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), enrollProbeTimeout)
+	defer cancel()
+	ok := make([]bool, n)
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok[i] = c.probe(ctx, single(ep, i)) == nil
+		}()
+	}
+	wg.Wait()
+	for _, want := range []bool{true, false} {
+		for i := range n {
+			if ok[i] == want {
+				order = append(order, i)
+			}
+		}
+	}
+	return order
+}
+
+// probe asks a node for any answer through a temporary tunnel.
+func (c *Client) probe(ctx context.Context, ep *profile.Profile) error {
+	pj, err := ep.JSON()
+	if err != nil {
+		return err
+	}
+	_, err = c.Probe(ctx, string(pj))
+	return err
+}
+
+// Probe checks the first server of an engine profile (JSON) through a
+// temporary tunnel, as a candidate before switching to it (nodeprobe):
+// any answer of its agent; it returns the time to the answer.
+func (c *Client) Probe(ctx context.Context, profileJSON string) (time.Duration, error) {
+	// c.mu may be held (AcceptInvite); c.tunnel is set before use, as in
+	// call.
+	dial, stop, err := c.tunnel(profileJSON)
+	if err != nil {
+		return 0, err
+	}
+	defer stop()
+	return nodeprobe.Through(ctx, dial)
+}
+
 // Refresh fetches the profile with the device's own credentials, through
 // a temporary tunnel to one node at a time: the last working node first,
 // then the others. A node that does not know the device's enrollment
@@ -336,7 +404,40 @@ func (c *Client) enroll(inv *invite.Invite, ep *profile.Profile, key ed25519.Pri
 // device's status through the enrollment user, so a paused or revoked
 // device learns why instead of seeing a connection error.
 func (c *Client) Refresh() (string, error) {
-	return c.refresh(context.Background(), nil, true, callTimeout)
+	return c.refresh(context.Background(), nil, true, callTimeout, "")
+}
+
+// RefreshFrom is Refresh asking node first (the node a VPN running
+// elsewhere, the Apple extension, goes through), then the others.
+func (c *Client) RefreshFrom(node string) (string, error) {
+	return c.refresh(context.Background(), nil, true, callTimeout, node)
+}
+
+// Pinned is the server the user pinned ("" for automatic choice).
+func (c *Client) Pinned() (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.load()
+	if err != nil {
+		return "", err
+	}
+	return s.Pinned, nil
+}
+
+// SetPinned stores the user's choice: a profile server ID, or "" for
+// automatic.
+func (c *Client) SetPinned(server string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s, err := c.load()
+	if err != nil {
+		return err
+	}
+	if s.Pinned == server {
+		return nil
+	}
+	s.Pinned = server
+	return c.save(s)
 }
 
 // RefreshThrough is Refresh through an engine that is already running
@@ -352,7 +453,7 @@ func (c *Client) RefreshThrough(e *engine.Engine) (string, error) {
 	if via == nil {
 		return c.Refresh()
 	}
-	return c.refresh(context.Background(), via, true, callTimeout)
+	return c.refresh(context.Background(), via, true, callTimeout, "")
 }
 
 // CheckThrough is RefreshThrough for a quick health check of the running
@@ -368,7 +469,7 @@ func (c *Client) CheckThrough(ctx context.Context, e *engine.Engine, timeout tim
 	if via == nil {
 		return "", errors.New("client: the running tunnel does not go to a node of the cluster")
 	}
-	return c.refresh(ctx, via, false, timeout)
+	return c.refresh(ctx, via, false, timeout, "")
 }
 
 // tunnelTo is a running tunnel to a node.
@@ -410,7 +511,9 @@ func isNextNode(err error) bool {
 //   - if a tunnel failed, the status is asked through the enrollment user
 //     (statusFallback); if that yields no lost access, again the profile
 //     that did not verify or the refusal is reported, if there was one.
-func (c *Client) refresh(ctx context.Context, via *tunnelTo, spread bool, timeout time.Duration) (string, error) {
+//
+// first, if set, is asked first instead of the last working node.
+func (c *Client) refresh(ctx context.Context, via *tunnelTo, spread bool, timeout time.Duration, first string) (string, error) {
 	// Refreshes run one at a time; the state lock is held only around
 	// disk access, so State and EngineProfile do not wait for the network.
 	c.refreshMu.Lock()
@@ -430,7 +533,10 @@ func (c *Client) refresh(ctx context.Context, via *tunnelTo, spread bool, timeou
 		return "", err
 	}
 	view, _ := model.NewView(rep)
-	ep, nodeIDs, err := engineProfile(view, s.DeviceID, false, s.lastWorking())
+	if first == "" {
+		first = s.lastWorking()
+	}
+	ep, nodeIDs, err := engineProfile(view, s.DeviceID, false, first)
 	if err != nil {
 		return c.statusFallback(ctx, s, key, view, err, timeout)
 	}
@@ -554,9 +660,14 @@ func (c *Client) refresh(ctx context.Context, via *tunnelTo, spread bool, timeou
 	return out, err
 }
 
+// saveLocked saves the state a refresh worked on; the pinned server is
+// the one on disk (SetPinned may have changed it meanwhile).
 func (c *Client) saveLocked(s *stored) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if cur, err := c.load(); err == nil {
+		s.Pinned = cur.Pinned
+	}
 	return c.save(s)
 }
 

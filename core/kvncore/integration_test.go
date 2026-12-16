@@ -120,7 +120,10 @@ type itVPS struct {
 	sshPort, vlessPort int
 }
 
-func itStartVPS(t *testing.T) *itVPS {
+func itStartVPS(t *testing.T) *itVPS { t.Helper(); return itStartVPSOn(t, "") }
+
+// itStartVPSOn starts a VPS container, on the given Docker network if set.
+func itStartVPSOn(t *testing.T, network string) *itVPS {
 	t.Helper()
 	id := itRandHex(4)
 	image, container := "kvn-it-vps:"+id, "kvn-it-"+id
@@ -141,6 +144,9 @@ func itStartVPS(t *testing.T) *itVPS {
 		"--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock",
 		"-p", fmt.Sprintf("127.0.0.1:%d:22", v.sshPort),
 		"-p", fmt.Sprintf("127.0.0.1:%d:%d", v.vlessPort, v.vlessPort)}
+	if network != "" {
+		args = append(args, "--network", network)
+	}
 	for _, h := range itGithubHosts {
 		args = append(args, "--add-host", h+":127.0.0.1")
 	}

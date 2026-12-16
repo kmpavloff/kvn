@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/core"
@@ -45,6 +46,9 @@ type Server struct {
 	DNSAddr  string // TCP DNS server, reachable through the tunnel
 	// DNSQueries counts queries the DNS server answered.
 	DNSQueries func() int
+	// Requests counts requests the HTTP server answered (which server a
+	// tunnel went through).
+	Requests func() int64
 }
 
 // TB is the part of testing.TB the server needs (so tools can use it
@@ -74,7 +78,9 @@ func Start(t TB) *Server {
 
 	// HTTP target: GET /bytes?n=N returns N bytes.
 	httpL := listen()
+	var requests atomic.Int64
 	hs := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
 		n, _ := strconv.Atoi(r.URL.Query().Get("n"))
 		w.Header().Set("Content-Length", strconv.Itoa(n))
 		buf := bytes.Repeat([]byte("kvn-test"), 4096)
@@ -139,6 +145,7 @@ func Start(t TB) *Server {
 		HTTPAddr:   httpL.Addr().String(),
 		DNSAddr:    dnsL.Addr().String(),
 		DNSQueries: func() int { return len(queries) },
+		Requests:   requests.Load,
 	}
 }
 

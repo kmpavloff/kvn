@@ -29,12 +29,25 @@ import os
 /// - The engine's own sockets (to the node) bypass the tunnel: the system
 ///   does not route a packet tunnel provider's traffic into its tunnel.
 ///
+/// Servers (docs/M3.md, 6.7): the engine runs one server of the profile;
+/// kvntunnel's host checks the link through it and, in automatic mode,
+/// moves to another server that answers, on the same utun descriptor
+/// (the engine duplicates it; nothing here changes). The app passes the
+/// chosen mode and the last working server in the profile file, a manual
+/// choice as a "select" message and a changed profile as "reload"
+/// (TunnelMessage). The nodes' addresses stay outside the tunnel; a node
+/// new to the profile gets its excluded route before the engine may move
+/// to it.
+///
 /// Logs: lifecycle steps and error codes only; no addresses, names or
 /// profile data.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
   private let log = Logger(subsystem: TunnelShared.logSubsystem, category: "tunnel")
   private let queue = DispatchQueue(label: "ru.fourqube.kvn.app.tunnel")
   private var tunnel: KvntunnelTunnel?  // queue only
+  /// Hosts whose addresses the current network settings exclude from the
+  /// tunnel (lowercased). Queue only.
+  private var excluded = Set<String>()
 
   /// Soft limit of the Go heap (engine MemoryLimitMB): iOS gives a packet
   /// tunnel about 50 MB in all; macOS is laxer, but the code is shared.
@@ -57,8 +70,22 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       return fail("access_denied", "access is \(cfg.access)", done)
     }
     let hosts = cfg.serverHosts
-    guard let first = hosts.first else { return fail("no_profile", "the profile has no servers", done) }
+    guard !hosts.isEmpty else { return fail("no_profile", "the profile has no servers", done) }
+    let settings = networkSettings(hosts)
+    setTunnelNetworkSettings(settings) { error in
+      self.queue.async {
+        if let error {
+          return self.fail("vpn_establish_failed", "network settings: \((error as NSError).code)", done)
+        }
+        self.excluded = Set(hosts.map { $0.lowercased() })
+        self.startEngine(cfg, done)
+      }
+    }
+  }
 
+  /// The tunnel's network settings with the given nodes' addresses
+  /// excluded from it.
+  private func networkSettings(_ hosts: [String]) -> NEPacketTunnelNetworkSettings {
     // The nodes' addresses stay outside the tunnel: the app reaches the
     // node directly (access checks work even when this tunnel is dead).
     var excluded4: [NEIPv4Route] = []
@@ -66,7 +93,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     var remote: String?
     for host in hosts {
       for ip in Self.resolve(host) {
-        if remote == nil, host == first { remote = ip }
+        if remote == nil, host == hosts.first { remote = ip }
         if ip.contains(":") {
           if ip != "::1" { excluded6.append(NEIPv6Route(destinationAddress: ip, networkPrefixLength: 128)) }
         } else if !ip.hasPrefix("127.") {
@@ -88,7 +115,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     #endif
 
     // The server address the system shows: an IP literal.
-    let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remote ?? first)
+    let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: remote ?? hosts.first ?? "127.0.0.1")
     let v4 = NEIPv4Settings(addresses: [TunnelShared.tunAddress4], subnetMasks: [TunnelShared.tunMask4])
     v4.includedRoutes = [NEIPv4Route.default()]
     v4.excludedRoutes = excluded4
@@ -101,15 +128,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     dns.matchDomains = [""]  // every domain
     settings.dnsSettings = dns
     settings.mtu = NSNumber(value: TunnelShared.mtu)
-
-    setTunnelNetworkSettings(settings) { error in
-      self.queue.async {
-        if let error {
-          return self.fail("vpn_establish_failed", "network settings: \((error as NSError).code)", done)
-        }
-        self.startEngine(cfg, done)
-      }
-    }
+    return settings
   }
 
   private func startEngine(_ cfg: TunnelConfig, _ done: @escaping (Error?) -> Void) {
@@ -117,10 +136,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
       return fail("vpn_establish_failed", "no utun descriptor", done)
     }
     guard let t = KvntunnelNewTunnel(nil) else { return fail("failed", "no engine", done) }
-    let req: [String: Any] = [
+    var req: [String: Any] = [
       "mode": "tun", "tun_fd": fd, "mtu": TunnelShared.mtu, "profile": cfg.profile,
       "memory_limit_mb": Self.memoryLimitMB, "stats_interval_sec": -1,
     ]
+    // The app's choice: a pinned server (if the profile still has it) or
+    // automatic, starting with the last working server.
+    let ids = (cfg.profile["servers"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
+    req["server"] = ids.contains(cfg.server) ? cfg.server : ""
+    if ids.contains(cfg.prefer) { req["prefer"] = cfg.prefer }
     guard let reqData = try? JSONSerialization.data(withJSONObject: req),
       let reqJSON = String(data: reqData, encoding: .utf8)
     else { return fail("failed", "bad request", done) }
@@ -146,18 +170,64 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
   }
 
-  /// Messages from the app: "state" → the engine's vpn.state envelope
-  /// (state and traffic counters).
+  /// Messages from the app (TunnelMessage): "state" → the engine's
+  /// vpn.state envelope (state, counters, link, server); "select:<id>" →
+  /// vpn.select; "reload" → the profile file again (vpn.update).
   override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-    let msg = String(data: messageData, encoding: .utf8) ?? ""
+    let msg = TunnelMessage(String(data: messageData, encoding: .utf8) ?? "")
     queue.async {
-      guard msg == "state" else {
-        completionHandler?(nil)
+      let reply: (String) -> Void = { out in completionHandler?(out.data(using: .utf8)) }
+      guard let t = self.tunnel, let msg else {
+        reply(#"{"result":{"state":"stopped"}}"#)
         return
       }
-      let out = self.tunnel?.call("vpn.state", requestJSON: "{}") ?? #"{"result":{"state":"stopped"}}"#
-      completionHandler?(out.data(using: .utf8))
+      switch msg {
+      case .state:
+        reply(t.call("vpn.state", requestJSON: "{}"))
+      case .select(let id):
+        self.log.notice("select: \(id.isEmpty ? "automatic" : "pinned", privacy: .public)")
+        reply(t.call("vpn.select", requestJSON: Self.json(["server": id])))
+      case .reload:
+        self.reload(t, reply)
+      }
     }
+  }
+
+  /// Takes the profile the app wrote (it changed: nodes came or went).
+  /// A node new to the profile first gets its address excluded from the
+  /// tunnel (new network settings), then the engine gets the profile and
+  /// may move to it. Queue only.
+  private func reload(_ t: KvntunnelTunnel, _ reply: @escaping (String) -> Void) {
+    guard let cfg = try? TunnelConfig.load(), cfg.access == "active" else {
+      // No access: the app stops the tunnel.
+      return reply(t.call("vpn.state", requestJSON: "{}"))
+    }
+    let update = {
+      reply(t.call("vpn.update", requestJSON: Self.json(["profile": cfg.profile])))
+    }
+    let hosts = cfg.serverHosts
+    if uncoveredHosts(hosts, excluded: excluded).isEmpty { return update() }
+    // Keep the old exclusions too: the engine may still run a node that
+    // is leaving the profile until vpn.update moves it.
+    var all = hosts
+    for h in excluded where !hosts.contains(where: { $0.lowercased() == h }) { all.append(h) }
+    log.notice("reload: new node, network settings again")
+    setTunnelNetworkSettings(networkSettings(all)) { error in
+      self.queue.async {
+        if let error {
+          // The engine keeps the old profile; the next reload tries again.
+          self.log.error("reload: network settings \((error as NSError).code, privacy: .public)")
+          return reply(t.call("vpn.state", requestJSON: "{}"))
+        }
+        self.excluded = Set(all.map { $0.lowercased() })
+        update()
+      }
+    }
+  }
+
+  private static func json(_ obj: [String: Any]) -> String {
+    guard let d = try? JSONSerialization.data(withJSONObject: obj), let s = String(data: d, encoding: .utf8) else { return "{}" }
+    return s
   }
 
   private func fail(_ code: String, _ message: String, _ done: (Error?) -> Void) {

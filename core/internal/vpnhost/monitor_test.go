@@ -71,7 +71,7 @@ func TestMonitorUpDownAndBack(t *testing.T) {
 	st := newStates()
 	var answer atomic.Int64
 	answer.Store(time.Now().UnixMilli())
-	m := newMonitor(testTimings, false, p.probe, func() time.Time { return time.UnixMilli(answer.Load()) }, st.emit)
+	m := newMonitor(testTimings, false, p.probe, func() time.Time { return time.UnixMilli(answer.Load()) }, st.emit, nil)
 	defer m.close()
 	st.wait(t, LinkChecking)
 	st.wait(t, LinkUp) // the probe at the start
@@ -104,7 +104,7 @@ func TestMonitorUpDownAndBack(t *testing.T) {
 func TestMonitorSuspicionBackoff(t *testing.T) {
 	p := &fakeProber{}
 	st := newStates()
-	m := newMonitor(testTimings, false, p.probe, time.Now, st.emit)
+	m := newMonitor(testTimings, false, p.probe, time.Now, st.emit, nil)
 	defer m.close()
 	st.wait(t, LinkUp)
 	// The engine keeps saying "failing" but probes find the server fine
@@ -125,7 +125,7 @@ func TestMonitorAccessLost(t *testing.T) {
 	p := &fakeProber{}
 	p.set(ProbeAccessLost)
 	st := newStates()
-	m := newMonitor(testTimings, true, p.probe, time.Now, st.emit)
+	m := newMonitor(testTimings, true, p.probe, time.Now, st.emit, nil)
 	defer m.close()
 	st.wait(t, LinkDown)
 	time.Sleep(300 * time.Millisecond)
@@ -145,7 +145,7 @@ func TestMonitorForegroundAndCheck(t *testing.T) {
 	p := &fakeProber{}
 	st := newStates()
 	var answer atomic.Int64
-	m := newMonitor(testTimings, false, p.probe, func() time.Time { return time.UnixMilli(answer.Load()) }, st.emit)
+	m := newMonitor(testTimings, false, p.probe, func() time.Time { return time.UnixMilli(answer.Load()) }, st.emit, nil)
 	defer m.close()
 	st.wait(t, LinkUp)
 	// Background: nothing for a long time.

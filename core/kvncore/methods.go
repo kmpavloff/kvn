@@ -244,6 +244,12 @@ type linkReq struct {
 	Link string `json:"link"`
 }
 
+type refreshReq struct {
+	// Server: ask this profile server first ("vless:<node ID>"): the one
+	// a VPN running outside this core (the Apple extension) goes through.
+	Server string `json:"server,omitempty"`
+}
+
 func required(field, v string) error {
 	if strings.TrimSpace(v) == "" {
 		return badRequest("%s is required", field)
@@ -449,9 +455,12 @@ func (c *Core) register() {
 		}
 		return c.profileResult(c.client.AcceptInvite(strings.TrimSpace(r.Link)))
 	}))
-	d.Register("profile.refresh", method(func(ctx context.Context, _ *empty) (any, error) {
+	d.Register("profile.refresh", method(func(ctx context.Context, r *refreshReq) (any, error) {
 		if e := c.vpn.RunningWith(vpnhost.SourceEnrolled); e != nil {
 			return c.profileResult(c.client.RefreshThrough(e))
+		}
+		if node, ok := strings.CutPrefix(r.Server, "vless:"); ok && node != "" {
+			return c.profileResult(c.client.RefreshFrom(node))
 		}
 		return c.profileResult(c.client.Refresh())
 	}))
@@ -483,13 +492,20 @@ func wrap[T any](key string, list []T, err error) (any, error) {
 	return map[string]any{key: list}, nil
 }
 
-// profileResult emits profile.changed with a new client state.
+// profileResult emits profile.changed with a new client state, and gives
+// a VPN running the enrolled profile the device's profile as it is now
+// (servers may have come or gone: vpnhost.UpdateProfile).
 func (c *Core) profileResult(stateJSON string, err error) (any, error) {
 	if err != nil {
 		return nil, err
 	}
 	st := json.RawMessage(stateJSON)
 	c.d.Emit("profile.changed", map[string]any{"state": st})
+	if c.vpn.RunningWith(vpnhost.SourceEnrolled) != nil {
+		if p, err := c.client.EngineProfile(); err == nil {
+			c.vpn.UpdateProfile(p)
+		}
+	}
 	return st, nil
 }
 

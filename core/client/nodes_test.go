@@ -135,8 +135,10 @@ func (h *cluster2) enrolled(i int) *Client {
 	if _, err := c.AcceptInvite(h.link(i, 1-i)); err != nil {
 		h.t.Fatal(err)
 	}
-	if got := h.count(i, "enroll"); got != 1 {
-		h.t.Fatalf("enrollment tunnels to node %d: %d", i, got)
+	// Two enrollment tunnels: the check of the link's nodes before
+	// enrolling (each node once), then the enrollment.
+	if got, other := h.count(i, "enroll"), h.count(1-i, "enroll"); got != 2 || other != 1 {
+		h.t.Fatalf("enrollment tunnels to node %d: %d, to the other: %d", i, got, other)
 	}
 	return c
 }
@@ -227,7 +229,7 @@ func TestTwoNodesEnrolledThroughSecond(t *testing.T) {
 		t.Fatalf("device tunnels: %v %v", h.nodes[0].Tunnels(), h.nodes[1].Tunnels())
 	}
 	// Through the running tunnel: addressed to the engine's node.
-	if out, err := c.refresh(context.Background(), h.running(c, 1), false, time.Second*5); err != nil ||
+	if out, err := c.refresh(context.Background(), h.running(c, 1), false, time.Second*5, ""); err != nil ||
 		decodeState(t, out).Status.State != clientapi.StateActive {
 		t.Fatalf("refresh through the running tunnel: %v %s", err, out)
 	}
@@ -243,7 +245,7 @@ func TestTwoNodesEnrolledThroughSecond(t *testing.T) {
 		t.Fatalf("paused state: %s", out)
 	}
 	// The link monitor's probe sees lost access, not "no link".
-	if out, err = c.refresh(context.Background(), failingTunnel(h.ids[1]), false, 5*time.Second); err != nil ||
+	if out, err = c.refresh(context.Background(), failingTunnel(h.ids[1]), false, 5*time.Second, ""); err != nil ||
 		decodeState(t, out).Status.State != clientapi.StatePaused {
 		t.Fatalf("probe while paused: %v %s", err, out)
 	}
@@ -284,13 +286,13 @@ func TestTwoNodesNextNode(t *testing.T) {
 	// works); a refresh asks the other node through a temporary tunnel.
 	setLastNode(t, c, h.ids[0])
 	via := h.running(c, 0)
-	if _, err := c.refresh(context.Background(), via, false, 5*time.Second); !NodeAnswered(err) {
+	if _, err := c.refresh(context.Background(), via, false, 5*time.Second, ""); !NodeAnswered(err) {
 		t.Fatalf("probe through the node without the enrollment: %v", err)
 	}
 	if h.count(1, "device") != 3 {
 		t.Fatal("the probe asked another node")
 	}
-	if out, err := c.refresh(context.Background(), via, true, 5*time.Second); err != nil || decodeState(t, out).Status.State != clientapi.StateActive {
+	if out, err := c.refresh(context.Background(), via, true, 5*time.Second, ""); err != nil || decodeState(t, out).Status.State != clientapi.StateActive {
 		t.Fatalf("refresh through the node without the enrollment: %v %s", err, out)
 	}
 	if h.count(1, "device") != 4 {
@@ -323,7 +325,8 @@ func TestTwoNodesEnrollmentNodeDown(t *testing.T) {
 		t.Fatalf("refresh with the enrollment node down: %v", err)
 	}
 	// The status was asked of both through the enrollment user.
-	if h.count(1, "down") != 2 || h.count(0, "device") != 1 || h.count(0, "enroll") != 1 {
+	// (Node 0's first enrollment tunnel was the check before enrolling.)
+	if h.count(1, "down") != 2 || h.count(0, "device") != 1 || h.count(0, "enroll") != 2 {
 		t.Fatalf("tunnels %v %v", h.nodes[0].Tunnels(), h.nodes[1].Tunnels())
 	}
 	// Both down: no answer at all.
@@ -354,16 +357,16 @@ func TestTwoNodesStatusDisagree(t *testing.T) {
 		t.Fatal(err)
 	}
 	setLastNode(t, c, h.ids[0])
-	_, err := c.refresh(context.Background(), failingTunnel(h.ids[0]), false, 5*time.Second)
+	_, err := c.refresh(context.Background(), failingTunnel(h.ids[0]), false, 5*time.Second, "")
 	if err == nil || NodeAnswered(err) || !strings.Contains(err.Error(), "access is active") {
 		t.Fatalf("probe with access active on both: %v", err)
 	}
 	h.pause(1) // only node 1 has the pause
-	out, err := c.refresh(context.Background(), failingTunnel(h.ids[0]), false, 5*time.Second)
+	out, err := c.refresh(context.Background(), failingTunnel(h.ids[0]), false, 5*time.Second, "")
 	if err != nil || decodeState(t, out).Status.State != clientapi.StatePaused {
 		t.Fatalf("probe with node 1 paused: %v %s", err, out)
 	}
-	if h.count(0, "enroll") != 3 || h.count(1, "enroll") != 3 {
+	if h.count(0, "enroll") != 4 || h.count(1, "enroll") != 4 {
 		t.Fatalf("tunnels %v %v", h.nodes[0].Tunnels(), h.nodes[1].Tunnels())
 	}
 }
@@ -379,7 +382,8 @@ func TestTwoNodesEnroll(t *testing.T) {
 	if err != nil || decodeState(t, out).Status.State != clientapi.StateActive {
 		t.Fatalf("accept with node 0 down: %v %s", err, out)
 	}
-	if h.count(0, "down") != 1 || h.count(1, "enroll") != 1 || stateOf(t, c).LastNode != h.ids[1] {
+	// Node 0 fails the check before enrolling and is not asked again.
+	if h.count(0, "down") != 1 || h.count(1, "enroll") != 2 || stateOf(t, c).LastNode != h.ids[1] {
 		t.Fatalf("tunnels %v %v", h.nodes[0].Tunnels(), h.nodes[1].Tunnels())
 	}
 	h.nodes[0].SetDown(false)
@@ -394,7 +398,8 @@ func TestTwoNodesEnroll(t *testing.T) {
 	if _, err := h.client().AcceptInvite(h.link(1, 0)); err == nil || !strings.Contains(err.Error(), clientapi.CodeInviteUsed) {
 		t.Fatalf("second app: %v", err)
 	}
-	if h.count(0, "enroll") != enroll0 {
+	// One tunnel to node 0: the check before enrolling, not an enrollment.
+	if h.count(0, "enroll") != enroll0+1 {
 		t.Fatal("a refusal was taken to the next node")
 	}
 	// A wrong token: invite_invalid from the first node is final too.
@@ -403,7 +408,7 @@ func TestTwoNodesEnroll(t *testing.T) {
 	if _, err := other.AcceptInvite(h.link(1, 0)); err == nil || !strings.Contains(err.Error(), clientapi.CodeInviteInvalid) {
 		t.Fatalf("wrong token: %v", err)
 	}
-	if h.count(0, "enroll") != enroll0 {
+	if h.count(0, "enroll") != enroll0+2 {
 		t.Fatal("invite_invalid was taken to the next node")
 	}
 	// Both down: the error says none answered.
@@ -480,5 +485,75 @@ func TestNodeErrorsOneNode(t *testing.T) {
 	err := fmt.Errorf("x: %w", nodeErrors{{"0123456789abcdef", inner}})
 	if err.Error() != "x: client api: unauthorized: request not authorized" || !errors.Is(err, inner) {
 		t.Fatalf("%v", err)
+	}
+}
+
+// A node of the link that drops packets (a dial through its tunnel hangs)
+// costs the check before enrolling, not a whole call's timeout: the
+// enrollment goes to the next node at once.
+func TestEnrollSkipsSilentNode(t *testing.T) {
+	h := newCluster2(t)
+	c := h.client()
+	silent := h.addr(0)
+	c.SetTunnel(func(pj string) (func(ctx context.Context, network, addr string) (net.Conn, error), func(), error) {
+		p, err := profile.Parse([]byte(pj))
+		if err != nil {
+			return nil, nil, err
+		}
+		if p.Servers[0].VLESS.Address == silent {
+			return func(ctx context.Context, _, _ string) (net.Conn, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}, func() {}, nil
+		}
+		return h.net.Tunnel(pj)
+	})
+	old := enrollProbeTimeout
+	enrollProbeTimeout = 300 * time.Millisecond
+	defer func() { enrollProbeTimeout = old }()
+	start := time.Now()
+	out, err := c.AcceptInvite(h.link(0, 1))
+	if err != nil || decodeState(t, out).Status.State != clientapi.StateActive || stateOf(t, c).LastNode != h.ids[1] {
+		t.Fatalf("accept with a silent first node: %v %s", err, out)
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("enrollment took %s", d)
+	}
+}
+
+// The pinned server is kept in the state file; refreshes keep it; a
+// refresh can ask a given node first (the node the Apple extension runs).
+func TestPinnedAndRefreshFrom(t *testing.T) {
+	h := newCluster2(t)
+	c := h.enrolled(1)
+	if p, err := c.Pinned(); err != nil || p != "" {
+		t.Fatalf("pin after enrolling: %q %v", p, err)
+	}
+	pin := "vless:" + h.ids[0]
+	if err := c.SetPinned(pin); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := c.RefreshFrom(h.ids[0]); err != nil || decodeState(t, out).Status.State != clientapi.StateActive {
+		t.Fatalf("refresh from node 0: %v %s", err, out)
+	}
+	// Node 0 was asked first (these M2 agents do not share the
+	// enrollment, so it refused and node 1 served).
+	if s := stateOf(t, c); h.count(0, "device") != 1 || s.NodeID != h.ids[1] || s.Pinned != pin {
+		t.Fatalf("after refresh from node 0: tunnels %v, node %s, pin %q", h.nodes[0].Tunnels(), s.NodeID, s.Pinned)
+	}
+	if _, err := c.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := c.Pinned(); p != pin {
+		t.Fatalf("pin after refresh: %q", p)
+	}
+	if err := c.SetPinned(""); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := c.Pinned(); p != "" {
+		t.Fatalf("automatic again: %q", p)
+	}
+	if err := h.client().SetPinned(pin); !errors.Is(err, ErrNotEnrolled) {
+		t.Fatalf("pin without enrollment: %v", err)
 	}
 }
