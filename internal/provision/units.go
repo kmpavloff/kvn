@@ -53,7 +53,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=/usr/local/lib/kvn/kvn-agent run
+ExecStart=/usr/local/lib/kvn/kvn-agent run --peer-api 127.0.0.1:7073 --peer-proxy 127.0.0.1:7074
 Restart=always
 RestartSec=3
 NoNewPrivileges=yes

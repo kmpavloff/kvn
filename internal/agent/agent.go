@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -44,10 +45,23 @@ type Options struct {
 	// routes the service name to them (empty: not routed).
 	ClientAPIAddr string
 	EnrollAPIAddr string
-	AgentVersion  string
-	PollInterval  time.Duration    // default 10s
-	Now           func() time.Time // default time.Now
-	Log           *slog.Logger
+	// PeerAPIAddr is the loopback peer listener the xray config routes the
+	// peer user to; PeerProxyAddr the loopback HTTP proxy inbound of xray
+	// the agent reaches its neighbours through (empty: none).
+	PeerAPIAddr   string
+	PeerProxyAddr string
+	// PeerTransport carries calls to neighbours (requests for
+	// http://<node-id>.peer.kvn.invalid/...); nil: no exchange with
+	// neighbours. kvn-agent uses an HTTP client through PeerProxyAddr.
+	PeerTransport http.RoundTripper
+	// PeerInterval and PeerJitter schedule the rounds with each neighbour
+	// (default 30s and 5s).
+	PeerInterval time.Duration
+	PeerJitter   time.Duration
+	AgentVersion string
+	PollInterval time.Duration    // default 10s
+	Now          func() time.Time // default time.Now
+	Log          *slog.Logger
 	// RestartMinInterval rate-limits xray restarts (default 5s).
 	RestartMinInterval time.Duration
 	// APIReadyTimeout bounds the wait for xray's API after a restart (default 15s).
@@ -64,6 +78,7 @@ type Agent struct {
 	applyMu sync.Mutex // serializes Apply (device limit check + apply)
 
 	cs clientState // client API (client.go)
+	ps peerState   // node-to-node exchange (peer.go)
 
 	mu            sync.Mutex // serializes poll/reconcile and guards the fields below
 	meter         *meter
@@ -99,6 +114,12 @@ func New(opt Options) (*Agent, error) {
 	if opt.APIReadyTimeout == 0 {
 		opt.APIReadyTimeout = 15 * time.Second
 	}
+	if opt.PeerInterval == 0 {
+		opt.PeerInterval = 30 * time.Second
+		if opt.PeerJitter == 0 {
+			opt.PeerJitter = 5 * time.Second
+		}
+	}
 	id, err := LoadIdentity(opt.Store)
 	if err != nil {
 		return nil, err
@@ -109,6 +130,7 @@ func New(opt Options) (*Agent, error) {
 		rep:   state.NewReplica(id.RootKey),
 		usage: state.NewUsageSet(),
 		kick:  make(chan struct{}, 1),
+		ps:    newPeerState(),
 
 		lastActive: map[string]time.Time{},
 	}
@@ -159,6 +181,12 @@ func (a *Agent) Run(ctx context.Context) error {
 	a.mu.Lock()
 	a.reconcile(ctx)
 	a.mu.Unlock()
+	if a.opt.PeerTransport != nil {
+		pctx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { a.runPeers(pctx); close(done) }()
+		defer func() { stop(); <-done }()
+	}
 	t := time.NewTicker(a.opt.PollInterval)
 	defer t.Stop()
 	for {
@@ -172,6 +200,11 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.Tick(ctx)
 		case <-a.kick:
 			a.reconcileNow(ctx)
+			// Records from the admin go to the neighbours now, after the
+			// reconcile (a new neighbour's outbound may need a restart).
+			if a.ps.fanout.Swap(false) {
+				a.kickPeers()
+			}
 		}
 	}
 }
@@ -228,8 +261,8 @@ func (a *Agent) poll(ctx context.Context) error {
 	nodeID := a.id.NodeID()
 	touched := map[state.UsageKey]bool{}
 	for email, d := range deltas {
-		// The enrollment user is no device: nothing to account.
-		if !model.ValidID(email) || email == model.EnrollmentUserID {
+		// The enrollment and peer users are no devices: nothing to account.
+		if !model.ValidID(email) || email == model.EnrollmentUserID || email == model.PeerUserID {
 			continue
 		}
 		a.lastActive[email] = now
@@ -270,7 +303,15 @@ func (a *Agent) desired() (xray.ServerConfig, map[string]policy.Decision) {
 		a.opt.Log.Debug("undecodable record", "err", e)
 	}
 	decisions := policy.Evaluate(view, a.usage, a.opt.Now())
-	cfg := xray.ServerConfig{APIAddr: a.opt.XrayAPIAddr, ClientAPIAddr: a.opt.ClientAPIAddr, EnrollAPIAddr: a.opt.EnrollAPIAddr}
+	cfg := xray.ServerConfig{APIAddr: a.opt.XrayAPIAddr, ClientAPIAddr: a.opt.ClientAPIAddr, EnrollAPIAddr: a.opt.EnrollAPIAddr,
+		PeerAPIAddr: a.opt.PeerAPIAddr, PeerProxyAddr: a.opt.PeerProxyAddr}
+	// The neighbours' outbounds, from their signed node records, with the
+	// peer user's credential.
+	for _, id := range neighbourIDs(view, a.id.NodeID()) {
+		n := view.Nodes[id].VLESS
+		cfg.Peers = append(cfg.Peers, xray.Peer{NodeID: id, Address: view.Nodes[id].Address, Port: n.Port, SNI: n.SNI,
+			PublicKey: n.PublicKey, ShortID: n.ShortIDs[0], Fingerprint: n.Fingerprint, UUID: view.Peering.VLESSUUID})
+	}
 	self := view.Nodes[a.id.NodeID()]
 	if self == nil || self.VLESS == nil {
 		return cfg, decisions
@@ -295,6 +336,10 @@ func (a *Agent) desired() (xray.ServerConfig, map[string]policy.Decision) {
 	// routing, see xray.Render).
 	if c := view.Cluster; c != nil && c.Enrollment != nil {
 		in.Users = append(in.Users, xray.User{Email: model.EnrollmentUserID, UUID: c.Enrollment.VLESSUUID})
+	}
+	// The peer user reaches only the peer listener (docs/M3.md, 3.2).
+	if p := view.Peering; p != nil {
+		in.Users = append(in.Users, xray.User{Email: model.PeerUserID, UUID: p.VLESSUUID})
 	}
 	cfg.Inbound = in
 	return cfg, decisions
@@ -533,9 +578,11 @@ func (a *Agent) writeConfig(data []byte) error {
 // ErrDeviceLimit rejects a new device beyond the client's device limit.
 var ErrDeviceLimit = errors.New("device limit reached or client unknown")
 
-// Apply verifies and applies signed records, persists them and triggers a
-// reconcile. A record that fails signature verification, payload
-// validation or the device limit is rejected; the others are applied.
+// Apply verifies and applies signed records from the admin, persists them,
+// triggers a reconcile and then a round with every neighbour. A record
+// that fails signature verification, payload validation or the device
+// limit is rejected; the others are applied (records from neighbours:
+// ApplyFromPeer).
 // Records of an admin the batch revokes are dropped, and the reconcile
 // removes them from xray, cutting their connections like any loss of
 // access.
@@ -595,6 +642,7 @@ func (a *Agent) Apply(recs []state.Record) agentapi.ApplyResponse {
 		resp.Rejected = append(resp.Rejected, agentapi.Rejection{Error: "persist: " + err.Error()})
 	}
 	if resp.Applied > 0 {
+		a.ps.fanout.Store(true)
 		a.trigger()
 	}
 	return resp
@@ -636,7 +684,7 @@ func (a *Agent) Info() (agentapi.Info, error) {
 		RootKey:          pub.RootKey,
 		AgentVersion:     a.opt.AgentVersion,
 		XrayVersion:      xv,
-		Features:         []string{agentapi.FeatureReenroll},
+		Features:         []string{agentapi.FeatureReenroll, agentapi.FeaturePeers},
 	}, nil
 }
 

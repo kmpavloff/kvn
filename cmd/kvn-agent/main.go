@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -24,6 +25,7 @@ import (
 
 	"kvn/internal/agent"
 	"kvn/internal/agentapi"
+	"kvn/internal/peerapi"
 	"kvn/internal/store"
 	"kvn/internal/version"
 	"kvn/internal/xray"
@@ -31,10 +33,12 @@ import (
 
 const defaultData = "/var/lib/kvn"
 
-// Default client API listeners (next to the admin API on 7070).
+// Default client API and peer listeners (next to the admin API on 7070).
 const (
 	DefaultClientAPIAddr = "127.0.0.1:7071"
 	DefaultEnrollAPIAddr = "127.0.0.1:7072"
+	DefaultPeerAPIAddr   = "127.0.0.1:7073"
+	DefaultPeerProxyAddr = "127.0.0.1:7074"
 )
 
 func main() {
@@ -190,6 +194,8 @@ func cmdRun(args []string) error {
 	listen := fs.String("listen", agentapi.DefaultAddr, "admin API listen address (loopback only)")
 	clientListen := fs.String("client-api", DefaultClientAPIAddr, "client API listener for devices (loopback only; reached through xray)")
 	enrollListen := fs.String("enroll-api", DefaultEnrollAPIAddr, "client API listener for the enrollment user (loopback only; reached through xray)")
+	peerListen := fs.String("peer-api", DefaultPeerAPIAddr, "listener for neighbour nodes (loopback only; reached through xray as the peer user)")
+	peerProxy := fs.String("peer-proxy", DefaultPeerProxyAddr, "xray HTTP proxy inbound the agent reaches its neighbours through (loopback only; empty: no exchange with neighbours)")
 	xrayBin := fs.String("xray-bin", "/usr/local/lib/kvn/xray", "xray binary")
 	xrayConfig := fs.String("xray-config", "/etc/kvn/xray.json", "xray config file written by the agent")
 	xrayAPI := fs.String("xray-api", "127.0.0.1:10085", "xray API address (loopback)")
@@ -205,9 +211,23 @@ func cmdRun(args []string) error {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 
-	for _, addr := range []string{*listen, *clientListen, *enrollListen} {
+	for _, addr := range []string{*listen, *clientListen, *enrollListen, *peerListen} {
 		if err := requireLoopback(addr); err != nil {
 			return err
+		}
+	}
+	var peerTransport http.RoundTripper
+	if *peerProxy != "" {
+		if err := requireLoopback(*peerProxy); err != nil {
+			return err
+		}
+		// One connection per call: a round is two calls every 30 s, and a
+		// broken neighbour link must not leave a stale connection behind.
+		peerTransport = &http.Transport{
+			Proxy:                 http.ProxyURL(&url.URL{Scheme: "http", Host: *peerProxy}),
+			DisableKeepAlives:     true,
+			DisableCompression:    true,
+			ResponseHeaderTimeout: peerapi.CallTimeout,
 		}
 	}
 	if err := requireLoopback(*xrayAPI); err != nil {
@@ -251,6 +271,9 @@ func cmdRun(args []string) error {
 		XrayAPIAddr:    *xrayAPI,
 		ClientAPIAddr:  *clientListen,
 		EnrollAPIAddr:  *enrollListen,
+		PeerAPIAddr:    *peerListen,
+		PeerProxyAddr:  *peerProxy,
+		PeerTransport:  peerTransport,
 		AgentVersion:   version.Version,
 		PollInterval:   *poll,
 		Log:            log,
@@ -262,8 +285,9 @@ func cmdRun(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// The admin API, and the two client API listeners (separate muxes
-	// without admin methods; xray picks the listener by VLESS user).
+	// The admin API, the two client API listeners and the peer listener
+	// (separate muxes without admin methods; xray picks the listener by
+	// VLESS user).
 	servers := []struct {
 		name, addr string
 		srv        *http.Server
@@ -276,6 +300,7 @@ func cmdRun(args []string) error {
 		}},
 		{"client api", *clientListen, agent.NewClientServer(a.ClientHandler())},
 		{"enroll api", *enrollListen, agent.NewClientServer(a.EnrollHandler())},
+		{"peer api", *peerListen, agent.NewPeerServer(a.PeerHandler())},
 	}
 	for _, s := range servers {
 		ln, err := net.Listen("tcp", s.addr)
@@ -290,7 +315,8 @@ func cmdRun(args []string) error {
 		}()
 	}
 	log.Info("kvn-agent started", "version", version.Version, "node", a.Identity().NodeID(),
-		"listen", *listen, "client_api", *clientListen, "enroll_api", *enrollListen)
+		"listen", *listen, "client_api", *clientListen, "enroll_api", *enrollListen,
+		"peer_api", *peerListen, "peer_proxy", *peerProxy)
 	err = a.Run(ctx)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

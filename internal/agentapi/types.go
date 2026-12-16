@@ -34,6 +34,10 @@ type Info struct {
 // invite, replacing the earlier installation (docs/M2.md, 3.3).
 const FeatureReenroll = "reenroll"
 
+// FeaturePeers: the agent exchanges records with its neighbours
+// (docs/M3.md, 3).
+const FeaturePeers = "peers"
+
 // Has reports whether the agent announces feature f.
 func (i *Info) Has(f string) bool {
 	for _, x := range i.Features {
@@ -58,7 +62,27 @@ type Health struct {
 	XrayUsers   int       `json:"xray_users"`
 	LastPoll    time.Time `json:"last_poll,omitzero"`
 	LastError   string    `json:"last_error,omitempty"`
+	// Peers is the node's exchange with each neighbour (absent from older
+	// agents and while the cluster has no peering record).
+	Peers []PeerStatus `json:"peers,omitempty"`
 	Info
+}
+
+// PeerStatus is a node's view of its exchange with one neighbour: rounds
+// it ran itself.
+type PeerStatus struct {
+	NodeID string `json:"node_id"`
+	Name   string `json:"name"`
+	// LastSync is the end of the last successful round (zero: none since
+	// the agent started).
+	LastSync time.Time `json:"last_sync,omitzero"`
+	// InSync: the last round succeeded and left both nodes with the same
+	// records (nothing rejected or left over either way).
+	InSync bool `json:"in_sync"`
+	// Error is why the last round failed ("" if it succeeded); it starts
+	// with the neighbour's error code when the neighbour answered, e.g.
+	// "wrong_cluster: ..." for a neighbour on another root key.
+	Error string `json:"error,omitempty"`
 }
 
 // ApplyRequest carries signed records to apply.

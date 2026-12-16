@@ -235,6 +235,11 @@ func TestRenderClientAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := m.Routing.Rules
+	// The peer user is blocked even without a peer listener.
+	if r[0].OutboundTag != "block" || len(r[0].User) != 1 || r[0].User[0] != "kvn.peer" || len(r[0].Domain) != 0 {
+		t.Fatalf("rules: %+v", r)
+	}
+	r = r[1:]
 	if len(r) != 5 ||
 		r[0].OutboundTag != TagEnrollAPI || r[0].User[0] != "kvn.enroll" || r[0].Domain[0] != "full:api.kvn.invalid" ||
 		r[1].OutboundTag != "block" || r[1].User[0] != "kvn.enroll" || len(r[1].Domain) != 0 || len(r[1].IP) != 0 ||
@@ -257,5 +262,112 @@ func TestRenderClientAPI(t *testing.T) {
 	}
 	if got[TagClientAPI] != "127.0.0.1:7071/7071" || got[TagEnrollAPI] != "127.0.0.1:7072/7072" {
 		t.Fatalf("client API outbounds: %v", got)
+	}
+}
+
+// The peer rules come first: the peer-out proxy reaches exactly its
+// neighbours' service names, each through that neighbour's outbound, and
+// the peer user reaches only the peer listener.
+func TestRenderPeers(t *testing.T) {
+	cfg := testConfig(t, "127.0.0.1:10085", 443)
+	cfg.ClientAPIAddr, cfg.EnrollAPIAddr = "127.0.0.1:7071", "127.0.0.1:7072"
+	cfg.PeerAPIAddr, cfg.PeerProxyAddr = "127.0.0.1:7073", "127.0.0.1:7074"
+	cfg.Peers = []Peer{
+		{NodeID: "bbbbbbbbbbbbbbbb", Address: "198.51.100.2", Port: 8443, SNI: "b.example", PublicKey: "pkb", ShortID: "02", UUID: "33333333-3333-4333-8333-333333333333"},
+		{NodeID: "aaaaaaaaaaaaaaaa", Address: "198.51.100.1", Port: 443, SNI: "a.example", PublicKey: "pka", ShortID: "01", Fingerprint: "firefox", UUID: "33333333-3333-4333-8333-333333333333"},
+	}
+	b, err := Render(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m struct {
+		Inbounds []struct {
+			Tag, Listen, Protocol string
+			Port                  int
+		}
+		Outbounds []struct {
+			Tag, Protocol string
+			Settings      struct {
+				Redirect string
+				Vnext    []struct {
+					Address string
+					Port    int
+					Users   []struct{ ID, Flow string }
+				}
+			}
+			StreamSettings struct {
+				Security        string
+				RealitySettings struct{ ServerName, Fingerprint, PublicKey, ShortID string }
+			}
+		}
+		Routing struct {
+			Rules []struct {
+				InboundTag  []string
+				User        []string
+				Domain      []string
+				Network     string
+				OutboundTag string
+			}
+		}
+	}
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	var proxy bool
+	for _, in := range m.Inbounds {
+		if in.Tag == TagPeerOut {
+			proxy = in.Listen == "127.0.0.1" && in.Port == 7074 && in.Protocol == "http"
+		}
+	}
+	if !proxy {
+		t.Fatalf("peer-out inbound: %+v", m.Inbounds)
+	}
+	r := m.Routing.Rules
+	want := []struct{ in, user, domain, out string }{
+		{TagPeerOut, "", "full:aaaaaaaaaaaaaaaa.peer.kvn.invalid", "peer-aaaaaaaaaaaaaaaa"},
+		{TagPeerOut, "", "full:bbbbbbbbbbbbbbbb.peer.kvn.invalid", "peer-bbbbbbbbbbbbbbbb"},
+		{TagPeerOut, "", "", "block"},
+		{"", "kvn.peer", "domain:peer.kvn.invalid", TagPeerAPI},
+		{"", "kvn.peer", "", "block"},
+		{"", "kvn.enroll", "full:api.kvn.invalid", TagEnrollAPI},
+	}
+	for i, w := range want {
+		g := r[i]
+		in, user, domain := strings.Join(g.InboundTag, ","), strings.Join(g.User, ","), strings.Join(g.Domain, ",")
+		if in != w.in || user != w.user || domain != w.domain || g.OutboundTag != w.out {
+			t.Fatalf("rule %d: %+v, want %+v", i, g, w)
+		}
+	}
+	if r[3].Network != "tcp" {
+		t.Fatalf("peer listener rule: %+v", r[3])
+	}
+	outs := map[string]int{}
+	for i, o := range m.Outbounds {
+		outs[o.Tag] = i
+	}
+	if m.Outbounds[outs[TagPeerAPI]].Settings.Redirect != "127.0.0.1:7073" {
+		t.Fatalf("peer API outbound: %+v", m.Outbounds[outs[TagPeerAPI]])
+	}
+	a := m.Outbounds[outs["peer-aaaaaaaaaaaaaaaa"]]
+	if a.Protocol != "vless" || len(a.Settings.Vnext) != 1 || a.Settings.Vnext[0].Address != "198.51.100.1" ||
+		a.Settings.Vnext[0].Port != 443 || a.Settings.Vnext[0].Users[0].ID != "33333333-3333-4333-8333-333333333333" ||
+		a.Settings.Vnext[0].Users[0].Flow != "xtls-rprx-vision" || a.StreamSettings.Security != "reality" ||
+		a.StreamSettings.RealitySettings != (struct{ ServerName, Fingerprint, PublicKey, ShortID string }{"a.example", "firefox", "pka", "01"}) {
+		t.Fatalf("outbound a: %+v", a)
+	}
+	if fp := m.Outbounds[outs["peer-bbbbbbbbbbbbbbbb"]].StreamSettings.RealitySettings.Fingerprint; fp != "chrome" {
+		t.Fatalf("default fingerprint %q", fp)
+	}
+	if m.Outbounds[0].Tag != "direct" {
+		t.Fatal("direct must stay the default outbound")
+	}
+
+	// Neighbours are static: a change is a restart. The peer user's
+	// credential is a user like the others.
+	s1, _ := StaticPart(cfg)
+	cfg.Peers = cfg.Peers[:1]
+	s2, _ := StaticPart(cfg)
+	if string(s1) == string(s2) {
+		t.Fatal("neighbours must be part of the static config")
 	}
 }

@@ -77,7 +77,7 @@ interface EventListener { OnEvent(eventJSON string) }
 
 ## 2. Ответ и ошибки
 
-`Call` всегда возвращает JSON-объект ровно с одним из полей `result` и `error`; необязательный `log` — строки хода и предупреждений синхронного вызова (например, `"delivered to 1 of 1 servers"`, `"warning: vps1: ..."`):
+`Call` всегда возвращает JSON-объект ровно с одним из полей `result` и `error`; необязательный `log` — строки хода и предупреждений синхронного вызова (например, `"delivered to 1 of 2 servers"`, `"  vps2: not reached; it gets the change from the other servers"`, `"warning: vps1: ..."`):
 
 ```json
 {"result": {"id": "c-1a2b3c4d5e6f", "name": "alice", "status": "active"}, "log": ["delivered to 1 of 1 servers"]}
@@ -326,7 +326,7 @@ interface EventListener { OnEvent(eventJSON string) }
 
 ### `server.status`
 
-`{"name": "vps1"}` (`name` необязательно — все) → `{"servers": [{"name": "vps1", "problem": "", "error": "", "health": {...}}]}`. `problem` — пусто, `unreachable` или `agent_error` (с `error`). `health`: `node_id`, `agent_version`, `xray_version`, `xray_running`, `xray_users`, `cpu_percent`, `load1`, `mem_used`, `mem_total`, `disk_used`, `disk_total`, `uptime_sec`, `last_poll`, `last_error`, `cluster_id`. Подключается к серверам (до 30 с на сервер).
+`{"name": "vps1"}` (`name` необязательно — все) → `{"servers": [{"name": "vps1", "problem": "", "error": "", "health": {...}}]}`. `problem` — пусто, `unreachable` или `agent_error` (с `error`). `health`: `node_id`, `agent_version`, `xray_version`, `xray_running`, `xray_users`, `cpu_percent`, `load1`, `mem_used`, `mem_total`, `disk_used`, `disk_total`, `uptime_sec`, `last_poll`, `last_error`, `cluster_id`, `features` (например, `["reenroll", "peers"]`) и `peers` — обмен записями этого сервера с каждым соседом (`docs/M3.md`, п. 3.6): `[{"node_id", "name", "last_sync", "in_sync", "error"}]`; `last_sync` — конец последнего удачного раунда (RFC 3339, нет поля — не было с запуска агента), `in_sync` — последний раунд удался и записи у обоих совпали, `error` — почему не удался последний раунд (`unreachable: ...`, `wrong_cluster: ...` — сосед на другом корневом ключе, `unauthorized: ...` — например, расходятся часы). `peers` нет у агентов M2 и пока у кластера нет записи `peering`. Подключается к серверам (до 30 с на сервер).
 
 ### `server.remove`
 

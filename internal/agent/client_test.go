@@ -241,25 +241,28 @@ func TestNonceBudgetPerKey(t *testing.T) {
 	c := newNonceCache(3, 5)
 	now := time.Now()
 	req := func() *clientapi.Request { return clientapi.NewRequest(clientapi.MethodStatus, "", "", "d-1", now) }
+	add := func(key string, r *clientapi.Request, now time.Time) nonceResult {
+		return c.add(key, r.Nonce, r.Time, now)
+	}
 	r := req()
-	if c.add("a", r, now) != nonceOK || c.add("a", r, now) != nonceReplay {
+	if add("a", r, now) != nonceOK || add("a", r, now) != nonceReplay {
 		t.Fatal("replay")
 	}
-	c.add("a", req(), now)
-	c.add("a", req(), now)
-	if c.add("a", req(), now) != nonceFull {
+	add("a", req(), now)
+	add("a", req(), now)
+	if add("a", req(), now) != nonceFull {
 		t.Fatal("per-key budget")
 	}
-	if c.add("b", req(), now) != nonceOK || c.add("b", req(), now) != nonceOK {
+	if add("b", req(), now) != nonceOK || add("b", req(), now) != nonceOK {
 		t.Fatal("another key hit by the first one's budget")
 	}
 	// The global bound (memory) holds too.
-	if c.add("c", req(), now) != nonceFull {
+	if add("c", req(), now) != nonceFull {
 		t.Fatal("global bound")
 	}
 	// Entries leave with the window.
 	later := now.Add(clientapi.MaxClockSkew + 2*time.Second)
-	if c.add("a", clientapi.NewRequest(clientapi.MethodStatus, "", "", "d-1", later), later) != nonceOK || c.total != 1 || len(c.m) != 1 {
+	if add("a", clientapi.NewRequest(clientapi.MethodStatus, "", "", "d-1", later), later) != nonceOK || c.total != 1 || len(c.m) != 1 {
 		t.Fatalf("expired entries kept: total %d keys %d", c.total, len(c.m))
 	}
 }

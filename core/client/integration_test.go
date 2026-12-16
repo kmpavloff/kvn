@@ -234,6 +234,7 @@ func TestIntegrationInvite(t *testing.T) {
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Skip("docker not found")
 	}
+	itSleepGuard(t)
 	cliBin, agentDir := itBuild(t)
 	v := itStartVPS(t)
 	password := itRandHex(16)

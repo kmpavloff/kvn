@@ -11,7 +11,11 @@ import (
 type View struct {
 	ClusterName string
 	// Cluster is the cluster settings record (nil before the first one).
-	Cluster  *Cluster
+	Cluster *Cluster
+	// Peering is the node-to-node credential (nil: none yet; nodes do not
+	// exchange records). Only the record whose ID is the cluster ID counts
+	// when the source knows its cluster ID.
+	Peering  *Peering
 	Nodes    map[string]*Node
 	Policies map[string]*Policy
 	Clients  map[string]*Client
@@ -49,9 +53,16 @@ func NewView(src Source) (*View, []error) {
 			}
 		}
 	}
+	clusterID := ""
+	if c, ok := src.(interface{ ClusterID() string }); ok {
+		clusterID = c.ClusterID()
+	}
 	var errs []error
-	for _, kind := range []string{KindCluster, KindNode, KindPolicy, KindClient, KindDevice} {
+	for _, kind := range []string{KindCluster, KindNode, KindPolicy, KindClient, KindDevice, KindPeering} {
 		for _, rec := range src.List(kind) {
+			if kind == KindPeering && clusterID != "" && rec.ID != clusterID {
+				continue
+			}
 			e, err := Decode(rec)
 			if err != nil {
 				errs = append(errs, err)
@@ -69,6 +80,8 @@ func NewView(src Source) (*View, []error) {
 				v.Clients[rec.ID] = x
 			case *Device:
 				v.Devices[rec.ID] = x
+			case *Peering:
+				v.Peering = x
 			}
 		}
 	}

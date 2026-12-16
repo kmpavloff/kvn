@@ -44,6 +44,26 @@ func itBlockVLESS(t *testing.T, v *itVPS, block bool) {
 `, v.vlessPort), "docker", "exec", "-i", v.container, "nft", "-f", "-")
 }
 
+// itSleepGuard reports, when the test fails, that this machine slept
+// while it ran: the Docker VM's clock lags after a sleep, so the nodes
+// refuse the app's signed requests as stale ("request time is off") and
+// open connections break; such a failure says nothing about the code.
+// Go's monotonic clock does not advance during a macOS sleep, the wall
+// clock does.
+func itSleepGuard(t *testing.T) {
+	start := time.Now()
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		now := time.Now()
+		if slept := now.Round(0).Sub(start.Round(0)) - now.Sub(start); slept > 30*time.Second {
+			t.Logf("NOTE: this machine slept for about %s during the test (wall clock ran ahead of the monotonic clock); "+
+				"the Docker VM's clock lags after a sleep, so this failure is most likely not the code's", slept.Round(time.Second))
+		}
+	})
+}
+
 // itProfileWith is the engine profile with the server of node first.
 func itProfileWith(t *testing.T, profileJSON, node string) string {
 	t.Helper()
@@ -66,8 +86,20 @@ func TestIntegrationInviteTwoNodes(t *testing.T) {
 	if _, err := exec.LookPath("docker"); err != nil {
 		t.Skip("docker not found")
 	}
+	itSleepGuard(t)
 	cliBin, agentDir := itBuild(t)
 	vps := []*itVPS{itStartVPS(t), itStartVPS(t)}
+	// On failure, the agents' journals (registered after the containers,
+	// so it runs before they are removed).
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		for _, v := range vps {
+			out, _ := itSh("", "docker", "exec", v.container, "journalctl", "-u", "kvn-agent", "-u", "kvn-xray", "--no-pager", "-o", "short-precise")
+			t.Logf("%s journal:\n%s", v.container, out)
+		}
+	})
 	home := t.TempDir()
 	kvn := func(stdin string, args ...string) string {
 		t.Helper()

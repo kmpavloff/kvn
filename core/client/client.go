@@ -547,25 +547,24 @@ func (c *Client) statusFallback(ctx context.Context, s *stored, key ed25519.Priv
 	if err != nil {
 		return "", fmt.Errorf("client: device tunnel failed (%v) and no enrollment user to ask why: %w", cause, err)
 	}
-	var first error // why no node answered
+	// Why no node answered: every node's error, so the telling one (for
+	// example "request time is off" from the node that knows the device)
+	// is not hidden behind the refusal of a node that does not.
+	var why nodeErrors
 	active := false
 	for i, id := range nodeIDs {
 		req := clientapi.NewRequest(clientapi.MethodStatus, s.clusterID(), id, s.DeviceID, c.now())
 		req.Sign(key)
 		var st clientapi.StatusResponse
 		if err := c.call(ctx, single(ep, i), clientapi.PathStatus, req, &st, timeout); err != nil {
-			if first == nil {
-				first = fmt.Errorf("client: device tunnel failed (%v); status through the enrollment user failed too: %w", cause, err)
-			}
+			why = append(why, nodeError{id, err})
 			if ctx.Err() != nil {
 				break
 			}
 			continue
 		}
 		if st.DeviceID != s.DeviceID {
-			if first == nil {
-				first = errors.New("client: status for another device")
-			}
+			why = append(why, nodeError{id, errors.New("client: status for another device")})
 			continue
 		}
 		if st.Status.State == clientapi.StateActive {
@@ -579,7 +578,7 @@ func (c *Client) statusFallback(ctx context.Context, s *stored, key ed25519.Priv
 		return s.stateJSON(cause.Error())
 	}
 	if !active {
-		return "", first
+		return "", fmt.Errorf("client: device tunnel failed (%v); status through the enrollment user failed too: %w", cause, why)
 	}
 	s.Status, s.UpdatedAt = clientapi.Status{State: clientapi.StateActive}, c.now().UTC()
 	if err := c.saveLocked(s); err != nil {
@@ -587,6 +586,36 @@ func (c *Client) statusFallback(ctx context.Context, s *stored, key ed25519.Priv
 	}
 	// Access is on but the tunnel failed: a real connection problem.
 	return "", fmt.Errorf("client: device tunnel failed although access is active: %w", cause)
+}
+
+// nodeError is one node's failure.
+type nodeError struct {
+	node string
+	err  error
+}
+
+// nodeErrors are the failures of several nodes, in the order asked. With
+// one node the message is that node's error alone; errors.As and
+// errors.Is see every node's error.
+type nodeErrors []nodeError
+
+func (e nodeErrors) Error() string {
+	if len(e) == 1 {
+		return e[0].err.Error()
+	}
+	parts := make([]string, len(e))
+	for i, x := range e {
+		parts[i] = "node " + x.node + ": " + x.err.Error()
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (e nodeErrors) Unwrap() []error {
+	out := make([]error, len(e))
+	for i, x := range e {
+		out[i] = x.err
+	}
+	return out
 }
 
 // State returns the stored state (JSON) without contacting a node.

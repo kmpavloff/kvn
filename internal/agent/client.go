@@ -233,7 +233,7 @@ func (a *Agent) enroll(req *clientapi.Request) (any, *apiErr) {
 	if !req.Fresh(now) {
 		return reject(errf(http.StatusUnauthorized, clientapi.CodeUnauthorized, "request time is off; check the device clock"), "stale request")
 	}
-	switch a.cs.nonces.add(req.DeviceID+"/enroll", req, now) {
+	switch a.cs.nonces.add(req.DeviceID+"/enroll", req.Nonce, req.Time, now) {
 	case nonceReplay:
 		return reject(errUnauthorized, "replayed request")
 	case nonceFull:
@@ -326,7 +326,7 @@ func (a *Agent) authenticate(req *clientapi.Request) (reset bool, _ *apiErr) {
 	if !req.Fresh(now) {
 		return false, errf(http.StatusUnauthorized, clientapi.CodeUnauthorized, "request time is off; check the device clock")
 	}
-	switch a.cs.nonces.add(req.DeviceID+"/"+hex.EncodeToString(key), req, now) {
+	switch a.cs.nonces.add(req.DeviceID+"/"+hex.EncodeToString(key), req.Nonce, req.Time, now) {
 	case nonceReplay:
 		return false, errUnauthorized
 	case nonceFull:
@@ -504,11 +504,12 @@ func (c *nonceCache) prune(key string, now time.Time) {
 	}
 }
 
-// add records the request's nonce under key. CheckShape guarantees the
-// nonce length.
-func (c *nonceCache) add(key string, req *clientapi.Request, now time.Time) nonceResult {
+// add records a request's nonce under key; reqTime is the request's signed
+// time (Unix ms). The caller has checked the nonce length (16 bytes, both
+// for client and peer requests) and that the time is fresh.
+func (c *nonceCache) add(key string, nonce []byte, reqTime int64, now time.Time) nonceResult {
 	var n [clientapi.NonceSize]byte
-	copy(n[:], req.Nonce)
+	copy(n[:], nonce)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, seen := c.m[key][n]; seen {
@@ -532,7 +533,7 @@ func (c *nonceCache) add(key string, req *clientapi.Request, now time.Time) nonc
 	if c.m[key] == nil {
 		c.m[key] = map[[clientapi.NonceSize]byte]time.Time{}
 	}
-	c.m[key][n] = time.UnixMilli(req.Time).Add(clientapi.MaxClockSkew + time.Second)
+	c.m[key][n] = time.UnixMilli(reqTime).Add(clientapi.MaxClockSkew + time.Second)
 	c.total++
 	return nonceOK
 }

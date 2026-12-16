@@ -31,6 +31,9 @@ func (a *Agent) Handler() http.Handler {
 		h := readHealth()
 		h.Info = info
 		h.XrayRunning, h.XrayUsers, h.LastPoll, h.LastError = a.runtimeStatus()
+		if ps := a.PeerStatus(); len(ps) > 0 {
+			h.Peers = ps
+		}
 		writeJSON(w, h)
 	})
 	mux.HandleFunc("POST /v1/records", func(w http.ResponseWriter, r *http.Request) {

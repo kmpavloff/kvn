@@ -11,6 +11,7 @@ import (
 
 	"kvn/internal/clientapi"
 	"kvn/internal/model"
+	"kvn/internal/peerapi"
 	"kvn/internal/vless"
 )
 
@@ -36,13 +37,41 @@ type ServerConfig struct {
 	// listeners for devices and for the enrollment user (empty: none).
 	ClientAPIAddr string
 	EnrollAPIAddr string
+	// PeerAPIAddr is the agent's loopback peer listener: the peer user
+	// reaches it, and only it, by a neighbour service name (empty: the
+	// peer user is blocked entirely).
+	PeerAPIAddr string
+	// PeerProxyAddr is the loopback HTTP proxy inbound the agent calls its
+	// neighbours through (empty: none). Each neighbour's service name leads
+	// to that neighbour's outbound; nothing else is reachable through it.
+	PeerProxyAddr string
+	// Peers are the neighbours' outbounds (static: a change restarts xray).
+	Peers []Peer
 }
 
-// Outbound tags of the client API.
+// Peer is one neighbour as the peer-out proxy reaches it: VLESS + Reality
+// with the peer user's credential and the neighbour's public parameters.
+type Peer struct {
+	NodeID      string
+	Address     string
+	Port        int
+	SNI         string
+	PublicKey   string
+	ShortID     string
+	Fingerprint string
+	UUID        string
+}
+
+// Outbound and inbound tags of the client and peer APIs.
 const (
 	TagClientAPI = "client-api"
 	TagEnrollAPI = "client-api-enroll"
+	TagPeerAPI   = "peer-api"
+	TagPeerOut   = "peer-out"
 )
+
+// PeerOutboundTag is the tag of a neighbour's outbound.
+func PeerOutboundTag(nodeID string) string { return "peer-" + nodeID }
 
 type Inbound struct {
 	Port       int
@@ -100,6 +129,16 @@ func Render(c ServerConfig) ([]byte, error) {
 			},
 		})
 	}
+	if c.PeerProxyAddr != "" {
+		ap, _ := netip.ParseAddrPort(c.PeerProxyAddr)
+		inbounds = append(inbounds, map[string]any{
+			"tag":      TagPeerOut,
+			"listen":   ap.Addr().String(),
+			"port":     int(ap.Port()),
+			"protocol": "http",
+			"settings": map[string]any{},
+		})
+	}
 	outbounds := []any{
 		// Resolve domains on the node (sockopt: freedom's own
 		// "settings.domainStrategy" is deprecated in xray 26). With
@@ -117,10 +156,15 @@ func Render(c ServerConfig) ([]byte, error) {
 			}}},
 		map[string]any{"tag": "block", "protocol": "blackhole"},
 	}
-	rules := clientAPIRules(c)
-	for _, x := range []struct{ tag, addr string }{{TagClientAPI, c.ClientAPIAddr}, {TagEnrollAPI, c.EnrollAPIAddr}} {
+	rules := append(peerRules(c), clientAPIRules(c)...)
+	for _, x := range []struct{ tag, addr string }{{TagClientAPI, c.ClientAPIAddr}, {TagEnrollAPI, c.EnrollAPIAddr}, {TagPeerAPI, c.PeerAPIAddr}} {
 		if x.addr != "" {
 			outbounds = append(outbounds, clientAPIOutbound(x.tag, x.addr))
+		}
+	}
+	if c.PeerProxyAddr != "" {
+		for _, p := range sortedPeers(c.Peers) {
+			outbounds = append(outbounds, peerOutbound(p))
 		}
 	}
 	rules = append(rules,
@@ -177,6 +221,61 @@ func clientAPIRules(c ServerConfig) []any {
 		rules = append(rules, map[string]any{"domain": service, "network": "tcp", "outboundTag": TagClientAPI})
 	}
 	return rules
+}
+
+// peerRules route the node-to-node channel (docs/M3.md, 3.2). They come
+// first, before the client API rules:
+//
+//  1. the peer-out proxy to a neighbour's service name -> that neighbour's
+//     outbound (one rule per neighbour);
+//  2. the peer-out proxy, anything else -> block;
+//  3. the peer user (from a neighbour, on the VPN inbound) to a name under
+//     the peer domain -> the peer listener;
+//  4. the peer user, anything else -> block (no Internet, no client API,
+//     nothing else on the node).
+func peerRules(c ServerConfig) []any {
+	var rules []any
+	if c.PeerProxyAddr != "" {
+		for _, p := range sortedPeers(c.Peers) {
+			rules = append(rules, map[string]any{"inboundTag": []string{TagPeerOut},
+				"domain": []string{"full:" + peerapi.Host(p.NodeID)}, "outboundTag": PeerOutboundTag(p.NodeID)})
+		}
+		rules = append(rules, map[string]any{"inboundTag": []string{TagPeerOut}, "outboundTag": "block"})
+	}
+	user := []string{model.PeerUserID}
+	if c.PeerAPIAddr != "" {
+		rules = append(rules, map[string]any{"user": user, "domain": []string{"domain:" + peerapi.Domain},
+			"network": "tcp", "outboundTag": TagPeerAPI})
+	}
+	return append(rules, map[string]any{"user": user, "outboundTag": "block"})
+}
+
+func sortedPeers(ps []Peer) []Peer {
+	out := append([]Peer(nil), ps...)
+	sort.Slice(out, func(i, j int) bool { return out[i].NodeID < out[j].NodeID })
+	return out
+}
+
+// peerOutbound dials a neighbour like a client does.
+func peerOutbound(p Peer) map[string]any {
+	fp := p.Fingerprint
+	if fp == "" {
+		fp = "chrome"
+	}
+	return map[string]any{
+		"tag":      PeerOutboundTag(p.NodeID),
+		"protocol": "vless",
+		"settings": map[string]any{"vnext": []any{map[string]any{
+			"address": p.Address, "port": p.Port,
+			"users": []any{map[string]any{"id": p.UUID, "encryption": "none", "flow": vless.Flow}},
+		}}},
+		"streamSettings": map[string]any{
+			"network": "tcp", "security": "reality",
+			"realitySettings": map[string]any{
+				"serverName": p.SNI, "fingerprint": fp, "publicKey": p.PublicKey, "shortId": p.ShortID,
+			},
+		},
+	}
 }
 
 // clientAPIOutbound sends every connection to one loopback listener.

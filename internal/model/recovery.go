@@ -28,7 +28,9 @@ func Admins(rep *state.Replica) []AdminInfo {
 // admin keys that lose access. Admin records are not carried over (the new
 // root grants anew), tombstones neither (nothing older can come back in the
 // new cluster), and the cluster settings record moves to the new cluster
-// ID.
+// ID. The peering record is not carried over either: the owner of the lost
+// root knew its credential, so the new home issues a new one on its first
+// network command (docs/M3.md, 7.6).
 func Reroot(recs []state.Record, oldClusterID, newClusterID string) (carry []state.Record, dropped []string) {
 	for _, r := range recs {
 		switch {
@@ -37,7 +39,7 @@ func Reroot(recs []state.Record, oldClusterID, newClusterID string) (carry []sta
 				dropped = append(dropped, r.ID)
 			}
 			continue
-		case r.Deleted:
+		case r.Deleted, r.Kind == KindPeering:
 			continue
 		case r.Kind == KindCluster && r.ID != oldClusterID:
 			continue

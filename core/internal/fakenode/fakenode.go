@@ -405,7 +405,8 @@ func (n *Node) Tunnel(profileJSON string) (func(ctx context.Context, network, ad
 		return func(context.Context, string, string) (net.Conn, error) {
 			return nil, errors.New("connection refused")
 		}, func() {}, nil
-	case a == nil || !ok:
+	case a == nil || !ok || email == model.PeerUserID:
+		// The peer user reaches only the peer listener (not faked here).
 		n.tunnels["refused"]++
 		return func(context.Context, string, string) (net.Conn, error) {
 			return nil, errors.New("connection closed by server (unknown VLESS user)")

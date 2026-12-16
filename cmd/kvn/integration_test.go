@@ -208,6 +208,12 @@ type vps struct {
 // removed at cleanup unless KVN_IT_KEEP=1 (the build cache is kept).
 func startVPS(t *testing.T, buildArgs ...string) *vps {
 	t.Helper()
+	return startVPSOn(t, "", buildArgs...)
+}
+
+// startVPSOn is startVPS on a Docker network ("": the default bridge).
+func startVPSOn(t *testing.T, network string, buildArgs ...string) *vps {
+	t.Helper()
 	id := randHex(4)
 	image := "kvn-it-vps:" + id
 	container := "kvn-it-" + id
@@ -235,6 +241,9 @@ func startVPS(t *testing.T, buildArgs ...string) *vps {
 		"--privileged", "--cgroupns=private", "--tmpfs", "/run", "--tmpfs", "/run/lock",
 		"-p", fmt.Sprintf("127.0.0.1:%d:22", v.sshPort),
 		"-p", fmt.Sprintf("127.0.0.1:%d:%d", v.vlessPort, v.vlessPort)}
+	if network != "" {
+		runArgs = append(runArgs, "--network", network)
+	}
 	for _, h := range githubHosts {
 		runArgs = append(runArgs, "--add-host", h+":127.0.0.1")
 	}

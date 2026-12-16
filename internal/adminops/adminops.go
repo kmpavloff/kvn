@@ -260,11 +260,52 @@ func (a *Admin) open(ctx context.Context, online bool) (*cluster, error) {
 		}
 		c.sessions = append(c.sessions, s)
 	}
+	if len(c.sessions) > 0 {
+		c.ensurePeering(ctx)
+	}
 	if err := a.Home.SaveReplica(rep); err != nil {
 		c.Close()
 		return nil, err
 	}
 	return c, nil
+}
+
+// ensurePeering creates the peering record (the node-to-node credential,
+// docs/M3.md 3.2) after the sync if the cluster has none, and delivers it
+// to the connected servers. Failures are warnings: the record is saved
+// locally and the next command's sync delivers it.
+func (c *cluster) ensurePeering(ctx context.Context) {
+	recs, err := c.newPeering()
+	if err != nil {
+		c.logf("warning: peering credentials: %v", err)
+		return
+	}
+	for _, rec := range recs {
+		for _, s := range c.sessions {
+			resp, err := s.API.Apply(ctx, agentapi.ApplyRequest{Records: []state.Record{rec}})
+			if err != nil {
+				c.logf("warning: %s: %v", s.Server.Name, err)
+				continue
+			}
+			for _, r := range resp.Rejected {
+				c.logf("warning: %s rejected %s/%s: %s", s.Server.Name, r.Kind, r.ID, r.Error)
+			}
+		}
+	}
+}
+
+// newPeering signs and applies locally a peering record if the replica has
+// none (live or not decodable by this version: a record stored at all
+// counts), or returns nothing.
+func (c *cluster) newPeering() ([]state.Record, error) {
+	if rec, ok := c.rep.Get(model.KindPeering, c.rep.ClusterID()); ok && !rec.Deleted {
+		return nil, nil
+	}
+	rec, err := c.sign(model.KindPeering, c.rep.ClusterID(), model.Peering{VLESSUUID: model.NewUUID()}, false)
+	if err != nil {
+		return nil, err
+	}
+	return []state.Record{rec}, nil
 }
 
 func (c *cluster) logf(format string, a ...any) { logf(c.ctx, format, a...) }
@@ -330,12 +371,14 @@ func (c *cluster) commit(ctx context.Context, recs ...state.Record) error {
 	}
 	delivered := 0
 	var rejected []string
+	reached := map[string]bool{}
 	for _, s := range c.sessions {
 		resp, err := s.API.Apply(ctx, agentapi.ApplyRequest{Records: recs})
 		if err != nil {
 			c.logf("warning: %s: %v", s.Server.Name, err)
 			continue
 		}
+		reached[s.Server.Name] = true
 		for _, r := range resp.Rejected {
 			rejected = append(rejected, fmt.Sprintf("%s: %s/%s: %s", s.Server.Name, r.Kind, r.ID, r.Error))
 		}
@@ -344,6 +387,14 @@ func (c *cluster) commit(ctx context.Context, recs ...state.Record) error {
 		}
 	}
 	c.logf("delivered to %d of %d servers", delivered, len(c.servers))
+	if delivered > 0 {
+		// The servers exchange records with each other (docs/M3.md, 3.6).
+		for _, srv := range c.servers {
+			if !reached[srv.Name] {
+				c.logf("  %s: not reached; it gets the change from the other servers", srv.Name)
+			}
+		}
+	}
 	if len(rejected) > 0 {
 		return errorf(CodeRejected, "rejected: %s", strings.Join(rejected, "; "))
 	}

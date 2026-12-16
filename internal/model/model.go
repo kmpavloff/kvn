@@ -24,6 +24,10 @@ const (
 	KindPolicy  = "policy"
 	KindClient  = "client"
 	KindDevice  = "device"
+	// KindPeering holds the credentials nodes use to reach each other
+	// (docs/M3.md, 3.2). Its ID is the cluster ID. It never goes into an
+	// app's profile.
+	KindPeering = "peering"
 )
 
 // Cluster carries cluster-wide settings. There is at most one, with
@@ -46,6 +50,19 @@ type Enrollment struct {
 // EnrollmentUserID is the xray user (email) of the enrollment user on
 // every node. It is reserved: no device may have this ID.
 const EnrollmentUserID = "kvn.enroll"
+
+// Peering is the payload of the peering record: the VLESS credential of
+// the node-to-node user (PeerUserID). Every node accepts it on its VPN
+// inbound and routes it only to its peer listener; every node dials its
+// neighbours with it.
+type Peering struct {
+	VLESSUUID string `json:"vless_uuid"`
+}
+
+// PeerUserID is the xray user (email) of the node-to-node user on every
+// node. It is reserved: no device may have this ID, and its traffic is not
+// accounted.
+const PeerUserID = "kvn.peer"
 
 // Node statuses.
 const (
@@ -244,6 +261,13 @@ func (d *Device) Validate() error {
 	return nil
 }
 
+func (p *Peering) Validate() error {
+	if !uuidRe.MatchString(p.VLESSUUID) {
+		return errors.New("peering: bad vless uuid")
+	}
+	return nil
+}
+
 func (c *Cluster) Validate() error {
 	if e := c.Enrollment; e != nil && !uuidRe.MatchString(e.VLESSUUID) {
 		return errors.New("cluster: bad enrollment vless uuid")
@@ -252,7 +276,7 @@ func (c *Cluster) Validate() error {
 }
 
 // Decode unmarshals and validates the payload of a live record. It returns
-// one of *Cluster, *Node, *Policy, *Client, *Device; for unknown kinds
+// one of *Cluster, *Node, *Policy, *Client, *Device, *Peering; for unknown kinds
 // (including state.KindAdmin) it returns nil, nil.
 func Decode(rec state.Record) (any, error) {
 	if !ValidID(rec.ID) {
@@ -261,8 +285,8 @@ func Decode(rec state.Record) (any, error) {
 	if rec.Deleted {
 		return nil, nil
 	}
-	if rec.Kind == KindDevice && rec.ID == EnrollmentUserID {
-		return nil, fmt.Errorf("%s: id %q is reserved for the enrollment user", rec.Kind, rec.ID)
+	if rec.Kind == KindDevice && (rec.ID == EnrollmentUserID || rec.ID == PeerUserID) {
+		return nil, fmt.Errorf("%s: id %q is reserved for a service user", rec.Kind, rec.ID)
 	}
 	var v interface{ validate(id string) error }
 	switch rec.Kind {
@@ -276,6 +300,8 @@ func Decode(rec state.Record) (any, error) {
 		v = &clientV{}
 	case KindDevice:
 		v = &deviceV{}
+	case KindPeering:
+		v = &peeringV{}
 	default:
 		return nil, nil
 	}
@@ -296,6 +322,8 @@ func Decode(rec state.Record) (any, error) {
 		return &x.Client, nil
 	case *deviceV:
 		return &x.Device, nil
+	case *peeringV:
+		return &x.Peering, nil
 	}
 	panic("unreachable")
 }
@@ -305,12 +333,14 @@ type nodeV struct{ Node }
 type policyV struct{ Policy }
 type clientV struct{ Client }
 type deviceV struct{ Device }
+type peeringV struct{ Peering }
 
 func (x *clusterV) validate(string) error { return x.Cluster.Validate() }
 func (x *nodeV) validate(id string) error { return x.Node.Validate(id) }
 func (x *policyV) validate(string) error  { return x.Policy.Validate() }
 func (x *clientV) validate(string) error  { return x.Client.Validate() }
 func (x *deviceV) validate(string) error  { return x.Device.Validate() }
+func (x *peeringV) validate(string) error { return x.Peering.Validate() }
 
 // Period returns the usage period key ("YYYY-MM", UTC) for t.
 func Period(t time.Time) string { return t.UTC().Format("2006-01") }

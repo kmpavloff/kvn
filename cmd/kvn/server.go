@@ -15,6 +15,7 @@ import (
 	"golang.org/x/term"
 
 	"kvn/internal/adminops"
+	"kvn/internal/agentapi"
 	"kvn/internal/model"
 	"kvn/internal/provision"
 )
@@ -222,6 +223,9 @@ func cmdServerStatus(ctx context.Context, e *env, args []string) error {
 		if h.LastError != "" {
 			fmt.Fprintf(e.out, "  last error: %s\n", h.LastError)
 		}
+		for _, p := range h.Peers {
+			fmt.Fprintf(e.out, "  sync with %s (node %s): %s\n", p.Name, p.NodeID, peerSyncText(p, time.Now()))
+		}
 	}
 	if failed > 0 {
 		return fmt.Errorf("%d server(s) unhealthy", failed)
@@ -244,6 +248,38 @@ func cmdServerRemove(ctx context.Context, e *env, args []string) error {
 	}
 	e.logf("server %s removed", pos[0])
 	return nil
+}
+
+// peerSyncText describes a node's exchange with one neighbour.
+func peerSyncText(p agentapi.PeerStatus, now time.Time) string {
+	last := "no successful round yet"
+	if !p.LastSync.IsZero() {
+		last = "last round " + ago(now.Sub(p.LastSync))
+	}
+	switch {
+	case p.Error != "":
+		return "failing (" + p.Error + "); " + last
+	case p.LastSync.IsZero():
+		return "waiting for the first round"
+	case p.InSync:
+		return "in sync, " + last
+	default:
+		return "not in sync yet, " + last
+	}
+}
+
+// ago renders a duration as "40s ago", "12m ago", "3h ago".
+func ago(d time.Duration) string {
+	switch {
+	case d < 0:
+		return "just now"
+	case d < time.Minute:
+		return fmt.Sprintf("%ds ago", int(d/time.Second))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d/time.Minute))
+	default:
+		return fmt.Sprintf("%dh ago", int(d/time.Hour))
+	}
 }
 
 func bytesHuman(n uint64) string {

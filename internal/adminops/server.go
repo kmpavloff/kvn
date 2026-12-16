@@ -154,6 +154,10 @@ func (a *Admin) ServerAdd(ctx context.Context, req ServerAddRequest) (*ServerAdd
 				return nil, err
 			}
 		}
+		// The node-to-node credential too (docs/M3.md, 3.2).
+		if _, err := c.newPeering(); err != nil {
+			return nil, err
+		}
 		if err := a.Home.SaveReplica(c.rep); err != nil {
 			return nil, err
 		}

@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -445,5 +446,39 @@ func TestStateWithoutLastNode(t *testing.T) {
 	c2.mu.Unlock()
 	if got := firstServer(t, c2); got != "vless:"+h.ids[0] {
 		t.Fatalf("engine starts with %s", got)
+	}
+}
+
+// No node gives the status: every node's reason is reported, so the one
+// that tells (the clock of this device is off, from the node that knows
+// the device) is not hidden behind the refusal of the node that does
+// not know it, which is asked first.
+func TestTwoNodesStatusErrorsReported(t *testing.T) {
+	h := newCluster2(t)
+	c := h.enrolled(1)
+	setLastNode(t, c, h.ids[0])
+	h.pause()
+	c.now = func() time.Time { return time.Now().Add(10 * time.Minute) }
+	_, err := c.Refresh()
+	if err == nil || NodeAnswered(err) {
+		t.Fatalf("refresh with the clock off: %v", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "node "+h.ids[0]+": client api: unauthorized: request not authorized") ||
+		!strings.Contains(msg, "node "+h.ids[1]+": client api: unauthorized: request time is off") {
+		t.Fatalf("error does not name both nodes' reasons: %v", err)
+	}
+	var apiErr *clientapi.Error
+	if !errors.As(err, &apiErr) || apiErr.Code != clientapi.CodeUnauthorized {
+		t.Fatalf("errors.As: %v", err)
+	}
+}
+
+// With one node the message is that node's error, as with M2.
+func TestNodeErrorsOneNode(t *testing.T) {
+	inner := &clientapi.Error{Code: clientapi.CodeUnauthorized, Message: "request not authorized"}
+	err := fmt.Errorf("x: %w", nodeErrors{{"0123456789abcdef", inner}})
+	if err.Error() != "x: client api: unauthorized: request not authorized" || !errors.Is(err, inner) {
+		t.Fatalf("%v", err)
 	}
 }

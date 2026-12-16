@@ -29,6 +29,8 @@ func TestReroot(t *testing.T) {
 	sign(rootPriv, KindCluster, "stale", []byte(`{"name":"x"}`), false)
 	sign(adminPriv, KindClient, "c-1", []byte(`{"name":"a","status":"active"}`), false)
 	sign(rootPriv, KindDevice, "d-1", []byte(`{}`), true)
+	// The peering credential is not carried over: the new home issues one.
+	sign(rootPriv, KindPeering, old, []byte(`{"vless_uuid":"11111111-1111-4111-8111-111111111111"}`), false)
 
 	if got := Admins(rep); len(got) != 3 || !got[0].Root || got[0].ID != old {
 		t.Fatalf("admins = %+v", got)
