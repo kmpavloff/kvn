@@ -252,14 +252,14 @@ func peerErrorText(err error) string {
 
 // PeerRound runs one round with a neighbour: sync, apply, push. inSync
 // reports that both nodes hold the same records afterwards (nothing was
-// rejected or left for the next round either way). Node reports travel in
-// the same messages to a neighbour that announced them. Run calls it on
-// its schedule; tests call it directly.
+// rejected or left for the next round either way). Node reports and
+// enrollment observations travel in the same messages to a neighbour that
+// announced them. Run calls it on its schedule; tests call it directly.
 func (a *Agent) PeerRound(ctx context.Context, nodeID string) (inSync bool, err error) {
 	if a.opt.PeerTransport == nil {
 		return false, errors.New("no transport to neighbours")
 	}
-	reports := a.reportsEnabled()
+	reports, obs := a.reportsEnabled(), a.obsEnabled()
 	req := peerapi.SyncRequest{Features: a.peerFeat, Digest: a.rep.Digest(), Introduce: a.introduction()}
 	if reports {
 		a.ownReport()
@@ -267,27 +267,37 @@ func (a *Agent) PeerRound(ctx context.Context, nodeID string) (inSync bool, err 
 			req.ReportDigest = a.reportDigest()
 		}
 	}
+	if obs && a.neighbourHas(nodeID, peerapi.FeatureEnrollObs) {
+		req.ObsDigest = a.obsDigest()
+	}
 	var sr peerapi.SyncResponse
 	if err := a.peerCall(ctx, nodeID, peerapi.MethodSync, peerapi.PathSync, req, &sr); err != nil {
 		return false, err
 	}
 	a.setNeighbourFeatures(nodeID, sr.Features)
 	got := a.ApplyFromPeer(sr.Missing)
-	var gotReports int
-	var rejReports []peerapi.Rejection
+	var gotReports, gotObs int
+	var rejReports, rejObs []peerapi.Rejection
 	var pushReports []state.NodeReport
-	var moreReports bool
+	var pushObs []state.EnrollObs
+	var moreReports, moreObs bool
 	if reports && peerapi.HasFeature(sr.Features, peerapi.FeatureReports) {
 		// After the records: a report of a node this round introduced
 		// verifies now.
 		gotReports, rejReports = a.AcceptReports(sr.Reports)
 		pushReports, moreReports = a.missingReports(sr.ReportDigest)
 	}
+	if obs && peerapi.HasFeature(sr.Features, peerapi.FeatureEnrollObs) {
+		// After the records too: the device record and the author's node
+		// record of an observation may come in this round.
+		gotObs, rejObs = a.AcceptObs(sr.Obs)
+		pushObs, moreObs = a.missingObs(sr.ObsDigest)
+	}
 	push, more := fitRecords(a.rep.Missing(sr.Digest))
 	var pr peerapi.PushResponse
-	if len(push) > 0 || len(pushReports) > 0 {
+	if len(push) > 0 || len(pushReports) > 0 || len(pushObs) > 0 {
 		if err := a.peerCall(ctx, nodeID, peerapi.MethodPush, peerapi.PathPush,
-			peerapi.PushRequest{Records: push, Reports: pushReports}, &pr); err != nil {
+			peerapi.PushRequest{Records: push, Reports: pushReports, Obs: pushObs}, &pr); err != nil {
 			return false, err
 		}
 	}
@@ -303,6 +313,10 @@ func (a *Agent) PeerRound(ctx context.Context, nodeID string) (inSync bool, err 
 		a.opt.Log.Debug("node reports exchanged with neighbour", "peer", name, "node", nodeID,
 			"received", gotReports, "sent", pr.ReportsApplied)
 	}
+	if gotObs > 0 || pr.ObsApplied > 0 {
+		a.opt.Log.Info("enrollment observations exchanged with neighbour", "peer", name, "node", nodeID,
+			"received", gotObs, "sent", pr.ObsApplied)
+	}
 	if n := len(got.Rejected) + len(pr.Rejected); n > 0 {
 		first := append(got.Rejected, pr.Rejected...)[0].Error
 		a.opt.Log.Debug("records not accepted in exchange with neighbour", "peer", name, "node", nodeID,
@@ -313,8 +327,13 @@ func (a *Agent) PeerRound(ctx context.Context, nodeID string) (inSync bool, err 
 		a.opt.Log.Debug("node reports not accepted in exchange with neighbour", "peer", name, "node", nodeID,
 			"rejected_here", len(rejReports), "rejected_there", len(pr.ReportsRejected), "first", first.ID+": "+first.Error)
 	}
+	if n := len(rejObs) + len(pr.ObsRejected); n > 0 {
+		first := append(rejObs, pr.ObsRejected...)[0]
+		a.opt.Log.Debug("enrollment observations not accepted in exchange with neighbour", "peer", name, "node", nodeID,
+			"rejected_here", len(rejObs), "rejected_there", len(pr.ObsRejected), "first", first.Error)
+	}
 	return len(got.Rejected) == 0 && len(pr.Rejected) == 0 && len(rejReports) == 0 && len(pr.ReportsRejected) == 0 &&
-		!sr.More && !more && !moreReports, nil
+		len(rejObs) == 0 && len(pr.ObsRejected) == 0 && !sr.More && !more && !moreReports && !moreObs, nil
 }
 
 // introduction is this node's own node record and its author's grant.
@@ -431,6 +450,7 @@ func (a *Agent) ApplyFromPeer(recs []state.Record) peerapi.PushResponse {
 		if err := a.opt.Store.ReplaceRecords(a.rep.Records(), nil); err != nil {
 			a.opt.Log.Error("persist records", "err", err)
 		}
+		a.pruneObs()
 		a.trigger()
 	}
 	return resp
@@ -552,6 +572,12 @@ func (a *Agent) peerSync(from string, body []byte) (any, *apiErr) {
 		resp.More = resp.More || moreReports
 		resp.ReportDigest = a.reportDigest()
 	}
+	if a.obsEnabled() && peerapi.HasFeature(req.Features, peerapi.FeatureEnrollObs) {
+		var moreObs bool
+		resp.Obs, moreObs = a.missingObs(req.ObsDigest)
+		resp.More = resp.More || moreObs
+		resp.ObsDigest = a.obsDigest()
+	}
 	return resp, nil
 }
 
@@ -560,9 +586,11 @@ func (a *Agent) peerPush(_ string, body []byte) (any, *apiErr) {
 	if err := peerapi.Decode(bytes.NewReader(body), &req); err != nil {
 		return nil, errf(http.StatusBadRequest, peerapi.CodeBadRequest, "malformed request")
 	}
-	// Records first: a report of a node whose record comes in the same
-	// push verifies then.
+	// Records first: a report or an observation of a node whose record
+	// comes in the same push verifies then, and an observation of a device
+	// whose record comes with it is kept.
 	resp := a.ApplyFromPeer(req.Records)
 	resp.ReportsApplied, resp.ReportsRejected = a.AcceptReports(req.Reports)
+	resp.ObsApplied, resp.ObsRejected = a.AcceptObs(req.Obs)
 	return resp, nil
 }

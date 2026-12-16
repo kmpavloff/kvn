@@ -124,7 +124,8 @@ func TestBackup(t *testing.T) {
 }
 
 // An M1 database (schema version 0, no enrollments table) is migrated in
-// place on open; its data stays.
+// place on open, through every schema up to the current one; its data
+// stays.
 func TestMigrateFromM1Schema(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "kvn.db")
 	db, err := sql.Open("sqlite", "file:"+path)
@@ -161,12 +162,12 @@ func TestMigrateFromM1Schema(t *testing.T) {
 	if err := s.AddEnrollment(e); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AddEnrollment(e); !errors.Is(err, ErrExists) {
-		t.Fatalf("second enrollment of a device: %v", err)
+	if err := s.AddReplacedKey("d-1", []byte("k0"), now); err != nil {
+		t.Fatal(err)
 	}
 	s.Close()
 
-	// Reopening is a no-op; enrollments persist.
+	// Reopening is a no-op; the M2 rows persist until converted.
 	s, err = Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -175,19 +176,30 @@ func TestMigrateFromM1Schema(t *testing.T) {
 	if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], e) {
 		t.Fatalf("enrollments: %+v %v", got, err)
 	}
-	// A reset device enrolls again (schema 2): the enrollment is replaced
-	// only if it is still the one the caller saw; the old key is kept.
-	next := Enrollment{DeviceID: "d-1", DeviceKey: []byte("k2"), TokenHash: []byte("h2"), EnrolledAt: now.Add(time.Second)}
-	if err := s.ReplaceEnrollment(Enrollment{DeviceID: "d-1", DeviceKey: []byte("k"), TokenHash: []byte("other")}, next, 3); !errors.Is(err, ErrExists) {
-		t.Fatalf("replace of a stale enrollment: %v", err)
-	}
-	if err := s.ReplaceEnrollment(e, next, 3); err != nil {
+	// Schema 4: the rows become observations in one transaction; the
+	// replaced keys stay.
+	o := state.EnrollObs{NodeID: "0123456789abcdef", DeviceID: "d-1", DeviceKey: []byte("k"), TokenHash: []byte("h"),
+		InviteExpires: 7, EnrolledAt: now.UnixMilli(), Sig: []byte("s")}
+	if err := s.ConvertEnrollments([]state.EnrollObs{o}); err != nil {
 		t.Fatal(err)
 	}
-	got, _ = s.LoadEnrollments()
-	rk, err := s.ReplacedKeys()
-	if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], next) || len(rk["d-1"]) != 1 || string(rk["d-1"][0]) != "k" {
-		t.Fatalf("after replace: %+v %q %v", got, rk, err)
+	if got, _ := s.LoadEnrollments(); len(got) != 0 {
+		t.Fatalf("converted rows left: %+v", got)
+	}
+	obs, err := s.LoadEnrollObs()
+	if err != nil || len(obs) != 1 || !reflect.DeepEqual(obs[0], o) {
+		t.Fatalf("observations: %+v %v", obs, err)
+	}
+	if rk, err := s.ReplacedKeys(); err != nil || len(rk["d-1"]) != 1 || string(rk["d-1"][0]) != "k0" {
+		t.Fatalf("replaced keys: %q %v", rk, err)
+	}
+	o2 := o
+	o2.EnrolledAt++
+	if err := s.SaveEnrollObs([]state.EnrollObs{o2}, []string{o.ID()}); err != nil {
+		t.Fatal(err)
+	}
+	if obs, _ := s.LoadEnrollObs(); len(obs) != 1 || obs[0].EnrolledAt != o2.EnrolledAt {
+		t.Fatalf("after save: %+v", obs)
 	}
 	// Node reports (schema 3): one per node, replaced, stored with the
 	// counters they brought in one transaction.

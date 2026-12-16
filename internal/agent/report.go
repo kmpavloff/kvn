@@ -169,7 +169,7 @@ func (a *Agent) ownReport() state.NodeReport {
 			XrayRunning: rt.xrayUp, XrayUsers: rt.users, LastPoll: rt.lastPoll, LastError: rt.lastErr},
 		AgentVersion: a.opt.AgentVersion,
 		XrayVersion:  rt.xrayVersion,
-		Features:     agentFeatures(),
+		Features:     a.agentFeatures(),
 		Peers:        a.PeerStatus(),
 	}
 	payload, err := json.Marshal(p)

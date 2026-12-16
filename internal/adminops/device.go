@@ -2,9 +2,13 @@ package adminops
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
+	"kvn/internal/admin"
 	"kvn/internal/agentapi"
 	"kvn/internal/invite"
 	"kvn/internal/model"
@@ -226,9 +230,11 @@ type DeviceInviteRequest struct {
 
 // DeviceInvite gives a device a new invite (the previous link stops
 // working). A device whose app has enrolled gets one only with Reset.
-// Every server must be reachable: enrollment is a node's observation, and
-// with Reset every node must drop the old credential and accept the new
-// enrollment.
+// The admin must be able to tell whether the device has enrolled: every
+// server answers, or a server that does not is covered by a reachable one
+// that exchanged enrollments with it lately (docs/M3.md, 3.6). With Reset
+// every agent must be able to move the device to a new installation (from
+// its info, or from its latest report if it is not reachable).
 func (a *Admin) DeviceInvite(ctx context.Context, req DeviceInviteRequest) (*InviteInfo, error) {
 	ttl := req.TTL
 	if ttl == 0 {
@@ -252,8 +258,9 @@ func (a *Admin) DeviceInvite(ctx context.Context, req DeviceInviteRequest) (*Inv
 	if len(inviteNodes(v)) == 0 {
 		return nil, errorf(CodeNoServers, "no servers with VLESS yet: add one with \"kvn server add\" first")
 	}
-	if len(c.sessions) < len(c.servers) {
-		return nil, errorf(CodeServerUnreachable, "not every server is reachable; cannot tell whether the device has enrolled")
+	unreached, err := c.enrollmentCoverage(ctx, v)
+	if err != nil {
+		return nil, err
 	}
 	at, enrolled := c.enrollments(ctx)[did]
 	if enrolled && !req.Reset {
@@ -268,6 +275,11 @@ func (a *Admin) DeviceInvite(ctx context.Context, req DeviceInviteRequest) (*Inv
 			}
 			if !info.Has(agentapi.FeatureReenroll) {
 				return nil, errorf(CodeAgentTooOld, "the agent on %s cannot move an enrolled device to a new installation; update it first (run \"kvn server add\" for it again)", s.Server.Name)
+			}
+		}
+		for name, p := range unreached {
+			if !slices.Contains(p.Features, agentapi.FeatureReenroll) {
+				return nil, errorf(CodeAgentTooOld, "the agent on %s cannot move an enrolled device to a new installation; update it first (run \"kvn server add\" for it again)", name)
 			}
 		}
 	}
@@ -312,10 +324,92 @@ func (a *Admin) DeviceInvite(ctx context.Context, req DeviceInviteRequest) (*Inv
 	return inv, nil
 }
 
+// enrollSyncWindow: a server the admin cannot reach still counts as known
+// for "device invite" if a reachable server exchanged with it at most this
+// long ago (docs/M3.md, 3.6).
+const enrollSyncWindow = 5 * time.Minute
+
+// enrollmentCoverage checks that the admin can tell whether a device has
+// enrolled (docs/M3.md, 3.6). Every server must answer, or be covered: a
+// reachable server that replicates enrollments (feature enroll_obs) ended
+// a round with it at most enrollSyncWindow ago (by its own clock), and the
+// unreached server's latest report, verified with its node key, shows it
+// replicates enrollments too (so its enrollments are in the reachable
+// server's status). It returns the latest report of each covered server,
+// by name.
+func (c *cluster) enrollmentCoverage(ctx context.Context, v *model.View) (map[string]agentapi.ReportPayload, error) {
+	reached := map[string]bool{}
+	for _, s := range c.sessions {
+		reached[s.Server.Name] = true
+	}
+	var missing []admin.Server
+	for _, srv := range c.servers {
+		if !reached[srv.Name] {
+			missing = append(missing, srv)
+		}
+	}
+	if len(missing) == 0 {
+		return nil, nil
+	}
+	if len(c.sessions) == 0 {
+		return nil, errorf(CodeServerUnreachable, "no server is reachable; cannot tell whether the device has enrolled")
+	}
+	// When each reachable server replicating enrollments last synced with
+	// each neighbour, and who.
+	type seen struct {
+		age time.Duration
+		via string
+	}
+	synced := map[string]seen{}
+	for _, s := range c.sessions {
+		info, err := s.API.Info(ctx)
+		if err != nil || !info.Has(agentapi.FeatureEnrollObs) {
+			continue
+		}
+		h, err := s.API.Health(ctx)
+		if err != nil {
+			continue
+		}
+		for _, p := range h.Peers {
+			if p.LastSync.IsZero() {
+				continue
+			}
+			age := h.Time.Sub(p.LastSync)
+			if cur, ok := synced[p.NodeID]; !ok || age < cur.age {
+				synced[p.NodeID] = seen{age, s.Server.Name}
+			}
+		}
+	}
+	reports := latestReports(ctx, v, c.sessions)
+	out := map[string]agentapi.ReportPayload{}
+	var why []string
+	for _, srv := range missing {
+		sy, ok := synced[srv.NodeID]
+		if !ok || sy.age > enrollSyncWindow {
+			why = append(why, fmt.Sprintf("%s is not reachable and no reachable server has exchanged enrollments with it in the last %d minutes",
+				srv.Name, int(enrollSyncWindow/time.Minute)))
+			continue
+		}
+		var p agentapi.ReportPayload
+		if r, ok := reports[srv.NodeID]; !ok || json.Unmarshal(r.r.Payload, &p) != nil || !slices.Contains(p.Features, agentapi.FeatureEnrollObs) {
+			why = append(why, fmt.Sprintf("%s is not reachable and its agent does not replicate enrollments (update it)", srv.Name))
+			continue
+		}
+		out[srv.Name] = p
+		c.logf("%s: not reachable; its enrollments are known from %s (exchanged %s ago)", srv.Name, sy.via, max(sy.age, 0).Round(time.Second))
+	}
+	if len(why) > 0 {
+		return nil, errorf(CodeServerUnreachable, "%s; cannot tell whether the device has enrolled", strings.Join(why, "; "))
+	}
+	return out, nil
+}
+
 // enrollments collects, from every connected server, when each device
-// enrolled (the earliest if several report it).
-func (c *cluster) enrollments(ctx context.Context) map[string]time.Time {
-	out := map[string]time.Time{}
+// enrolled (the earliest if several report it; with agents of M3.3 every
+// one reports the enrollments of every node it exchanges with). conflicts
+// are the devices whose invite some server saw used twice.
+func (c *cluster) enrollmentsAndConflicts(ctx context.Context) (map[string]time.Time, map[string]bool) {
+	out, conflicts := map[string]time.Time{}, map[string]bool{}
 	for _, s := range c.sessions {
 		st, err := s.API.Status(ctx)
 		if err != nil {
@@ -328,8 +422,16 @@ func (c *cluster) enrollments(ctx context.Context) map[string]time.Time {
 					out[id] = *d.EnrolledAt
 				}
 			}
+			if d.EnrollConflict {
+				conflicts[id] = true
+			}
 		}
 	}
+	return out, conflicts
+}
+
+func (c *cluster) enrollments(ctx context.Context) map[string]time.Time {
+	out, _ := c.enrollmentsAndConflicts(ctx)
 	return out
 }
 
@@ -406,6 +508,11 @@ type DeviceInfo struct {
 	// EnrolledAt: when the kvn app enrolled with the invite (earliest a
 	// reachable server saw it).
 	EnrolledAt *time.Time `json:"enrolled_at,omitempty"`
+	// EnrollConflict: the invite was used by two app installations (on
+	// servers that had not heard of each other yet; a sign of a leaked
+	// link): one of them has lost access. A reset ("device invite
+	// --reset") clears it.
+	EnrollConflict bool `json:"enroll_conflict,omitempty"`
 	// InviteExpiresAt: the device's invite (not yet enrolled devices).
 	InviteExpiresAt *time.Time `json:"invite_expires_at,omitempty"`
 	// Allowed, BlockReason: the access decision from the policy.
@@ -430,7 +537,7 @@ func (a *Admin) DeviceList(ctx context.Context, clientRef string) ([]DeviceInfo,
 		}
 	}
 	decisions := policy.Evaluate(v, c.usage(ctx), time.Now())
-	enrolled := c.enrollments(ctx)
+	enrolled, conflicts := c.enrollmentsAndConflicts(ctx)
 	out := []DeviceInfo{}
 	for _, id := range sortedKeys(v.Devices) {
 		d := v.Devices[id]
@@ -447,6 +554,7 @@ func (a *Admin) DeviceList(ctx context.Context, clientRef string) ([]DeviceInfo,
 		if at, ok := enrolled[id]; ok {
 			di.EnrolledAt = &at
 		}
+		di.EnrollConflict = conflicts[id]
 		if d.Invite != nil {
 			t := d.Invite.ExpiresAt
 			di.InviteExpiresAt = &t

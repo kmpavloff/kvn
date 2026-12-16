@@ -441,26 +441,7 @@ func (a *Admin) healthFromReports(ctx context.Context, list []admin.Server, out 
 		return
 	}
 	view, _ := model.NewView(rep)
-	type held struct {
-		r   state.NodeReport
-		via *Session
-	}
-	best := map[string]held{}
-	for _, s := range sessions {
-		resp, err := s.API.Reports(ctx)
-		if err != nil {
-			continue // an agent before M3.2
-		}
-		for _, r := range resp.Reports {
-			n := view.Nodes[r.NodeID]
-			if n == nil || r.NodeID == s.Server.NodeID || state.CheckReport(r, n.NodeKey) != nil {
-				continue
-			}
-			if b, ok := best[r.NodeID]; !ok || r.Seq > b.r.Seq {
-				best[r.NodeID] = held{r, s}
-			}
-		}
-	}
+	best := latestReports(ctx, view, sessions)
 	nodeOf := map[string]string{}
 	for _, srv := range list {
 		nodeOf[srv.Name] = srv.NodeID
@@ -494,6 +475,37 @@ func (a *Admin) healthFromReports(ctx context.Context, list []admin.Server, out 
 				XrayVersion: p.XrayVersion, Features: p.Features},
 		}
 	}
+}
+
+// heldReport is a verified node report and the session it was read from.
+type heldReport struct {
+	r   state.NodeReport
+	via *Session
+}
+
+// latestReports reads the node reports the sessions hold and returns, per
+// node, the verified one with the greatest seq. Reports are checked here
+// with the node keys of view (the admin's own records): the neighbour
+// passing a report on is not trusted with it. A server's report of itself
+// is skipped (it answered directly).
+func latestReports(ctx context.Context, view *model.View, sessions []*Session) map[string]heldReport {
+	best := map[string]heldReport{}
+	for _, s := range sessions {
+		resp, err := s.API.Reports(ctx)
+		if err != nil {
+			continue // an agent before M3.2
+		}
+		for _, r := range resp.Reports {
+			n := view.Nodes[r.NodeID]
+			if n == nil || r.NodeID == s.Server.NodeID || state.CheckReport(r, n.NodeKey) != nil {
+				continue
+			}
+			if b, ok := best[r.NodeID]; !ok || r.Seq > b.r.Seq {
+				best[r.NodeID] = heldReport{r, s}
+			}
+		}
+	}
+	return best
 }
 
 // ServerRemove removes a server from the cluster: a node tombstone is

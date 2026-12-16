@@ -5,9 +5,9 @@ import (
 	"crypto/ed25519"
 	"crypto/subtle"
 	"encoding/hex"
-	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,7 +15,6 @@ import (
 	"kvn/internal/model"
 	"kvn/internal/policy"
 	"kvn/internal/state"
-	"kvn/internal/store"
 )
 
 // Client API (docs/M2.md, section 3; wire format in package clientapi).
@@ -51,49 +50,35 @@ const (
 	// a valid device signature add to it, so filling it takes about
 	// maxNonces/noncesPerKey enrolled keys.
 	maxNonces = 200_000
-	// maxReplacedKeys is how many replaced keys of a device the node
-	// remembers to tell an old installation why it lost access.
-	maxReplacedKeys = 3
 )
 
 // clientState is the client API part of the agent.
 type clientState struct {
+	// enrollMu guards obs and replaced and serializes enrollments.
 	enrollMu sync.Mutex
-	enrolled map[string]store.Enrollment
-	// replaced holds, per device, keys of earlier installations (newest
-	// first), replaced by a re-enrollment after a reset.
+	// obs holds, per device, the retained enrollment observations
+	// (enroll.go).
+	obs map[string][]state.EnrollObs
+	// replaced holds, per device, keys of earlier installations an M2
+	// agent replaced after a reset (newest first): a local supplement to
+	// the superseded keys computed from the observations.
 	replaced map[string][][]byte
 	rejects  *rejectLog
 	nonces   *nonceCache
 }
 
 func (a *Agent) loadEnrollments() error {
-	es, err := a.opt.Store.LoadEnrollments()
-	if err != nil {
-		return err
-	}
 	replaced, err := a.opt.Store.ReplacedKeys()
 	if err != nil {
 		return err
 	}
 	a.cs = clientState{
-		enrolled: map[string]store.Enrollment{},
+		obs:      map[string][]state.EnrollObs{},
 		replaced: replaced,
 		rejects:  &rejectLog{window: rejectLogWindow, keys: map[string]int{}},
 		nonces:   newNonceCache(noncesPerKey, maxNonces),
 	}
-	for _, e := range es {
-		a.cs.enrolled[e.DeviceID] = e
-	}
-	return nil
-}
-
-// enrollment returns a device's enrollment, if any.
-func (a *Agent) enrollment(deviceID string) (store.Enrollment, bool) {
-	a.cs.enrollMu.Lock()
-	defer a.cs.enrollMu.Unlock()
-	e, ok := a.cs.enrolled[deviceID]
-	return e, ok
+	return a.loadObs()
 }
 
 // inviteDevice returns the live device record of id, if any.
@@ -107,23 +92,6 @@ func (a *Agent) inviteDevice(id string) *model.Device {
 		return nil
 	}
 	return e.(*model.Device)
-}
-
-// superseded reports whether enrollment e no longer gives access: the
-// device was reset, i.e. its record carries a newer invite than the one
-// e used. A revoked device is not superseded (its status says revoked).
-func superseded(dev *model.Device, e store.Enrollment) bool {
-	return dev != nil && dev.Invite != nil && !bytes.Equal(e.TokenHash, dev.Invite.TokenHash)
-}
-
-// currentEnrollment returns a device's enrollment if it still gives
-// access (not superseded by a reset).
-func (a *Agent) currentEnrollment(deviceID string) (store.Enrollment, bool) {
-	e, ok := a.enrollment(deviceID)
-	if !ok || superseded(a.inviteDevice(deviceID), e) {
-		return store.Enrollment{}, false
-	}
-	return e, true
 }
 
 // EnrollHandler serves the enrollment listener: enroll and status.
@@ -240,52 +208,39 @@ func (a *Agent) enroll(req *clientapi.Request) (any, *apiErr) {
 		return reject(errRateLimited, "too many requests")
 	}
 
+	// Against the enrollment computed from every observation this node
+	// holds (docs/M3.md, 5.3), so every node that has them answers alike.
 	a.cs.enrollMu.Lock()
 	defer a.cs.enrollMu.Unlock()
-	cur, enrolled := a.cs.enrolled[req.DeviceID]
-	if enrolled && bytes.Equal(cur.TokenHash, hash) {
-		retry := bytes.Equal(cur.DeviceKey, req.DeviceKey) && now.Sub(cur.EnrolledAt) <= enrollRetryWindow
+	st, cur, _ := a.enrollState(req.DeviceID)
+	if st.InForce != nil {
+		retry := bytes.Equal(st.InForce.DeviceKey, req.DeviceKey) &&
+			now.Sub(time.UnixMilli(st.InForce.EnrolledAt)) <= enrollRetryWindow
 		if !retry {
 			return reject(errf(http.StatusForbidden, clientapi.CodeInviteUsed, "invite has already been used"), "invite already used")
 		}
-		// The same app again (lost response): same answer.
+		// The same app again (lost response), on this node or another:
+		// the same answer, no new observation.
 		return a.buildProfile(req.DeviceID, req.ClusterID, req.Nonce, now), nil
 	}
 	if !now.Before(dev.Invite.ExpiresAt) {
 		return reject(errf(http.StatusForbidden, clientapi.CodeInviteExpired, "invite has expired; ask for a new one"), "invite expired")
 	}
-	e := store.Enrollment{DeviceID: req.DeviceID, DeviceKey: append([]byte{}, req.DeviceKey...),
-		TokenHash: hash, EnrolledAt: now.UTC()}
-	var err error
-	if enrolled {
-		// The device was reset (a new invite for an enrolled device): the
-		// new installation takes over, the old key is remembered.
-		err = a.opt.Store.ReplaceEnrollment(cur, e, maxReplacedKeys)
-	} else {
-		err = a.opt.Store.AddEnrollment(e)
-	}
-	if err != nil {
-		if errors.Is(err, store.ErrExists) {
-			return nil, errf(http.StatusForbidden, clientapi.CodeInviteUsed, "invite has already been used")
-		}
+	o := state.EnrollObs{NodeID: a.id.NodeID(), DeviceID: req.DeviceID, DeviceKey: append([]byte{}, req.DeviceKey...),
+		TokenHash: hash, InviteExpires: cur.Expires, EnrolledAt: now.UnixMilli()}
+	o.Sign(a.id.NodeKey)
+	if err := a.addOwnObs(o); err != nil {
 		a.opt.Log.Error("persist enrollment", "err", err)
 		return nil, errf(http.StatusInternalServerError, clientapi.CodeInternal, "could not store the enrollment")
 	}
-	a.cs.enrolled[req.DeviceID] = e
-	if enrolled {
-		keys := [][]byte{}
-		if !bytes.Equal(cur.DeviceKey, e.DeviceKey) {
-			keys = append(keys, cur.DeviceKey)
-		}
-		for _, k := range a.cs.replaced[req.DeviceID] {
-			if !bytes.Equal(k, e.DeviceKey) && !bytes.Equal(k, cur.DeviceKey) && len(keys) < maxReplacedKeys {
-				keys = append(keys, k)
-			}
-		}
-		a.cs.replaced[req.DeviceID] = keys
+	if len(st.Superseded) > 0 {
 		a.opt.Log.Info("device enrolled again after a reset; the previous installation lost access", "device", req.DeviceID)
 	} else {
 		a.opt.Log.Info("device enrolled", "device", req.DeviceID)
+	}
+	// The other nodes learn it now, not at their next round.
+	if a.obsEnabled() {
+		a.kickPeers()
 	}
 	return a.buildProfile(req.DeviceID, req.ClusterID, req.Nonce, now), nil
 }
@@ -294,33 +249,32 @@ var errRateLimited = errf(http.StatusTooManyRequests, clientapi.CodeRateLimited,
 
 // authenticate checks a profile or status request: target node, a device
 // key the node knows, freshness and replay. reset is set when the key no
-// longer gives access because the admin reset the device: it is the
-// enrolled key of a superseded enrollment or a replaced key.
+// longer gives access: it is not the key of the enrollment in force but a
+// superseded one (an installation replaced after a reset, or one that lost
+// the race for the same invite), or a key an M2 agent replaced.
 func (a *Agent) authenticate(req *clientapi.Request) (reset bool, _ *apiErr) {
 	if req.NodeID != a.id.NodeID() {
 		return false, errf(http.StatusBadRequest, clientapi.CodeWrongNode, "request is for another node")
 	}
 	a.cs.enrollMu.Lock()
-	e, ok := a.cs.enrolled[req.DeviceID]
-	replaced := a.cs.replaced[req.DeviceID]
+	st, _, replaced := a.enrollState(req.DeviceID)
 	a.cs.enrollMu.Unlock()
 	var key []byte
-	switch {
-	case !ok:
-		return false, errUnauthorized
-	case req.Verify(ed25519.PublicKey(e.DeviceKey)):
-		key = e.DeviceKey
-		reset = superseded(a.inviteDevice(req.DeviceID), e)
-	default:
-		for _, k := range replaced {
+	if st.InForce != nil && req.Verify(ed25519.PublicKey(st.InForce.DeviceKey)) {
+		key = st.InForce.DeviceKey
+	} else {
+		for _, k := range append(slices.Clone(st.Superseded), replaced...) {
+			if st.InForce != nil && bytes.Equal(k, st.InForce.DeviceKey) {
+				continue
+			}
 			if req.Verify(ed25519.PublicKey(k)) {
 				key, reset = k, true
 				break
 			}
 		}
-		if key == nil {
-			return false, errUnauthorized
-		}
+	}
+	if key == nil {
+		return false, errUnauthorized
 	}
 	now := a.opt.Now()
 	if !req.Fresh(now) {

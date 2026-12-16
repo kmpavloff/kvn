@@ -243,6 +243,7 @@
   "deviceEnrolledAt": "подключено {date}",
   "deviceInvitedUntil": "приглашение до {date}",
   "deviceInviteExpired": "приглашение истекло",
+  "deviceEnrollConflict": "ссылкой воспользовались дважды",
   "deviceTypeRouter": "роутер",
   "deviceTypeOther": "другое приложение",
   "inviteReadyTitle": "Приглашение",

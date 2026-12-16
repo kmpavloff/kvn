@@ -161,6 +161,11 @@ func cmdDeviceList(ctx context.Context, e *env, args []string) error {
 		case d.InviteExpiresAt != nil:
 			app = "invite expired"
 		}
+		if d.EnrollConflict {
+			// Two installations took the link (a leaked link): one lost
+			// access; "device invite --reset" settles it.
+			app += " (link used twice)"
+		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", d.ID, d.Name, cname, d.Type, d.CreatedAt.Format("2006-01-02"), app, access)
 	}
 	return tw.Flush()

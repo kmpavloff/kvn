@@ -354,6 +354,7 @@ class _ClientDetailScreenState extends State<ClientDetailScreen> with Loading<Cl
       } else {
         parts.add(l.deviceInviteExpired);
       }
+      if (d.enrollConflict) parts.add(l.deviceEnrollConflict);
     } else {
       parts.add(d.type == 'router' ? l.deviceTypeRouter : l.deviceTypeOther);
     }

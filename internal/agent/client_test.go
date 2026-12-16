@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -184,7 +183,8 @@ func dbContains(t *testing.T, h *harness, needle []byte) bool {
 	t.Helper()
 	recs, _ := h.st.LoadRecords()
 	es, _ := h.st.LoadEnrollments()
-	b, _ := json.Marshal([]any{recs, es})
+	obs, _ := h.st.LoadEnrollObs()
+	b, _ := json.Marshal([]any{recs, es, obs})
 	return bytes.Contains(b, needle) || bytes.Contains(b, []byte(jsonB64(needle)))
 }
 
@@ -428,20 +428,24 @@ func TestReenrollAfterReset(t *testing.T) {
 			t.Fatalf("reset %d: %d %s", i, code, body)
 		}
 	}
-	pubs := func(ks ...ed25519.PrivateKey) [][]byte {
-		var out [][]byte
-		for _, k := range ks {
-			out = append(out, k.Public().(ed25519.PublicKey))
+	// Superseded keys are computed from the retained observations: those
+	// of the current invite and the four with the latest expiry, so the
+	// newest three earlier installations hear "reset"; ka's invite fell
+	// out and its key is unknown again.
+	for _, k := range []ed25519.PrivateKey{kc, kb, k0} {
+		code, body := h.call(client, clientapi.PathProfile, h.signedReq(clientapi.MethodProfile, "d-3", k))
+		if code != 403 || errCode(t, body) != clientapi.CodeDeviceReset {
+			t.Fatalf("superseded key: %d %s", code, body)
 		}
-		return out
 	}
-	want := pubs(kc, kb, k0) // newest first; ka fell out
-	replaced, _ := h.st.ReplacedKeys()
-	eq := func(a, b [][]byte) bool {
-		return len(a) == len(b) && slices.EqualFunc(a, b, func(x, y []byte) bool { return bytes.Equal(x, y) })
+	if code, _ := h.call(client, clientapi.PathProfile, h.signedReq(clientapi.MethodProfile, "d-3", ka)); code != 401 {
+		t.Fatalf("key of an invite no longer retained: %d", code)
 	}
-	if !eq(replaced["d-3"], want) || !eq(h.a.cs.replaced["d-3"], want) {
-		t.Fatalf("replaced keys: store %d, memory %d, want %d", len(replaced["d-3"]), len(h.a.cs.replaced["d-3"]), len(want))
+	if code, _ := h.call(client, clientapi.PathProfile, h.signedReq(clientapi.MethodProfile, "d-3", kd)); code != 200 {
+		t.Fatalf("key in force: %d", code)
+	}
+	if n := len(h.a.Obs("d-3")); n != 4 {
+		t.Fatalf("retained observations of d-3: %d", n)
 	}
 }
 

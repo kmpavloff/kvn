@@ -18,8 +18,8 @@
 // checked on its own (records by their admin signatures).
 //
 // Message bodies are decoded leniently: unknown fields are ignored, so a
-// later version can add optional sections (node reports in M3.2, later
-// enrollment observations) to these messages without breaking older
+// later version can add optional sections (node reports in M3.2,
+// enrollment observations in M3.3) to these messages without breaking older
 // agents. Each side announces in Features what it understands, and a newer
 // agent sends a new section only to a neighbour that announced it.
 package peerapi
@@ -84,6 +84,9 @@ const (
 	// FeatureReports: node reports (M3.2, docs/M3.md 4.2): the report
 	// sections of the messages below.
 	FeatureReports = "reports"
+	// FeatureEnrollObs: enrollment observations (M3.3, docs/M3.md 5.2):
+	// the observation sections of the messages below.
+	FeatureEnrollObs = "enroll_obs"
 )
 
 // HasFeature reports whether features announces f.
@@ -207,7 +210,7 @@ func isKeyID(s string) bool {
 }
 
 // SyncRequest carries the caller's digests. Optional sections (M3.2 node
-// reports, later enrollment observations, docs/M3.md 3.7) are sent only to
+// reports, M3.3 enrollment observations, docs/M3.md 3.7) are sent only to
 // a neighbour that announced the feature.
 type SyncRequest struct {
 	Features []string     `json:"features,omitempty"`
@@ -215,6 +218,9 @@ type SyncRequest struct {
 	// ReportDigest: the node reports the caller holds (feature reports).
 	// Absent from a caller that announces reports: it holds none.
 	ReportDigest state.ReportDigest `json:"report_digest,omitempty"`
+	// ObsDigest: the IDs of the enrollment observations the caller holds
+	// and passes on (feature enroll_obs). Absent: it holds none.
+	ObsDigest []string `json:"obs_digest,omitempty"`
 	// Introduce is the caller's own node record and, if an admin other
 	// than the root signed it, that admin's grant: a neighbour that does
 	// not know the caller yet (a node just added) applies them, by their
@@ -236,6 +242,11 @@ type SyncResponse struct {
 	// announced it).
 	Reports      []state.NodeReport `json:"reports,omitempty"`
 	ReportDigest state.ReportDigest `json:"report_digest,omitempty"`
+	// Obs: enrollment observations the caller lacks, and the IDs of those
+	// the addressee holds (feature enroll_obs, only to a caller that
+	// announced it).
+	Obs       []state.EnrollObs `json:"obs,omitempty"`
+	ObsDigest []string          `json:"obs_digest,omitempty"`
 }
 
 // PushRequest carries what the addressee lacks.
@@ -243,6 +254,8 @@ type PushRequest struct {
 	Records []state.Record `json:"records"`
 	// Reports: feature reports, only to a neighbour that announced it.
 	Reports []state.NodeReport `json:"reports,omitempty"`
+	// Obs: feature enroll_obs, only to a neighbour that announced it.
+	Obs []state.EnrollObs `json:"obs,omitempty"`
 }
 
 // Rejection explains why one record was not applied.
@@ -261,6 +274,13 @@ type PushResponse struct {
 	// "report", ID the report's node).
 	ReportsApplied  int         `json:"reports_applied,omitempty"`
 	ReportsRejected []Rejection `json:"reports_rejected,omitempty"`
+	// The outcome for the pushed observations (feature enroll_obs): how
+	// many the addressee now retains that it did not, and those it refused
+	// (Kind "enroll_obs", ID the observation's ID). An observation it does
+	// not need (outside the bounds, of a device or node it does not know)
+	// is neither.
+	ObsApplied  int         `json:"obs_applied,omitempty"`
+	ObsRejected []Rejection `json:"obs_rejected,omitempty"`
 }
 
 // Error codes of failed calls.

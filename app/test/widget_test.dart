@@ -654,6 +654,7 @@ void main() {
               'type': 'app',
               'created_at': '2026-12-01T00:00:00Z',
               'enrolled_at': '2026-12-02T00:00:00Z',
+              'enroll_conflict': true,
               'allowed': status == 'active',
               'block_reason': status == 'active' ? '' : 'client paused',
             },
@@ -689,6 +690,8 @@ void main() {
       await tapKey(tester, 'client.alice');
       await tester.pumpAndSettle();
       expect(find.textContaining('1.2 GB this month'), findsOneWidget);
+      // The invite was used by two installations: a quiet mark.
+      expect(find.textContaining('link used twice'), findsOneWidget);
 
       await tapKey(tester, 'client.pause');
       await tester.pumpAndSettle();

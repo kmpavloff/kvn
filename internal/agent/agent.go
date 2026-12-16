@@ -84,8 +84,8 @@ type Agent struct {
 
 	reports *state.ReportSet // latest report of every node (report.go)
 	rs      reportState
-	// peerFeat is announced to neighbours (tests drop "reports" to play an
-	// M3.1 agent).
+	// peerFeat is announced to neighbours (tests drop "reports" or
+	// "enroll_obs" to play an M3.1 or M3.2 agent).
 	peerFeat []string
 
 	mu            sync.Mutex // serializes poll/reconcile and guards the fields below
@@ -154,7 +154,7 @@ func New(opt Options) (*Agent, error) {
 		ps:    newPeerState(),
 
 		reports:  state.NewReportSet(),
-		peerFeat: []string{peerapi.FeatureRecords, peerapi.FeatureReports},
+		peerFeat: []string{peerapi.FeatureRecords, peerapi.FeatureReports, peerapi.FeatureEnrollObs},
 
 		lastActive: map[string]time.Time{},
 	}
@@ -682,6 +682,7 @@ func (a *Agent) Apply(recs []state.Record) agentapi.ApplyResponse {
 		resp.Rejected = append(resp.Rejected, agentapi.Rejection{Error: "persist: " + err.Error()})
 	}
 	if resp.Applied > 0 {
+		a.pruneObs()
 		a.ps.fanout.Store(true)
 		a.trigger()
 	}
@@ -696,12 +697,14 @@ func (a *Agent) Status() agentapi.StatusResponse {
 	for id, d := range a.decisions {
 		_, loaded := a.loaded[id]
 		ds := agentapi.DeviceStatus{Allowed: d.Allowed, Reason: d.Reason, Loaded: loaded}
-		// A superseded enrollment (the device was reset) is not reported:
-		// the device waits for its new installation.
-		if e, ok := a.currentEnrollment(id); ok {
-			t := e.EnrolledAt
+		// The enrollment in force (a superseded one, of a device reset
+		// since, is not reported: the device waits for its new
+		// installation) and whether its invite was used twice.
+		t, ok, conflict := a.enrolledAt(id)
+		if ok {
 			ds.EnrolledAt = &t
 		}
+		ds.EnrollConflict = conflict
 		out.Devices[id] = ds
 	}
 	return out
@@ -724,12 +727,18 @@ func (a *Agent) Info() (agentapi.Info, error) {
 		RootKey:          pub.RootKey,
 		AgentVersion:     a.opt.AgentVersion,
 		XrayVersion:      xv,
-		Features:         agentFeatures(),
+		Features:         a.agentFeatures(),
 	}, nil
 }
 
 // agentFeatures are announced in /v1/info and in node reports.
-func agentFeatures() []string { return []string{agentapi.FeatureReenroll, agentapi.FeaturePeers} }
+func (a *Agent) agentFeatures() []string {
+	f := []string{agentapi.FeatureReenroll, agentapi.FeaturePeers}
+	if a.obsEnabled() {
+		f = append(f, agentapi.FeatureEnrollObs)
+	}
+	return f
+}
 
 // runtimeStatus returns fields for the health report.
 func (a *Agent) runtimeStatus() (up bool, users int, lastPoll time.Time, lastErr string) {

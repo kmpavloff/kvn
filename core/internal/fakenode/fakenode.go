@@ -360,6 +360,29 @@ func (n *Node) start(root ed25519.PublicKey) (agentapi.Public, error) {
 	return a.Identity().Public()
 }
 
+// Reroot moves the node to a new root key with its records re-signed
+// (recs), as "kvn-agent reroot" does, and restarts its agent.
+func (n *Node) Reroot(root ed25519.PublicKey, recs []state.Record) {
+	n.t.Helper()
+	n.stop()
+	n.mu.Lock()
+	n.agent, n.api = nil, nil
+	n.mu.Unlock()
+	st, err := store.Open(filepath.Join(n.dir, "kvn.db"))
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	_, err = agent.Reroot(st, filepath.Join(n.dir, fmt.Sprintf("backup-%d.db", time.Now().UnixNano())), agent.RerootRequest{RootKey: root, Records: recs})
+	st.Close()
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	if _, err := n.start(root); err != nil {
+		n.t.Fatal(err)
+	}
+	n.Tick()
+}
+
 // Connect stands in for the SSH connection to a provisioned node.
 func (n *Node) Connect(ctx context.Context, srv admin.Server) (*adminops.Session, error) {
 	n.mu.Lock()

@@ -142,7 +142,29 @@ type stored struct {
 	Status      clientapi.Status `json:"status"`
 	UpdatedAt   time.Time        `json:"updated_at"`
 	RootChanged *time.Time       `json:"root_changed_at,omitempty"`
+	// PendingRoots are root changes announced by one node while the
+	// cluster has two or more active nodes under the current root: the
+	// device follows only when a second node announces the same root
+	// (docs/M3.md, 5.7 and 12.3). One entry per node, at most
+	// maxPendingRoots.
+	PendingRoots []pendingRoot `json:"pending_roots,omitempty"`
 }
+
+// pendingRoot is one node's announcement of a new root, verified like a
+// root change that is followed, but waiting for a second node.
+type pendingRoot struct {
+	RootKey []byte    `json:"root_key"`
+	NodeID  string    `json:"node_id"`
+	At      time.Time `json:"at"`
+}
+
+// maxPendingRoots bounds the remembered announcements (one per node; a
+// cluster has a handful).
+const maxPendingRoots = 8
+
+// errRootChangePending: a node announced a new root that a second node
+// has yet to confirm; the device stays on its root, which is no error.
+var errRootChangePending = errors.New("client: root change announced by one node; waiting for a second")
 
 // State is what the app shows (JSON from AcceptInvite, Refresh, State).
 // It holds no credentials.
@@ -431,6 +453,9 @@ func (c *Client) refresh(ctx context.Context, via *tunnelTo, spread bool, timeou
 	// The first of each: a refusal that sends on to the next node, a
 	// tunnel that failed, a profile that did not verify.
 	var refused, failed, rejected error
+	// pending: a node announced a root change that waits for a second
+	// node (noted in s); the device keeps working under its root.
+	pending := false
 	for _, a := range tries {
 		req := clientapi.NewRequest(clientapi.MethodProfile, rep.ClusterID(), a.node, s.DeviceID, c.now())
 		req.Sign(key)
@@ -474,10 +499,17 @@ func (c *Client) refresh(ctx context.Context, via *tunnelTo, spread bool, timeou
 		// state as it was for the next node.
 		next := *s
 		next.RetiredRoots = append([][]byte(nil), s.RetiredRoots...)
+		next.PendingRoots = append([]pendingRoot(nil), s.PendingRoots...)
 		if p.ClusterID != rep.ClusterID() || p.RootChange != nil {
 			err = next.acceptRootChange(view, &p, req.Nonce, c.now())
 		} else {
 			err = next.merge(&p, c.now())
+		}
+		if errors.Is(err, errRootChangePending) {
+			// Remembered (persisted below), not followed yet; the next
+			// node may confirm it or serve under the current root.
+			s.PendingRoots, pending = next.PendingRoots, true
+			continue
 		}
 		if err != nil {
 			if rejected == nil {
@@ -486,6 +518,16 @@ func (c *Client) refresh(ctx context.Context, via *tunnelTo, spread bool, timeou
 			continue
 		}
 		*s = next
+		if err := c.saveLocked(s); err != nil {
+			return "", err
+		}
+		return s.stateJSON("")
+	}
+	if pending {
+		// A node announced a new root and no node served a profile under
+		// the current one: the device keeps working under its root
+		// without an error until a second node confirms (the announcing
+		// node's tunnel works).
 		if err := c.saveLocked(s); err != nil {
 			return "", err
 		}
@@ -720,6 +762,11 @@ func (s *stored) adopt(rep *state.Replica, p *clientapi.Profile, now time.Time) 
 // and the new records must keep that node with the same key and this
 // device. Profiles signed by the old root fail afterwards: the old root is
 // retired.
+//
+// With two or more active nodes under the current root (docs/M3.md, 12.3)
+// one node's statement is not enough: it is remembered (errRootChangePending)
+// and the change is followed when another node known under the current
+// root announces the same root. With one active node, as before.
 func (s *stored) acceptRootChange(known *model.View, p *clientapi.Profile, nonce []byte, now time.Time) error {
 	rc := p.RootChange
 	if rc == nil {
@@ -754,11 +801,50 @@ func (s *stored) acceptRootChange(known *model.View, p *clientapi.Profile, nonce
 	if _, ok := view.Devices[s.DeviceID]; !ok {
 		return errors.New("client: the new root does not keep this device")
 	}
+	if activeNodes(known) >= 2 && !s.confirmsRoot(known, rc.NodeID, rc.RootKey) {
+		s.notePendingRoot(rc.NodeID, rc.RootKey, now)
+		return errRootChangePending
+	}
+	s.PendingRoots = nil
 	s.RetiredRoots = append(s.RetiredRoots, s.RootKey)
 	s.RootKey = append([]byte{}, rc.RootKey...)
 	t := now.UTC()
 	s.RootChanged = &t
 	return s.adopt(rep, p, now)
+}
+
+// activeNodes counts the active nodes with VLESS of a view.
+func activeNodes(v *model.View) int {
+	n := 0
+	for _, x := range v.Nodes {
+		if x.Status == model.NodeActive && x.VLESS != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// confirmsRoot reports whether another node known under the current root
+// than node has announced root.
+func (s *stored) confirmsRoot(known *model.View, node string, root []byte) bool {
+	for _, pr := range s.PendingRoots {
+		if pr.NodeID != node && bytes.Equal(pr.RootKey, root) && known.Nodes[pr.NodeID] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// notePendingRoot remembers node's announcement of root (replacing its
+// earlier one), keeping at most maxPendingRoots, the newest.
+func (s *stored) notePendingRoot(node string, root []byte, now time.Time) {
+	out := []pendingRoot{{RootKey: append([]byte{}, root...), NodeID: node, At: now.UTC()}}
+	for _, pr := range s.PendingRoots {
+		if pr.NodeID != node && len(out) < maxPendingRoots {
+			out = append(out, pr)
+		}
+	}
+	s.PendingRoots = out
 }
 
 func (s *stored) stateJSON(lastErr string) (string, error) {

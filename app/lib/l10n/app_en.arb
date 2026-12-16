@@ -413,6 +413,7 @@
     }
   },
   "deviceInviteExpired": "invite expired",
+  "deviceEnrollConflict": "link used twice",
   "deviceTypeRouter": "router",
   "deviceTypeOther": "other app",
   "inviteReadyTitle": "Invite",

@@ -38,6 +38,12 @@ const FeatureReenroll = "reenroll"
 // (docs/M3.md, 3).
 const FeaturePeers = "peers"
 
+// FeatureEnrollObs: the agent replicates enrollments as node-signed
+// observations (docs/M3.md, 5.2): an app enrolled through any node works
+// with every node, and the agent's device status reports enrollments seen
+// by every node it exchanges with.
+const FeatureEnrollObs = "enroll_obs"
+
 // Has reports whether the agent announces feature f.
 func (i *Info) Has(f string) bool {
 	for _, x := range i.Features {
@@ -182,9 +188,15 @@ type DeviceStatus struct {
 	Allowed bool   `json:"allowed"`
 	Reason  string `json:"reason,omitempty"`
 	Loaded  bool   `json:"loaded"` // present in xray right now
-	// EnrolledAt is when an app enrolled as this device with its invite
-	// (this node's observation); nil: not enrolled here.
+	// EnrolledAt is when an app enrolled as this device with its current
+	// invite: the enrollment in force, computed from the observations of
+	// every node this one exchanges with (agents before M3.3: its own
+	// observation only); nil: none known.
 	EnrolledAt *time.Time `json:"enrolled_at,omitempty"`
+	// EnrollConflict: another app enrolled with the same invite too (the
+	// link was used twice, on nodes that had not heard of each other yet;
+	// a sign of a leaked link). Absent from agents before M3.3.
+	EnrollConflict bool `json:"enroll_conflict,omitempty"`
 }
 
 type StatusResponse struct {

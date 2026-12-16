@@ -1,10 +1,9 @@
 // Package store persists a node's state in SQLite: the replica's records,
-// the traffic counters, the xray stats baselines, the latest node reports
-// and local secrets.
+// the traffic counters, the xray stats baselines, the latest node reports,
+// the enrollment observations and local secrets.
 package store
 
 import (
-	"bytes"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"kvn/internal/state"
@@ -48,7 +46,7 @@ CREATE TABLE IF NOT EXISTS baselines (
 
 // schemaVersion is stored in PRAGMA user_version. Version 0 is the M1
 // schema above; each migration below brings the database one version up.
-const schemaVersion = 3
+const schemaVersion = 4
 
 var migrations = []string{
 	// 0 -> 1 (M2): devices enrolled through an invite. A node's
@@ -70,12 +68,26 @@ var migrations = []string{
 	);`,
 	// 2 -> 3 (M3.2): the latest signed report of every node, this node's
 	// own included (docs/M3.md, 4.2); the counters they carry go to usage.
-	// M3.3 adds enrollment observations as the next version.
 	`CREATE TABLE IF NOT EXISTS node_reports (
 		node_id TEXT PRIMARY KEY,
 		seq     INTEGER NOT NULL,
 		payload BLOB NOT NULL,
 		sig     BLOB NOT NULL
+	);`,
+	// 3 -> 4 (M3.3): node-signed enrollment observations, this node's and
+	// its neighbours' (docs/M3.md, 5.2-5.4). The rows of enrollments become
+	// this node's observations when the agent first opens the database
+	// (they need its key: ConvertEnrollments); replaced_keys stays as a
+	// local supplement.
+	`CREATE TABLE IF NOT EXISTS enroll_obs (
+		id             TEXT PRIMARY KEY,
+		node_id        TEXT NOT NULL,
+		device_id      TEXT NOT NULL,
+		device_key     BLOB NOT NULL,
+		token_hash     BLOB NOT NULL,
+		invite_expires INTEGER NOT NULL,
+		enrolled_at    INTEGER NOT NULL,
+		sig            BLOB NOT NULL
 	);`,
 }
 
@@ -350,8 +362,10 @@ func (s *Store) SaveReports(reports []state.NodeReport, usage map[state.UsageKey
 	return tx.Commit()
 }
 
-// Enrollment records that an app enrolled as a device with an invite: the
-// device's public key and the hash of the token it used.
+// Enrollment is a row of the M2 enrollments table: an app enrolled as a
+// device with an invite (this node's observation before M3.3). Since
+// schema 4 the agent converts the rows into signed observations on start
+// (ConvertEnrollments) and writes no new ones.
 type Enrollment struct {
 	DeviceID   string
 	DeviceKey  []byte
@@ -359,62 +373,24 @@ type Enrollment struct {
 	EnrolledAt time.Time
 }
 
-// ErrExists is returned by AddEnrollment for a device that is already
-// enrolled.
-var ErrExists = errors.New("store: already exists")
-
-// AddEnrollment stores an enrollment; a device enrolls at most once.
+// AddEnrollment stores an M2 enrollment row (tests of the conversion).
 func (s *Store) AddEnrollment(e Enrollment) error {
 	_, err := s.db.Exec(`INSERT INTO enrollments (device_id, device_key, token_hash, enrolled_at) VALUES (?, ?, ?, ?)`,
 		e.DeviceID, e.DeviceKey, e.TokenHash, e.EnrolledAt.UnixMilli())
-	if err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed") {
-		return ErrExists
-	}
 	return err
 }
 
-// ReplaceEnrollment replaces a device's enrollment prev with next (the
-// device was reset and enrolled again with its new invite) and remembers
-// prev's key as replaced, keeping the newest keep replaced keys of the
-// device. It fails with ErrExists if the stored enrollment is no longer
-// prev.
-func (s *Store) ReplaceEnrollment(prev, next Enrollment, keep int) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	res, err := tx.Exec(`UPDATE enrollments SET device_key = ?, token_hash = ?, enrolled_at = ?
-		WHERE device_id = ? AND device_key = ? AND token_hash = ?`,
-		next.DeviceKey, next.TokenHash, next.EnrolledAt.UnixMilli(), prev.DeviceID, prev.DeviceKey, prev.TokenHash)
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err != nil {
-		return err
-	} else if n != 1 || next.DeviceID != prev.DeviceID {
-		return ErrExists
-	}
-	if _, err := tx.Exec(`DELETE FROM replaced_keys WHERE device_id = ? AND device_key = ?`, next.DeviceID, next.DeviceKey); err != nil {
-		return err
-	}
-	if !bytes.Equal(prev.DeviceKey, next.DeviceKey) {
-		if _, err := tx.Exec(`INSERT INTO replaced_keys (device_id, device_key, replaced_at) VALUES (?, ?, ?)
-			ON CONFLICT (device_id, device_key) DO UPDATE SET replaced_at = excluded.replaced_at`,
-			prev.DeviceID, prev.DeviceKey, next.EnrolledAt.UnixMilli()); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.Exec(`DELETE FROM replaced_keys WHERE device_id = ? AND device_key NOT IN
-		(SELECT device_key FROM replaced_keys WHERE device_id = ? ORDER BY replaced_at DESC, device_key LIMIT ?)`,
-		next.DeviceID, next.DeviceID, keep); err != nil {
-		return err
-	}
-	return tx.Commit()
+// AddReplacedKey stores an M2 replaced key row (tests).
+func (s *Store) AddReplacedKey(deviceID string, key []byte, at time.Time) error {
+	_, err := s.db.Exec(`INSERT INTO replaced_keys (device_id, device_key, replaced_at) VALUES (?, ?, ?)
+		ON CONFLICT (device_id, device_key) DO UPDATE SET replaced_at = excluded.replaced_at`, deviceID, key, at.UnixMilli())
+	return err
 }
 
 // ReplacedKeys returns the replaced device keys of every device, newest
-// first.
+// first: keys of earlier installations an M2 agent replaced after a reset
+// (docs/M2.md, 3.3), a local supplement to the superseded keys computed
+// from the observations (docs/M3.md, 5.4).
 func (s *Store) ReplacedKeys() (map[string][][]byte, error) {
 	rows, err := s.db.Query(`SELECT device_id, device_key FROM replaced_keys ORDER BY device_id, replaced_at DESC, device_key`)
 	if err != nil {
@@ -433,9 +409,9 @@ func (s *Store) ReplacedKeys() (map[string][][]byte, error) {
 	return out, rows.Err()
 }
 
-// LoadEnrollments returns every enrollment.
+// LoadEnrollments returns the M2 enrollment rows not converted yet.
 func (s *Store) LoadEnrollments() ([]Enrollment, error) {
-	rows, err := s.db.Query(`SELECT device_id, device_key, token_hash, enrolled_at FROM enrollments`)
+	rows, err := s.db.Query(`SELECT device_id, device_key, token_hash, enrolled_at FROM enrollments ORDER BY device_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -451,4 +427,72 @@ func (s *Store) LoadEnrollments() ([]Enrollment, error) {
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// ConvertEnrollments stores obs (this node's observations made from the
+// M2 enrollment rows) and deletes those rows, in one transaction.
+func (s *Store) ConvertEnrollments(obs []state.EnrollObs) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := putObs(tx, obs); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM enrollments`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func putObs(tx *sql.Tx, obs []state.EnrollObs) error {
+	for _, o := range obs {
+		if _, err := tx.Exec(`INSERT INTO enroll_obs (id, node_id, device_id, device_key, token_hash, invite_expires, enrolled_at, sig)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT (id) DO UPDATE SET sig = excluded.sig`,
+			o.ID(), o.NodeID, o.DeviceID, o.DeviceKey, o.TokenHash, o.InviteExpires, o.EnrolledAt, o.Sig); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// LoadEnrollObs returns every stored enrollment observation, sorted by ID.
+// The caller re-verifies them.
+func (s *Store) LoadEnrollObs() ([]state.EnrollObs, error) {
+	rows, err := s.db.Query(`SELECT node_id, device_id, device_key, token_hash, invite_expires, enrolled_at, sig
+		FROM enroll_obs ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []state.EnrollObs
+	for rows.Next() {
+		var o state.EnrollObs
+		if err := rows.Scan(&o.NodeID, &o.DeviceID, &o.DeviceKey, &o.TokenHash, &o.InviteExpires, &o.EnrolledAt, &o.Sig); err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	return out, rows.Err()
+}
+
+// SaveEnrollObs stores add and deletes the observations with the IDs in
+// del, in one transaction.
+func (s *Store) SaveEnrollObs(add []state.EnrollObs, del []string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, id := range del {
+		if _, err := tx.Exec(`DELETE FROM enroll_obs WHERE id = ?`, id); err != nil {
+			return err
+		}
+	}
+	if err := putObs(tx, add); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

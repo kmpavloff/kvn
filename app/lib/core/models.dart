@@ -156,6 +156,7 @@ class DeviceInfo {
       type = _str(j['type']),
       createdAt = _time(j['created_at']),
       enrolledAt = _time(j['enrolled_at']),
+      enrollConflict = j['enroll_conflict'] == true,
       inviteExpiresAt = _time(j['invite_expires_at']),
       allowed = j['allowed'] == true,
       blockReason = _str(j['block_reason']);
@@ -169,6 +170,9 @@ class DeviceInfo {
   final String type;
   final DateTime? createdAt;
   final DateTime? enrolledAt;
+
+  /// Two app installations used the device's invite (a leaked link).
+  final bool enrollConflict;
   final DateTime? inviteExpiresAt;
   final bool allowed;
   final String blockReason;
