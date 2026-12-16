@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bufio"
@@ -186,7 +186,7 @@ func cmdServerList(ctx context.Context, e *env, args []string) error {
 		}
 		host := s.Host
 		if !s.Managed {
-			host = "- (not managed here)"
+			host = "- (no SSH from here)"
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", s.Name, host, s.NodeID, s.Status, vl)
 	}
@@ -219,9 +219,13 @@ func cmdServerStatus(ctx context.Context, e *env, args []string) error {
 			fmt.Fprintf(e.out, "%s: agent error: %s\n", st.Name, st.Error)
 			failed++
 		case "not_managed":
-			fmt.Fprintf(e.out, "%s: not managed from this home (not recovered or added here)\n", st.Name)
+			fmt.Fprintf(e.out, "%s: not managed from this home: %s\n", st.Name, st.Error)
 		default:
-			fmt.Fprintf(e.out, "%s (node %s)\n", st.Name, h.NodeID)
+			via := map[string]string{adminops.PathVLESS: ", inside VLESS", adminops.PathSSH: ", over SSH"}[st.Path]
+			fmt.Fprintf(e.out, "%s (node %s%s)\n", st.Name, h.NodeID, via)
+			if !st.Managed {
+				fmt.Fprintf(e.out, "  no SSH from this home: upgrade its agent or uninstall kvn from a home that can log in to it\n")
+			}
 		}
 		if h == nil {
 			continue

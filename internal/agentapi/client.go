@@ -17,6 +17,9 @@ import (
 type Client struct {
 	Addr string
 	HTTP *http.Client
+	// Sign, if set, signs each request (the admin API inside VLESS:
+	// AdminSigner); body is the request body (empty for GET).
+	Sign func(req *http.Request, body []byte)
 }
 
 // NewClient returns a client whose connections are opened by dial.
@@ -36,20 +39,29 @@ func NewClient(addr string, dial func(ctx context.Context, network, addr string)
 
 // APIError is a non-2xx response.
 type APIError struct {
-	Status  int
+	Status int
+	// Code is the error code, if the agent gave one (the admin listener
+	// inside VLESS does: CodeUnauthorized, ...).
+	Code    string
 	Message string
 }
 
-func (e *APIError) Error() string { return fmt.Sprintf("agent: %d: %s", e.Status, e.Message) }
+func (e *APIError) Error() string {
+	if e.Code != "" {
+		return fmt.Sprintf("agent: %d: %s: %s", e.Status, e.Code, e.Message)
+	}
+	return fmt.Sprintf("agent: %d: %s", e.Status, e.Message)
+}
 
 func (c *Client) do(ctx context.Context, method, path string, in, out any) error {
+	var raw []byte
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
 		if err != nil {
 			return err
 		}
-		body = bytes.NewReader(b)
+		raw, body = b, bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "http://"+c.Addr+path, body)
 	if err != nil {
@@ -58,6 +70,9 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if c.Sign != nil {
+		c.Sign(req, raw)
+	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		return err
@@ -65,13 +80,14 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		var e struct {
+			Code  string `json:"code"`
 			Error string `json:"error"`
 		}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		if json.Unmarshal(b, &e) != nil || e.Error == "" {
 			e.Error = string(b)
 		}
-		return &APIError{Status: resp.StatusCode, Message: e.Error}
+		return &APIError{Status: resp.StatusCode, Code: e.Code, Message: e.Error}
 	}
 	if out == nil {
 		return nil

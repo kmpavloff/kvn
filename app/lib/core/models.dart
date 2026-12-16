@@ -67,9 +67,10 @@ class ServerInfo {
   final String sni;
   final String hostKey;
 
-  /// This device can log in to the server (it is in the app's list). A
-  /// node of the cluster's records that it cannot (not recovered here) has
-  /// false: it can be shown, set and removed, not upgraded.
+  /// This device can log in to the server over SSH (it is in the app's
+  /// list). A node of the cluster's records that it cannot (not recovered
+  /// here) has false: it is managed inside VLESS like the others (status,
+  /// role, removal), but its agent cannot be upgraded from here.
   final bool managed;
 
   static List<ServerInfo> listFrom(Map<String, dynamic> r) => _list(r['servers']).map(ServerInfo.fromJson).toList();
@@ -97,6 +98,7 @@ class ServerHealth {
       viaReportTime = _time(((j['health'] as Map?)?['via'] as Map?)?['report_time']),
       time = _time((j['health'] as Map?)?['time']),
       outdated = j['outdated'] == true,
+      path = _str(j['path']),
       peers = _list((j['health'] as Map?)?['peers']).map(PeerSync.fromJson).toList(),
       hasHealth = j['health'] is Map;
 
@@ -107,6 +109,10 @@ class ServerHealth {
 
   /// The agent is older than this app (docs/M3.md, 7.5).
   final bool outdated;
+
+  /// How the server was read: `vless` (the admin channel inside VLESS,
+  /// docs/M3.md 7.7), `ssh`, or empty (not read).
+  final String path;
 
   /// The server's exchange with each neighbour (as of the report, with
   /// [hasVia]); [time] is the server's clock when it said so.

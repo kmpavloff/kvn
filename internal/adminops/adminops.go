@@ -1,6 +1,6 @@
 // Package adminops is the admin side of kvn as a library: create a cluster,
 // provision servers, manage clients, devices and admin keys, read usage.
-// The CLI (cmd/kvn) is a thin shell over it (argument parsing and
+// The CLI (internal/cli) is a thin shell over it (argument parsing and
 // printing), and the app core (kvn/core/kvncore) exposes it through its
 // JSON call interface.
 //
@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -155,7 +157,42 @@ type Session struct {
 	Run func(ctx context.Context, cmd string) error
 	// CloseFunc releases the connection (may be nil).
 	CloseFunc func()
+	// Path is how the session reaches the agent: PathVLESS or PathSSH
+	// ("" for a session a test made).
+	Path string
+	// VLESSError is why the admin channel inside VLESS was not used for a
+	// session over SSH ("" if it was not tried).
+	VLESSError string
 }
+
+// Paths of a session (docs/M3.md, 7.7).
+const (
+	// PathVLESS: the admin API inside VLESS, every request signed with the
+	// admin key.
+	PathVLESS = "vless"
+	// PathSSH: the loopback admin API through an SSH port forward as root.
+	PathSSH = "ssh"
+)
+
+// VLESSEndpoint is how to reach a node's admin API inside VLESS: the
+// node's public VLESS + Reality parameters from its admin-signed node
+// record and the peer user's credential from the current peering record.
+type VLESSEndpoint struct {
+	NodeID      string
+	Address     string
+	Port        int
+	SNI         string
+	PublicKey   string
+	ShortID     string
+	Fingerprint string
+	UUID        string
+}
+
+// Tunnel opens a VLESS + Reality tunnel to a node; dial opens a TCP
+// connection to addr (host:port, a name is resolved by the node) through
+// it, stop closes it. The app core and the CLI use the embedded xray
+// engine (kvn/core); the package itself does not link xray.
+type Tunnel func(ctx context.Context, ep VLESSEndpoint) (dial func(ctx context.Context, network, addr string) (net.Conn, error), stop func(), err error)
 
 func (s *Session) Close() {
 	if s.CloseFunc != nil {
@@ -172,9 +209,20 @@ type Admin struct {
 	// Xray supplies the node's xray-core archive (ServerAdd); nil: the
 	// home's cache with KVN_XRAY_CACHE (xraydist.ForHome).
 	Xray *xraydist.Source
-	// Connect opens an agent API session to a known server; nil: SSH as
-	// root with the cluster key and the pinned host key. Tests replace it.
+	// Connect opens an agent API session to a known server, replacing the
+	// choice of path below. Tests replace it.
 	Connect func(ctx context.Context, srv admin.Server) (*Session, error)
+	// Tunnel opens the admin channel inside VLESS (docs/M3.md, 7.7): with
+	// it, sessions go inside VLESS first and over SSH when that fails, and
+	// the nodes of the records this home cannot log in to are reached too;
+	// nil: SSH only.
+	Tunnel Tunnel
+	// SSHConnect opens a session over SSH; nil: SSH as root with the
+	// cluster key and the pinned host key. Tests replace it.
+	SSHConnect func(ctx context.Context, srv admin.Server) (*Session, error)
+	// VLESSTimeout bounds opening a session inside VLESS (the tunnel and
+	// the first call); 0: DefaultVLESSTimeout.
+	VLESSTimeout time.Duration
 	// Provision runs the provisioner; nil: provision.Run. Tests replace it.
 	Provision func(ctx context.Context, cfg provision.Config) (*provision.Result, error)
 	// Upgrade upgrades an installed node; nil: provision.Upgrade. Tests
@@ -199,9 +247,148 @@ func (a *Admin) xray() *xraydist.Source {
 	return xraydist.ForHome(a.Home.Dir)
 }
 
+// DefaultVLESSTimeout bounds opening a session inside VLESS.
+const DefaultVLESSTimeout = 10 * time.Second
+
+// channel is what a session inside VLESS needs from the home: the admin
+// key, the cluster and the records (node parameters, peer credential).
+type channel struct {
+	priv      ed25519.PrivateKey
+	clusterID string
+	view      *model.View
+}
+
+// channel loads the home's admin key and records; nil if the admin channel
+// inside VLESS cannot be used (no tunnel, a test's Connect, no home).
+func (a *Admin) channel() *channel {
+	if !a.vlessPossible() {
+		return nil
+	}
+	priv, err := a.Home.AdminKey()
+	if err != nil {
+		return nil
+	}
+	rep, err := a.Home.Replica()
+	if err != nil {
+		return nil
+	}
+	v, _ := model.NewView(rep)
+	return &channel{priv: priv, clusterID: rep.ClusterID(), view: v}
+}
+
+// vlessPossible: sessions can go inside VLESS.
+func (a *Admin) vlessPossible() bool { return a.Tunnel != nil && a.Connect == nil }
+
+// endpoint returns the VLESS endpoint of node, if the records allow one: a
+// live node record with VLESS settings and a peering record.
+func (ch *channel) endpoint(node string) (VLESSEndpoint, error) {
+	n := ch.view.Nodes[node]
+	switch {
+	case n == nil:
+		return VLESSEndpoint{}, errors.New("no node record")
+	case n.VLESS == nil || len(n.VLESS.ShortIDs) == 0:
+		return VLESSEndpoint{}, errors.New("no VLESS settings")
+	case ch.view.Peering == nil:
+		return VLESSEndpoint{}, errors.New("the cluster has no peering record yet")
+	}
+	fp := n.VLESS.Fingerprint
+	if fp == "" {
+		fp = "chrome"
+	}
+	return VLESSEndpoint{NodeID: node, Address: n.Address, Port: n.VLESS.Port, SNI: n.VLESS.SNI,
+		PublicKey: n.VLESS.PublicKey, ShortID: n.VLESS.ShortIDs[0], Fingerprint: fp, UUID: ch.view.Peering.VLESSUUID}, nil
+}
+
+// connect opens an agent API session to srv (docs/M3.md, 7.7): inside
+// VLESS first, then over SSH if that fails and the home can log in to the
+// server (srv.Host set). A server the home cannot log in to is reachable
+// only inside VLESS.
 func (a *Admin) connect(ctx context.Context, srv admin.Server) (*Session, error) {
+	return a.connectWith(ctx, srv, a.channel())
+}
+
+func (a *Admin) connectWith(ctx context.Context, srv admin.Server, ch *channel) (*Session, error) {
 	if a.Connect != nil {
 		return a.Connect(ctx, srv)
+	}
+	var vErr error
+	if ch != nil && a.Tunnel != nil {
+		if s, err := a.connectVLESS(ctx, srv, ch); err == nil {
+			return s, nil
+		} else {
+			vErr = err
+		}
+	}
+	if srv.Host == "" {
+		if vErr == nil {
+			vErr = errors.New("not possible from here")
+		}
+		return nil, fmt.Errorf("%s: inside VLESS: %v (and this home cannot log in to it over SSH)", srv.Name, vErr)
+	}
+	s, err := a.connectSSH(ctx, srv)
+	if err != nil {
+		if vErr != nil {
+			return nil, fmt.Errorf("%w (inside VLESS: %v)", err, vErr)
+		}
+		return nil, err
+	}
+	if vErr != nil {
+		s.VLESSError = vErr.Error()
+	}
+	return s, nil
+}
+
+// connectVLESS opens a session inside VLESS: a tunnel to the node as the
+// peer user, every request signed with the admin key for this node. The
+// first call (info) checks that the node serves the admin API there and is
+// the node asked for (Reality has authenticated it by its public key).
+func (a *Admin) connectVLESS(ctx context.Context, srv admin.Server, ch *channel) (*Session, error) {
+	ep, err := ch.endpoint(srv.NodeID)
+	if err != nil {
+		return nil, err
+	}
+	timeout := a.VLESSTimeout
+	if timeout == 0 {
+		timeout = DefaultVLESSTimeout
+	}
+	octx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	dial, stop, err := a.Tunnel(octx, ep)
+	if err != nil {
+		return nil, err
+	}
+	api := agentapi.NewClient(agentapi.AdminServiceHost, func(ctx context.Context, network, _ string) (net.Conn, error) {
+		// Always the service name through the tunnel, never a local
+		// resolution.
+		return dial(ctx, network, agentapi.AdminServiceAddr)
+	})
+	me := string(state.KeyIDOf(ch.priv.Public().(ed25519.PublicKey)))
+	api.Sign = agentapi.AdminSigner(ch.priv, ch.clusterID, me, srv.NodeID, time.Now)
+	info, err := api.Info(octx)
+	if err != nil {
+		stop()
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err // the request is always the same: say only what went wrong
+		}
+		return nil, err
+	}
+	if info.NodeID != srv.NodeID {
+		stop()
+		return nil, fmt.Errorf("answered as node %s", info.NodeID)
+	}
+	return &Session{Server: srv, API: api, Path: PathVLESS, CloseFunc: func() { api.HTTP.CloseIdleConnections(); stop() }}, nil
+}
+
+// connectSSH opens a session over SSH as root with the cluster key and the
+// pinned host key.
+func (a *Admin) connectSSH(ctx context.Context, srv admin.Server) (*Session, error) {
+	if a.SSHConnect != nil {
+		s, err := a.SSHConnect(ctx, srv)
+		if s != nil {
+			s.Path = PathSSH
+		}
+		return s, err
 	}
 	signer, _, err := a.Home.ClusterSSH()
 	if err != nil {
@@ -223,17 +410,44 @@ func (a *Admin) connect(ctx context.Context, srv admin.Server) (*Session, error)
 		API:       agentapi.NewClient("", c.DialContext),
 		Run:       func(ctx context.Context, cmd string) error { _, err := c.Run(ctx, cmd, nil); return err },
 		CloseFunc: func() { c.Close() },
+		Path:      PathSSH,
 	}, nil
+}
+
+// connectAll opens sessions to the servers at once (each may take up to
+// the VLESS and SSH timeouts), in their order.
+func (a *Admin) connectAll(ctx context.Context, servers []admin.Server, ch *channel) ([]*Session, []error) {
+	sessions, errs := make([]*Session, len(servers)), make([]error, len(servers))
+	var wg sync.WaitGroup
+	for i, srv := range servers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sessions[i], errs[i] = a.connectWith(ctx, srv, ch)
+		}()
+	}
+	wg.Wait()
+	return sessions, errs
 }
 
 // cluster is the admin's working state for one operation.
 type cluster struct {
-	a        *Admin
-	ctx      context.Context
-	priv     ed25519.PrivateKey
-	rep      *state.Replica
+	a    *Admin
+	ctx  context.Context
+	priv ed25519.PrivateKey
+	rep  *state.Replica
+	// servers are the home's servers (it can log in to them); remote the
+	// live nodes of the records it cannot log in to but reaches inside
+	// VLESS (empty without a Tunnel), docs/M3.md 7.7.
 	servers  []admin.Server
+	remote   []admin.Server
 	sessions []*Session
+}
+
+// all returns the servers an operation addresses: the home's, then the
+// remote ones.
+func (c *cluster) all() []admin.Server {
+	return append(append([]admin.Server(nil), c.servers...), c.remote...)
 }
 
 // open loads the local state and, if online, connects to every server and
@@ -255,19 +469,56 @@ func (a *Admin) open(ctx context.Context, online bool) (*cluster, error) {
 	if !online {
 		return c, nil
 	}
-	for _, srv := range servers {
-		s, err := a.connect(ctx, srv)
-		if err != nil {
-			c.logf("warning: %v", err)
-			continue
+	var ch *channel
+	if a.vlessPossible() {
+		view, _ := model.NewView(rep)
+		ch = &channel{priv: priv, clusterID: rep.ClusterID(), view: view}
+		for _, id := range unmanagedNodes(view, servers) {
+			if n := view.Nodes[id]; n.VLESS != nil {
+				c.remote = append(c.remote, admin.Server{Name: n.Name, NodeID: id})
+			}
 		}
-		if err := c.sync(ctx, s); err != nil {
-			c.logf("warning: %s: sync: %v", srv.Name, err)
-			s.Close()
-			continue
-		}
-		c.sessions = append(c.sessions, s)
 	}
+	targets := c.all()
+	sessions, errs := a.connectAll(ctx, targets, ch)
+	var retry []admin.Server
+	for i, srv := range targets {
+		if errs[i] != nil {
+			c.logf("warning: %v", errs[i])
+			retry = append(retry, srv)
+			continue
+		}
+		if err := c.sync(ctx, sessions[i]); err != nil {
+			c.logf("warning: %s: sync: %v", srv.Name, err)
+			sessions[i].Close()
+			continue
+		}
+		c.sessions = append(c.sessions, sessions[i])
+	}
+	// The sync may have brought a new peer credential (another admin
+	// removed a node as compromised, docs/M3.md 7.3): the servers not
+	// reached inside VLESS with the old one get another try.
+	if ch != nil && len(retry) > 0 && len(c.sessions) > 0 {
+		view, _ := model.NewView(rep)
+		if view.Peering != nil && (ch.view.Peering == nil || ch.view.Peering.VLESSUUID != view.Peering.VLESSUUID) {
+			c.logf("the peer credential changed; trying again inside VLESS")
+			ch = &channel{priv: priv, clusterID: rep.ClusterID(), view: view}
+			sessions, errs := a.connectAll(ctx, retry, ch)
+			for i, srv := range retry {
+				if errs[i] != nil {
+					c.logf("warning: %v", errs[i])
+					continue
+				}
+				if err := c.sync(ctx, sessions[i]); err != nil {
+					c.logf("warning: %s: sync: %v", srv.Name, err)
+					sessions[i].Close()
+					continue
+				}
+				c.sessions = append(c.sessions, sessions[i])
+			}
+		}
+	}
+	c.logPaths()
 	if len(c.sessions) > 0 {
 		c.ensurePeering(ctx)
 	}
@@ -317,6 +568,28 @@ func (c *cluster) newPeering() ([]state.Record, error) {
 }
 
 func (c *cluster) logf(format string, a ...any) { logf(c.ctx, format, a...) }
+
+// logPaths says in the operation log how each connected server was
+// reached (docs/M3.md, 7.7): "connected: vps1 inside VLESS, vps3 over SSH
+// (inside VLESS: ...)". Sessions a test made have no path: no line.
+func (c *cluster) logPaths() {
+	var parts []string
+	for _, s := range c.sessions {
+		switch s.Path {
+		case PathVLESS:
+			parts = append(parts, s.Server.Name+" inside VLESS")
+		case PathSSH:
+			p := s.Server.Name + " over SSH"
+			if s.VLESSError != "" {
+				p += " (inside VLESS: " + s.VLESSError + ")"
+			}
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) > 0 {
+		c.logf("connected: %s", strings.Join(parts, ", "))
+	}
+}
 
 func (c *cluster) Close() {
 	for _, s := range c.sessions {
@@ -373,7 +646,8 @@ func (c *cluster) commit(ctx context.Context, recs ...state.Record) error {
 	if err := c.a.Home.SaveReplica(c.rep); err != nil {
 		return err
 	}
-	if len(c.servers) == 0 {
+	all := c.all()
+	if len(all) == 0 {
 		c.logf("no servers yet; saved locally, will be sent on \"server add\"")
 		return nil
 	}
@@ -394,10 +668,10 @@ func (c *cluster) commit(ctx context.Context, recs ...state.Record) error {
 			delivered++
 		}
 	}
-	c.logf("delivered to %d of %d servers", delivered, len(c.servers))
+	c.logf("delivered to %d of %d servers", delivered, len(all))
 	if delivered > 0 {
 		// The servers exchange records with each other (docs/M3.md, 3.6).
-		for _, srv := range c.servers {
+		for _, srv := range all {
 			if !reached[srv.Name] {
 				c.logf("  %s: not reached; it gets the change from the other servers", srv.Name)
 			}

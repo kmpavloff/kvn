@@ -235,11 +235,13 @@ func TestRenderClientAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := m.Routing.Rules
-	// The peer user is blocked even without a peer listener.
-	if r[0].OutboundTag != "block" || len(r[0].User) != 1 || r[0].User[0] != "kvn.peer" || len(r[0].Domain) != 0 {
+	// The peer user is blocked even without a peer listener, and the admin
+	// service name for everybody else even without an admin listener.
+	if r[0].OutboundTag != "block" || len(r[0].User) != 1 || r[0].User[0] != "kvn.peer" || len(r[0].Domain) != 0 ||
+		r[1].OutboundTag != "block" || len(r[1].User) != 0 || len(r[1].Domain) != 1 || r[1].Domain[0] != "full:admin.kvn.invalid" {
 		t.Fatalf("rules: %+v", r)
 	}
-	r = r[1:]
+	r = r[2:]
 	if len(r) != 5 ||
 		r[0].OutboundTag != TagEnrollAPI || r[0].User[0] != "kvn.enroll" || r[0].Domain[0] != "full:api.kvn.invalid" ||
 		r[1].OutboundTag != "block" || r[1].User[0] != "kvn.enroll" || len(r[1].Domain) != 0 || len(r[1].IP) != 0 ||
@@ -272,6 +274,7 @@ func TestRenderPeers(t *testing.T) {
 	cfg := testConfig(t, "127.0.0.1:10085", 443)
 	cfg.ClientAPIAddr, cfg.EnrollAPIAddr = "127.0.0.1:7071", "127.0.0.1:7072"
 	cfg.PeerAPIAddr, cfg.PeerProxyAddr = "127.0.0.1:7073", "127.0.0.1:7074"
+	cfg.AdminVLESSAddr = "127.0.0.1:7075"
 	cfg.Peers = []Peer{
 		{NodeID: "bbbbbbbbbbbbbbbb", Address: "198.51.100.2", Port: 8443, SNI: "b.example", PublicKey: "pkb", ShortID: "02", UUID: "33333333-3333-4333-8333-333333333333"},
 		{NodeID: "aaaaaaaaaaaaaaaa", Address: "198.51.100.1", Port: 443, SNI: "a.example", PublicKey: "pka", ShortID: "01", Fingerprint: "firefox", UUID: "33333333-3333-4333-8333-333333333333"},
@@ -327,8 +330,10 @@ func TestRenderPeers(t *testing.T) {
 		{TagPeerOut, "", "full:aaaaaaaaaaaaaaaa.peer.kvn.invalid", "peer-aaaaaaaaaaaaaaaa"},
 		{TagPeerOut, "", "full:bbbbbbbbbbbbbbbb.peer.kvn.invalid", "peer-bbbbbbbbbbbbbbbb"},
 		{TagPeerOut, "", "", "block"},
+		{"", "kvn.peer", "full:admin.kvn.invalid", TagAdminAPI},
 		{"", "kvn.peer", "domain:peer.kvn.invalid", TagPeerAPI},
 		{"", "kvn.peer", "", "block"},
+		{"", "", "full:admin.kvn.invalid", "block"},
 		{"", "kvn.enroll", "full:api.kvn.invalid", TagEnrollAPI},
 	}
 	for i, w := range want {
@@ -338,8 +343,8 @@ func TestRenderPeers(t *testing.T) {
 			t.Fatalf("rule %d: %+v, want %+v", i, g, w)
 		}
 	}
-	if r[3].Network != "tcp" {
-		t.Fatalf("peer listener rule: %+v", r[3])
+	if r[3].Network != "tcp" || r[4].Network != "tcp" {
+		t.Fatalf("admin and peer listener rules: %+v %+v", r[3], r[4])
 	}
 	outs := map[string]int{}
 	for i, o := range m.Outbounds {
@@ -347,6 +352,9 @@ func TestRenderPeers(t *testing.T) {
 	}
 	if m.Outbounds[outs[TagPeerAPI]].Settings.Redirect != "127.0.0.1:7073" {
 		t.Fatalf("peer API outbound: %+v", m.Outbounds[outs[TagPeerAPI]])
+	}
+	if m.Outbounds[outs[TagAdminAPI]].Settings.Redirect != "127.0.0.1:7075" {
+		t.Fatalf("admin API outbound: %+v", m.Outbounds[outs[TagAdminAPI]])
 	}
 	a := m.Outbounds[outs["peer-aaaaaaaaaaaaaaaa"]]
 	if a.Protocol != "vless" || len(a.Settings.Vnext) != 1 || a.Settings.Vnext[0].Address != "198.51.100.1" ||

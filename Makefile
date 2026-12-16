@@ -5,9 +5,12 @@ LDFLAGS := -s -w -X kvn/internal/version.Version=$(VERSION)
 	app-assets app-macos app-android app-test
 
 # CLI for this machine plus agents for both node architectures, side by side
-# in bin/ (kvn finds kvn-agent-linux-* next to itself).
+# in bin/ (kvn finds kvn-agent-linux-* next to itself). The CLI is built
+# from the core module (core/cmd/kvn): it links the xray engine for the
+# admin channel inside VLESS (cmd/kvn in the root module is the same CLI
+# over SSH only).
 build: agents
-	go build -trimpath -ldflags "$(LDFLAGS)" -o bin/kvn ./cmd/kvn
+	cd core && go build -trimpath -ldflags "$(LDFLAGS)" -o ../bin/kvn ./cmd/kvn
 
 agents:
 	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/kvn-agent-linux-amd64 ./cmd/kvn-agent

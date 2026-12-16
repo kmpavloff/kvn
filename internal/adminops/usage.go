@@ -60,7 +60,7 @@ func (a *Admin) Usage(ctx context.Context, period string) ([]UsageRow, error) {
 		return nil, err
 	}
 	defer c.Close()
-	if len(c.sessions) == 0 && len(c.servers) > 0 {
+	if len(c.sessions) == 0 && len(c.all()) > 0 {
 		return nil, errorf(CodeServerUnreachable, "no server reachable")
 	}
 	v := c.view()

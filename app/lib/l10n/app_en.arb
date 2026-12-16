@@ -296,6 +296,9 @@
   "serverDisk": "Disk",
   "serverUptime": "Running for",
   "serverVersions": "Versions",
+  "serverChannel": "Managed through",
+  "serverChannelVless": "the VPN channel (VLESS)",
+  "serverChannelSsh": "SSH",
   "serverRemove": "Remove server",
   "serverRemoveTitle": "Remove {name}?",
   "@serverRemoveTitle": {
@@ -1227,7 +1230,7 @@
   },
   "serverPeerNever": "no exchange yet",
   "serverOutdatedNote": "The agent on this server is older than this app. Upgrade it.",
-  "serverNotManagedNote": "This device cannot log in to this server: it was not added or recovered here. You can change its role or remove it, but not upgrade it.",
+  "serverNotManagedNote": "This device has no SSH access to this server: it was not added or recovered here. It is managed through the VPN channel like the others; only its agent cannot be upgraded from here.",
   "serverRoleTitle": "For clients",
   "serverSetActive": "Return to service",
   "serverSetActiveText": "Clients get this server again.",

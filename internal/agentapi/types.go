@@ -5,7 +5,9 @@
 // In M1 the API listens on 127.0.0.1 on the node only and is reached
 // through an SSH port forward. Reads are unauthenticated (only local users
 // and SSH-authenticated admins can reach them); every mutation is an
-// admin-signed state.Record that the agent verifies.
+// admin-signed state.Record that the agent verifies. Since M3.6 the same
+// API is also served inside VLESS, every request signed by an admin key
+// (adminauth.go).
 package agentapi
 
 import (

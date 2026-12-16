@@ -269,18 +269,21 @@ func (a *Admin) ServerRemove(ctx context.Context, req ServerRemoveRequest) (*Ser
 			others = append(others, s)
 		}
 	}
-	servers := c.servers[:0:0]
-	for _, s := range c.servers {
-		if s.NodeID != t.nodeID {
-			servers = append(servers, s)
+	without := func(list []admin.Server) []admin.Server {
+		out := list[:0:0]
+		for _, s := range list {
+			if s.NodeID != t.nodeID {
+				out = append(out, s)
+			}
 		}
+		return out
 	}
-	c.sessions, c.servers = others, servers
+	c.sessions, c.servers, c.remote = others, without(c.servers), without(c.remote)
 	if self != nil {
 		defer func() { c.sessions = append(c.sessions, self) }()
 	}
 	if len(recs) > 0 {
-		if len(servers) == 0 {
+		if len(c.all()) == 0 {
 			if err := a.Home.SaveReplica(c.rep); err != nil {
 				return nil, err
 			}
@@ -299,8 +302,26 @@ func (a *Admin) ServerRemove(ctx context.Context, req ServerRemoveRequest) (*Ser
 	case req.KeepFiles:
 	case self == nil && t.srv != nil:
 		warn("%s is not reachable: kvn stays installed there; it stops serving when it hears of its removal from another server", t.name)
-	case self != nil && self.Run != nil:
-		if err := self.Run(ctx, uninstallCmd); err != nil {
+	case self != nil && t.srv == nil:
+		warn("this home cannot log in to %s over SSH: kvn stays installed there; it has stopped serving", t.name)
+	case self != nil:
+		// Uninstalling needs root on the host: over SSH, also when the
+		// session went inside VLESS.
+		run := self.Run
+		if run == nil {
+			ss, err := a.connectSSH(ctx, *t.srv)
+			if err == nil && ss.Run == nil {
+				ss.Close()
+				err = errors.New("no shell over this connection")
+			}
+			if err != nil {
+				warn("uninstall from %s failed: cannot log in over SSH: %v", t.name, err)
+				break
+			}
+			defer ss.Close()
+			run = ss.Run
+		}
+		if err := run(ctx, uninstallCmd); err != nil {
 			warn("uninstall from %s failed: %v", t.name, err)
 		} else {
 			res.Uninstalled = true
@@ -510,13 +531,28 @@ func (a *Admin) waitPeers(ctx context.Context, srv admin.Server, want map[string
 	pending := []string{}
 	lastErr := ""
 	reported := ""
+	// One session for the whole wait while it works (inside VLESS or over
+	// SSH, as any session): the agent and xray restart during the upgrade,
+	// so a failed call drops it and the next poll connects again.
+	var s *Session
+	defer func() {
+		if s != nil {
+			s.Close()
+		}
+	}()
 	for {
 		pending, lastErr = pending[:0], ""
-		s, err := a.connect(ctx, srv)
+		var err error
+		if s == nil {
+			s, err = a.connect(ctx, srv)
+		}
 		if err == nil {
 			var h *agentapi.Health
 			h, err = s.API.Health(ctx)
-			s.Close()
+			if err != nil {
+				s.Close()
+				s = nil
+			}
 			if err == nil {
 				if since.IsZero() {
 					since = h.Time
@@ -586,7 +622,8 @@ func outdated(h *agentapi.Health) bool {
 	if c, ok := version.Compare(h.AgentVersion, version.Version); ok && c < 0 {
 		return true
 	}
-	for _, f := range []string{agentapi.FeatureReenroll, agentapi.FeaturePeers, agentapi.FeatureEnrollObs, agentapi.FeatureNodeRemoval} {
+	for _, f := range []string{agentapi.FeatureReenroll, agentapi.FeaturePeers, agentapi.FeatureEnrollObs, agentapi.FeatureNodeRemoval,
+		agentapi.FeatureAdminVLESS} {
 		if !h.Info.Has(f) {
 			return true
 		}

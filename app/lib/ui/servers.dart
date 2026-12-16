@@ -20,7 +20,10 @@ import 'theme.dart';
   final h = health;
   if (h == null) return null;
   String age(int sec) => formatAge(l, sec);
-  if (!s.managed || h.problem == 'not_managed') {
+  // A server this device cannot log in to is managed inside VLESS like any
+  // other (docs/M3.md, 7.7); only when that is not possible either (its
+  // agent is older, or no channel) it is "not managed from here".
+  if (h.problem == 'not_managed') {
     return (h.hasVia ? l.serversNotManagedVia(h.viaName, age(h.viaAgeSec)) : l.serversNotManaged, Tone.neutral);
   }
   if (h.problem.isNotEmpty) {
@@ -622,6 +625,12 @@ class _ServerDetailScreenState extends State<ServerDetailScreen> with Loading<Se
                     ),
                     InfoRow(label: l.serverUptime, value: formatDuration(l, h.uptimeSec)),
                     InfoRow(label: l.serverVersions, value: 'kvn ${h.agentVersion} · xray ${h.xrayVersion}'),
+                    if (h.path.isNotEmpty)
+                      InfoRow(
+                        key: const Key('server.channel'),
+                        label: l.serverChannel,
+                        value: h.path == 'vless' ? l.serverChannelVless : l.serverChannelSsh,
+                      ),
                   ],
                 ),
               ),

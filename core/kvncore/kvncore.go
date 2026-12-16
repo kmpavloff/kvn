@@ -35,6 +35,7 @@ import (
 
 	"kvn/core/client"
 	"kvn/core/engine"
+	"kvn/core/internal/admintunnel"
 	"kvn/core/internal/callapi"
 	"kvn/core/internal/vpnhost"
 	"kvn/internal/admin"
@@ -161,6 +162,9 @@ func open(cfg config, storageKey []byte, deliver func(string)) (*Core, error) {
 	}
 	ops := adminops.New(home)
 	ops.Xray = xray
+	// Everyday admin work goes inside VLESS, SSH stays for installing,
+	// upgrading and uninstalling (docs/M3.md, 7.7).
+	ops.Tunnel = admintunnel.Open
 	ops.AgentBinary = func(goarch string) ([]byte, error) {
 		if cfg.AgentDir == "" {
 			return nil, &adminops.Error{Code: adminops.CodeAgentBinary, Err: errors.New("no agent_dir configured: the kvn-agent binaries are needed to set up a server")}

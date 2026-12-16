@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 
+	"kvn/internal/agentapi"
 	"kvn/internal/clientapi"
 	"kvn/internal/model"
 	"kvn/internal/peerapi"
@@ -45,6 +46,10 @@ type ServerConfig struct {
 	// neighbours through (empty: none). Each neighbour's service name leads
 	// to that neighbour's outbound; nothing else is reachable through it.
 	PeerProxyAddr string
+	// AdminVLESSAddr is the agent's loopback admin listener inside VLESS
+	// (docs/M3.md, 7.7): the peer user reaches it, and only it, by the
+	// admin service name (empty: nobody does).
+	AdminVLESSAddr string
 	// Peers are the neighbours' outbounds (static: a change restarts xray).
 	Peers []Peer
 }
@@ -68,6 +73,7 @@ const (
 	TagEnrollAPI = "client-api-enroll"
 	TagPeerAPI   = "peer-api"
 	TagPeerOut   = "peer-out"
+	TagAdminAPI  = "admin-api"
 )
 
 // PeerOutboundTag is the tag of a neighbour's outbound.
@@ -137,6 +143,16 @@ func Render(c ServerConfig) ([]byte, error) {
 			"port":     int(ap.Port()),
 			"protocol": "http",
 			"settings": map[string]any{},
+			// Route by what the neighbour will route by: its VLESS inbound
+			// sniffs the first bytes (HTTP Host, TLS SNI), so a CONNECT to
+			// a neighbour's peer name carrying another name inside (the
+			// admin service name) is blocked here instead of being routed
+			// there by that name.
+			"sniffing": map[string]any{
+				"enabled":      true,
+				"destOverride": []string{"http", "tls"},
+				"routeOnly":    true,
+			},
 		})
 	}
 	outbounds := []any{
@@ -157,7 +173,7 @@ func Render(c ServerConfig) ([]byte, error) {
 		map[string]any{"tag": "block", "protocol": "blackhole"},
 	}
 	rules := append(peerRules(c), clientAPIRules(c)...)
-	for _, x := range []struct{ tag, addr string }{{TagClientAPI, c.ClientAPIAddr}, {TagEnrollAPI, c.EnrollAPIAddr}, {TagPeerAPI, c.PeerAPIAddr}} {
+	for _, x := range []struct{ tag, addr string }{{TagClientAPI, c.ClientAPIAddr}, {TagEnrollAPI, c.EnrollAPIAddr}, {TagPeerAPI, c.PeerAPIAddr}, {TagAdminAPI, c.AdminVLESSAddr}} {
 		if x.addr != "" {
 			outbounds = append(outbounds, clientAPIOutbound(x.tag, x.addr))
 		}
@@ -229,10 +245,16 @@ func clientAPIRules(c ServerConfig) []any {
 //  1. the peer-out proxy to a neighbour's service name -> that neighbour's
 //     outbound (one rule per neighbour);
 //  2. the peer-out proxy, anything else -> block;
-//  3. the peer user (from a neighbour, on the VPN inbound) to a name under
+//  3. the peer user to the admin service name -> the admin listener inside
+//     VLESS (the admin calls in with the peer credential, docs/M3.md 7.7;
+//     every request there must carry an admin signature);
+//  4. the peer user (from a neighbour, on the VPN inbound) to a name under
 //     the peer domain -> the peer listener;
-//  4. the peer user, anything else -> block (no Internet, no client API,
-//     nothing else on the node).
+//  5. the peer user, anything else -> block (no Internet, no client API,
+//     nothing else on the node);
+//  6. anybody else to the admin service name -> block (devices and the
+//     enrollment user never reach the admin listener, whatever the
+//     address: its outbound is the only way to it).
 func peerRules(c ServerConfig) []any {
 	var rules []any
 	if c.PeerProxyAddr != "" {
@@ -243,11 +265,16 @@ func peerRules(c ServerConfig) []any {
 		rules = append(rules, map[string]any{"inboundTag": []string{TagPeerOut}, "outboundTag": "block"})
 	}
 	user := []string{model.PeerUserID}
+	admin := []string{"full:" + agentapi.AdminServiceHost}
+	if c.AdminVLESSAddr != "" {
+		rules = append(rules, map[string]any{"user": user, "domain": admin, "network": "tcp", "outboundTag": TagAdminAPI})
+	}
 	if c.PeerAPIAddr != "" {
 		rules = append(rules, map[string]any{"user": user, "domain": []string{"domain:" + peerapi.Domain},
 			"network": "tcp", "outboundTag": TagPeerAPI})
 	}
-	return append(rules, map[string]any{"user": user, "outboundTag": "block"})
+	return append(rules, map[string]any{"user": user, "outboundTag": "block"},
+		map[string]any{"domain": admin, "outboundTag": "block"})
 }
 
 func sortedPeers(ps []Peer) []Peer {

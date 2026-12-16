@@ -185,6 +185,21 @@ func (r *Replica) Granted(key KeyID) bool {
 	return key == r.rootID || ok && !g.Deleted
 }
 
+// AdminKey returns the public key of a current admin: the root key, or a
+// key with a live grant; nil otherwise (unknown or revoked).
+func (r *Replica) AdminKey(key KeyID) ed25519.PublicKey {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if key == r.rootID {
+		return r.root
+	}
+	g, ok := r.records[recKey(KindAdmin, string(key))]
+	if !ok || g.Deleted || len(g.Payload) != ed25519.PublicKeySize {
+		return nil
+	}
+	return ed25519.PublicKey(g.Payload)
+}
+
 // List returns live (not deleted) records of a kind, sorted by ID.
 func (r *Replica) List(kind string) []Record {
 	var out []Record

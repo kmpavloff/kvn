@@ -33,7 +33,8 @@ import (
 
 const defaultData = "/var/lib/kvn"
 
-// Default client API and peer listeners (next to the admin API on 7070).
+// Default client API, peer and admin-inside-VLESS listeners (next to the
+// admin API on 7070).
 const (
 	DefaultClientAPIAddr = "127.0.0.1:7071"
 	DefaultEnrollAPIAddr = "127.0.0.1:7072"
@@ -195,6 +196,7 @@ func cmdRun(args []string) error {
 	clientListen := fs.String("client-api", DefaultClientAPIAddr, "client API listener for devices (loopback only; reached through xray)")
 	enrollListen := fs.String("enroll-api", DefaultEnrollAPIAddr, "client API listener for the enrollment user (loopback only; reached through xray)")
 	peerListen := fs.String("peer-api", DefaultPeerAPIAddr, "listener for neighbour nodes (loopback only; reached through xray as the peer user)")
+	adminVLESS := fs.String("admin-vless-api", agentapi.DefaultVLESSAddr, "listener of the admin API inside VLESS, every request signed by an admin key (loopback only; reached through xray as the peer user; empty: none)")
 	peerProxy := fs.String("peer-proxy", DefaultPeerProxyAddr, "xray HTTP proxy inbound the agent reaches its neighbours through (loopback only; empty: no exchange with neighbours)")
 	xrayBin := fs.String("xray-bin", "/usr/local/lib/kvn/xray", "xray binary")
 	xrayConfig := fs.String("xray-config", "/etc/kvn/xray.json", "xray config file written by the agent")
@@ -213,6 +215,11 @@ func cmdRun(args []string) error {
 
 	for _, addr := range []string{*listen, *clientListen, *enrollListen, *peerListen} {
 		if err := requireLoopback(addr); err != nil {
+			return err
+		}
+	}
+	if *adminVLESS != "" {
+		if err := requireLoopback(*adminVLESS); err != nil {
 			return err
 		}
 	}
@@ -273,6 +280,7 @@ func cmdRun(args []string) error {
 		EnrollAPIAddr:  *enrollListen,
 		PeerAPIAddr:    *peerListen,
 		PeerProxyAddr:  *peerProxy,
+		AdminVLESSAddr: *adminVLESS,
 		PeerTransport:  peerTransport,
 		AgentVersion:   version.Version,
 		PollInterval:   *poll,
@@ -285,9 +293,9 @@ func cmdRun(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// The admin API, the two client API listeners and the peer listener
+	// The admin API, the two client API listeners, the peer listener
 	// (separate muxes without admin methods; xray picks the listener by
-	// VLESS user).
+	// VLESS user) and the admin API inside VLESS (admin signatures only).
 	servers := []struct {
 		name, addr string
 		srv        *http.Server
@@ -301,6 +309,12 @@ func cmdRun(args []string) error {
 		{"client api", *clientListen, agent.NewClientServer(a.ClientHandler())},
 		{"enroll api", *enrollListen, agent.NewClientServer(a.EnrollHandler())},
 		{"peer api", *peerListen, agent.NewPeerServer(a.PeerHandler())},
+	}
+	if *adminVLESS != "" {
+		servers = append(servers, struct {
+			name, addr string
+			srv        *http.Server
+		}{"admin api inside vless", *adminVLESS, agent.NewAdminVLESSServer(a.AdminVLESSHandler())})
 	}
 	for _, s := range servers {
 		ln, err := net.Listen("tcp", s.addr)
@@ -316,7 +330,7 @@ func cmdRun(args []string) error {
 	}
 	log.Info("kvn-agent started", "version", version.Version, "node", a.Identity().NodeID(),
 		"listen", *listen, "client_api", *clientListen, "enroll_api", *enrollListen,
-		"peer_api", *peerListen, "peer_proxy", *peerProxy)
+		"peer_api", *peerListen, "peer_proxy", *peerProxy, "admin_vless_api", *adminVLESS)
 	err = a.Run(ctx)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

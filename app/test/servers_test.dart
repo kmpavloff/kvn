@@ -63,6 +63,7 @@ Map<String, Object?> _health({
 List<Map<String, Object?>> _statuses() => [
   {
     'name': 'vps1',
+    'path': 'vless',
     'health': _health(peers: [_peer('vps2'), _peer('vps3')]),
   },
   {
@@ -191,6 +192,19 @@ void main() {
         'Not managed from this device',
         Tone.neutral,
       ));
+      // No SSH from here, but reached inside VLESS: like any other server.
+      expect(
+        serverLine(
+          en,
+          info(managed: false),
+          h({
+            'path': 'vless',
+            'health': _health(peers: [_peer('vps2')]),
+          }),
+        ),
+        ('In sync', Tone.good),
+      );
+      expect(serverLine(en, info(managed: false), h({'problem': 'unreachable'})), ('Not responding', Tone.bad));
       final down = h({
         'health': {..._health(), 'xray_running': false},
       });
@@ -274,6 +288,14 @@ void main() {
 
   testWidgets('detail: health from a neighbour report, outdated agent, not managed', (tester) async {
     await _pump(tester, _fleet());
+    await tester.tap(find.byKey(const Key('server.vps1')));
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: find.byKey(const Key('server.channel')), matching: find.text('the VPN channel (VLESS)')),
+      findsOneWidget,
+    );
+    await tester.pageBack();
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('server.vps2')));
     await tester.pumpAndSettle();
     expect(find.text('As reported by vps1 40 s ago'), findsOneWidget);

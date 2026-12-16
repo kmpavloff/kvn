@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"kvn/internal/agentapi"
 	"kvn/internal/clientapi"
 	"kvn/internal/model"
 	"kvn/internal/peerapi"
@@ -32,7 +33,12 @@ import (
 //   - the peer user reaches only the peer listener of the node it connects
 //     to: not the client API, not the enrollment listener, not loopback,
 //     not the Internet;
-//   - a device reaches neither the peer listener nor the peer-out proxy.
+//   - a device reaches neither the peer listener nor the peer-out proxy;
+//   - the admin listener inside VLESS (docs/M3.md, 7.7): the peer user,
+//     whose credential the admin calls in with, reaches it by the admin
+//     service name, and nothing else on the node through it; a device, the
+//     enrollment user and the peer-out proxy reach it neither by the name
+//     (whatever the address it is put on) nor by its address.
 func TestRealXrayPeerRouting(t *testing.T) {
 	bin := xrayBin(t)
 	dir := t.TempDir()
@@ -67,13 +73,16 @@ func TestRealXrayPeerRouting(t *testing.T) {
 		cfg          ServerConfig
 		proxy        string
 		client, peer string // listener addresses
+		admin        string // the admin listener inside VLESS
 	}
 	mk := func(name, id string) *node {
 		priv, pub, _ := vless.GenerateRealityKey()
-		n := &node{id: id, pub: pub, port: freePort(t), client: listener("client-" + name), peer: listener("peer-" + name)}
+		n := &node{id: id, pub: pub, port: freePort(t), client: listener("client-" + name), peer: listener("peer-" + name),
+			admin: listener("vadmin-" + name)}
 		n.proxy = "127.0.0.1:" + strconv.Itoa(freePort(t))
 		n.cfg = ServerConfig{APIAddr: "127.0.0.1:" + strconv.Itoa(freePort(t)),
 			ClientAPIAddr: n.client, EnrollAPIAddr: listener("enroll-" + name), PeerAPIAddr: n.peer, PeerProxyAddr: n.proxy,
+			AdminVLESSAddr: n.admin,
 			Inbound: &Inbound{Port: n.port, SNI: "test.local", Dest: dest.Addr().String(), PrivateKey: priv,
 				ShortIDs: []string{sid},
 				Users: []User{{Email: "d-a", UUID: devUUID}, {Email: model.EnrollmentUserID, UUID: enrollUUID},
@@ -120,6 +129,7 @@ func TestRealXrayPeerRouting(t *testing.T) {
 	}
 	peerB := client("peer-to-b", peerUUID, b)
 	devA := client("device-to-a", devUUID, a)
+	enrollA := client("enroll-to-a", enrollUUID, a)
 
 	// Through A's peer-out proxy, as the agent calls (plain HTTP to the
 	// proxy, absolute URL).
@@ -139,8 +149,10 @@ func TestRealXrayPeerRouting(t *testing.T) {
 		}
 		return string(body), err
 	}
-	// CONNECT through the proxy, then a raw request.
-	viaConnect := func(target string, port int) (string, error) {
+	// CONNECT through the proxy, then a raw request (Host: target).
+	var viaConnectHost func(target string, port int, host string) (string, error)
+	viaConnect := func(target string, port int) (string, error) { return viaConnectHost(target, port, target) }
+	viaConnectHost = func(target string, port int, host string) (string, error) {
 		conn, err := net.DialTimeout("tcp", a.proxy, 3*time.Second)
 		if err != nil {
 			return "", err
@@ -157,7 +169,7 @@ func TestRealXrayPeerRouting(t *testing.T) {
 		if resp.StatusCode != 200 {
 			return "", fmt.Errorf("connect: %s", resp.Status)
 		}
-		fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", target)
+		fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", host)
 		r2, err := http.ReadResponse(br, nil)
 		if err != nil {
 			return "", err
@@ -191,6 +203,7 @@ func TestRealXrayPeerRouting(t *testing.T) {
 	portOf := func(addr string) int { _, p, _ := net.SplitHostPort(addr); n, _ := strconv.Atoi(p); return n }
 
 	hostB, hostC := peerapi.Host(b.id), peerapi.Host(c.id)
+	const adminHost = agentapi.AdminServiceHost
 	// Wait for everything to come up.
 	for i := 0; ; i++ {
 		_, e1 := viaProxy("http://" + hostB + peerapi.PathSync)
@@ -241,6 +254,42 @@ func TestRealXrayPeerRouting(t *testing.T) {
 		{"device -> client API still works", func() (string, error) {
 			return fetch(devA, clientapi.ServiceHost, 80, clientapi.ServiceHost)
 		}, "client-a"},
+
+		// The admin listener inside VLESS.
+		{"peer user -> admin name", func() (string, error) { return fetch(peerB, adminHost, 80, adminHost) }, "vadmin-b"},
+		{"peer user -> admin name on another port", func() (string, error) { return fetch(peerB, adminHost, 7070, adminHost) }, "vadmin-b"},
+		{"peer user -> admin listener by IP", func() (string, error) { return fetch(peerB, "127.0.0.1", portOf(b.admin), "x") }, ""},
+		{"peer user -> admin listener by IP, admin Host", func() (string, error) {
+			return fetch(peerB, "127.0.0.1", portOf(b.admin), adminHost)
+		}, "vadmin-b"}, // routed by the sniffed name, to its fixed listener: the same as by name
+		{"peer user -> loopback admin API, admin Host", func() (string, error) {
+			return fetch(peerB, "127.0.0.1", portOf(adminAddr), adminHost)
+		}, "vadmin-b"}, // never the unauthenticated admin API: the outbound goes to the admin listener only
+		{"peer user, admin name -> client API Host", func() (string, error) {
+			return fetch(peerB, adminHost, 80, clientapi.ServiceHost)
+		}, ""},
+		{"device -> admin name", func() (string, error) { return fetch(devA, adminHost, 80, adminHost) }, ""},
+		{"device -> admin name, client API Host", func() (string, error) {
+			return fetch(devA, adminHost, 80, clientapi.ServiceHost)
+		}, "client-a"}, // the sniffed name decides: the device listener, nothing more
+		{"device -> client API name, admin Host", func() (string, error) {
+			return fetch(devA, clientapi.ServiceHost, 80, adminHost)
+		}, ""},
+		{"device -> admin listener by IP", func() (string, error) { return fetch(devA, "127.0.0.1", portOf(a.admin), "x") }, ""},
+		{"device -> admin listener by IP, admin Host", func() (string, error) {
+			return fetch(devA, "127.0.0.1", portOf(a.admin), adminHost)
+		}, ""},
+		{"enrollment user -> admin name", func() (string, error) { return fetch(enrollA, adminHost, 80, adminHost) }, ""},
+		{"enrollment user -> admin listener by IP", func() (string, error) {
+			return fetch(enrollA, "127.0.0.1", portOf(a.admin), adminHost)
+		}, ""},
+		{"enrollment user -> enrollment API still works", func() (string, error) {
+			return fetch(enrollA, clientapi.ServiceHost, 80, clientapi.ServiceHost)
+		}, "enroll-a"},
+		{"proxy -> admin name", func() (string, error) { return viaProxy("http://" + adminHost + "/") }, ""},
+		{"proxy CONNECT -> admin name", func() (string, error) { return viaConnect(adminHost, 80) }, ""},
+		{"proxy -> own admin listener by IP", func() (string, error) { return viaProxy("http://" + a.admin + "/") }, ""},
+		{"proxy CONNECT -> B's peer name, admin Host", func() (string, error) { return viaConnectHost(hostB, 80, adminHost) }, ""},
 	}
 	for _, c := range checks {
 		got, err := c.do()

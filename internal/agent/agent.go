@@ -52,6 +52,10 @@ type Options struct {
 	// the agent reaches its neighbours through (empty: none).
 	PeerAPIAddr   string
 	PeerProxyAddr string
+	// AdminVLESSAddr is the loopback listener of the admin API inside VLESS
+	// (docs/M3.md, 7.7): the xray config routes the peer user with the
+	// admin service name to it (empty: not routed, feature not announced).
+	AdminVLESSAddr string
 	// PeerTransport carries calls to neighbours (requests for
 	// http://<node-id>.peer.kvn.invalid/...); nil: no exchange with
 	// neighbours. kvn-agent uses an HTTP client through PeerProxyAddr.
@@ -81,6 +85,8 @@ type Agent struct {
 
 	cs clientState // client API (client.go)
 	ps peerState   // node-to-node exchange (peer.go)
+
+	adminNonces *nonceCache // the admin API inside VLESS (adminvless.go)
 
 	reports *state.ReportSet // latest report of every node (report.go)
 	rs      reportState
@@ -152,6 +158,8 @@ func New(opt Options) (*Agent, error) {
 		usage: state.NewUsageSet(),
 		kick:  make(chan struct{}, 1),
 		ps:    newPeerState(),
+
+		adminNonces: newNonceCache(adminNoncesPerKey, maxAdminNonces),
 
 		reports:  state.NewReportSet(),
 		peerFeat: []string{peerapi.FeatureRecords, peerapi.FeatureReports, peerapi.FeatureEnrollObs},
@@ -341,7 +349,7 @@ func (a *Agent) desired() (xray.ServerConfig, map[string]policy.Decision) {
 	}
 	decisions := policy.Evaluate(view, a.usage, a.opt.Now())
 	cfg := xray.ServerConfig{APIAddr: a.opt.XrayAPIAddr, ClientAPIAddr: a.opt.ClientAPIAddr, EnrollAPIAddr: a.opt.EnrollAPIAddr,
-		PeerAPIAddr: a.opt.PeerAPIAddr, PeerProxyAddr: a.opt.PeerProxyAddr}
+		PeerAPIAddr: a.opt.PeerAPIAddr, PeerProxyAddr: a.opt.PeerProxyAddr, AdminVLESSAddr: a.opt.AdminVLESSAddr}
 	// The neighbours' outbounds, from their signed node records, with the
 	// peer user's credential.
 	for _, id := range neighbourIDs(view, a.id.NodeID()) {
@@ -739,7 +747,11 @@ func (a *Agent) agentFeatures() []string {
 	if a.obsEnabled() {
 		f = append(f, agentapi.FeatureEnrollObs)
 	}
-	return append(f, agentapi.FeatureNodeRemoval)
+	f = append(f, agentapi.FeatureNodeRemoval)
+	if a.opt.AdminVLESSAddr != "" {
+		f = append(f, agentapi.FeatureAdminVLESS)
+	}
+	return f
 }
 
 // runtimeStatus returns fields for the health report.

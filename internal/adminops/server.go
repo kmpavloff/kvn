@@ -338,11 +338,13 @@ type ServerInfo struct {
 	SNI       string `json:"sni,omitempty"`
 	// HostKey is the pinned SSH host key fingerprint.
 	HostKey string `json:"host_key"`
-	// Managed: this home can log in to the server (it is in the home's
-	// server list). A node of the cluster's records that is not (e.g. not
-	// recovered yet after a root recovery, docs/M3.md 7.6) is listed with
-	// Managed false and without Host: it can be shown, set and removed,
-	// not upgraded.
+	// Managed: this home can log in to the server over SSH (it is in the
+	// home's server list). A node of the cluster's records that is not
+	// (e.g. not recovered yet after a root recovery, docs/M3.md 7.6) is
+	// listed with Managed false and without Host: with the admin channel
+	// inside VLESS (M3.6) everyday operations reach it like any server
+	// (records, usage, status, set, remove); its agent cannot be upgraded
+	// and kvn cannot be uninstalled from it from here.
 	Managed bool `json:"managed"`
 }
 
@@ -402,10 +404,18 @@ func unmanagedNodes(v *model.View, servers []admin.Server) []string {
 type ServerStatus struct {
 	Name string `json:"name"`
 	// Problem is "" (healthy), "unreachable", "agent_error" or
-	// "not_managed" (a node of the records this home cannot log in to,
-	// see ServerInfo.Managed); Error explains it.
+	// "not_managed" (a node of the records this home cannot log in to and
+	// cannot reach inside VLESS either: no admin channel inside VLESS
+	// here, or its agent is older than M3.6; see ServerInfo.Managed);
+	// Error explains it.
 	Problem string `json:"problem,omitempty"`
 	Error   string `json:"error,omitempty"`
+	// Path is how the server was read: "vless" (the admin API inside
+	// VLESS) or "ssh"; "" if it was not.
+	Path string `json:"path,omitempty"`
+	// Managed: this home can log in to the server over SSH (as in
+	// ServerInfo): upgrading its agent and uninstalling kvn need that.
+	Managed bool `json:"managed"`
 	// Outdated: the agent is older than this kvn (its version, or it
 	// lacks a feature this kvn's agents have), docs/M3.md 7.5. Unknown
 	// (no health): false.
@@ -417,13 +427,47 @@ type ServerStatus struct {
 }
 
 // ServerStatus connects to each known server (or only the one named) and
-// reads its health. Unreachable servers are reported, not returned as
+// reads its health: the home's servers, inside VLESS or over SSH, and the
+// nodes of the records the home cannot log in to, inside VLESS
+// (docs/M3.md, 7.7). Unreachable servers are reported, not returned as
 // errors; their health comes from the latest node report a reachable
 // server holds, if any.
 func (a *Admin) ServerStatus(ctx context.Context, name string) ([]ServerStatus, error) {
 	list, err := a.Home.Servers()
 	if err != nil {
 		return nil, err
+	}
+	ch := a.channel()
+	var targets []admin.Server
+	for _, srv := range list {
+		if name == "" || srv.Name == name {
+			targets = append(targets, srv)
+		}
+	}
+	// Nodes of the records this home cannot log in to.
+	var view *model.View
+	if rep, err := a.Home.Replica(); err == nil {
+		view, _ = model.NewView(rep)
+		for _, id := range unmanagedNodes(view, list) {
+			n := view.Nodes[id]
+			srv := admin.Server{Name: n.Name, NodeID: id}
+			list = append(list, srv)
+			if name == "" || n.Name == name || id == name {
+				targets = append(targets, srv)
+			}
+		}
+	}
+	var reach []admin.Server // those to connect to
+	for _, srv := range targets {
+		if srv.Host != "" || ch != nil {
+			reach = append(reach, srv)
+		}
+	}
+	got, errs := a.connectAll(ctx, reach, ch)
+	sess := map[string]*Session{}
+	fail := map[string]error{}
+	for i, srv := range reach {
+		sess[srv.NodeID], fail[srv.NodeID] = got[i], errs[i]
 	}
 	out := []ServerStatus{}
 	var sessions []*Session // servers that answered, for their reports
@@ -433,42 +477,30 @@ func (a *Admin) ServerStatus(ctx context.Context, name string) ([]ServerStatus, 
 		}
 	}()
 	blind := false
-	for _, srv := range list {
-		if name != "" && srv.Name != name {
-			continue
-		}
-		st := ServerStatus{Name: srv.Name}
-		s, err := a.connect(ctx, srv)
-		if err != nil {
+	for _, srv := range targets {
+		st := ServerStatus{Name: srv.Name, Managed: srv.Host != ""}
+		s, err := sess[srv.NodeID], fail[srv.NodeID]
+		switch {
+		case s == nil && err == nil:
+			// Not managed here and no admin channel inside VLESS.
+			st.Problem, st.Error = "not_managed", "this device cannot log in to it (not recovered or added here)"
+			blind = true
+		case err != nil:
 			st.Problem, st.Error = "unreachable", err.Error()
 			blind = true
-			out = append(out, st)
-			continue
-		}
-		h, err := s.API.Health(ctx)
-		if err != nil {
-			st.Problem, st.Error = "agent_error", err.Error()
-			blind = true
-			s.Close()
-		} else {
-			st.Health = h
-			sessions = append(sessions, s)
+		default:
+			st.Path = s.Path
+			h, err := s.API.Health(ctx)
+			if err != nil {
+				st.Problem, st.Error = "agent_error", err.Error()
+				blind = true
+				s.Close()
+			} else {
+				st.Health = h
+				sessions = append(sessions, s)
+			}
 		}
 		out = append(out, st)
-	}
-	// Nodes of the records this home cannot log in to: from their reports.
-	if rep, err := a.Home.Replica(); err == nil {
-		view, _ := model.NewView(rep)
-		for _, id := range unmanagedNodes(view, list) {
-			n := view.Nodes[id]
-			if name != "" && n.Name != name && id != name {
-				continue
-			}
-			list = append(list, admin.Server{Name: n.Name, NodeID: id})
-			out = append(out, ServerStatus{Name: n.Name, Problem: "not_managed",
-				Error: "this device cannot log in to it (not recovered or added here)"})
-			blind = true
-		}
 	}
 	defer func() {
 		for i := range out {
@@ -480,16 +512,30 @@ func (a *Admin) ServerStatus(ctx context.Context, name string) ([]ServerStatus, 
 	}
 	if name != "" {
 		// One server asked for and not reached: ask the others.
+		var others []admin.Server
 		for _, srv := range list {
-			if srv.Name == name || srv.Host == "" {
+			if srv.Name == name || srv.NodeID == name || srv.Host == "" && ch == nil {
 				continue
 			}
-			if s, err := a.connect(ctx, srv); err == nil {
+			others = append(others, srv)
+		}
+		got, _ := a.connectAll(ctx, others, ch)
+		for _, s := range got {
+			if s != nil {
 				sessions = append(sessions, s)
 			}
 		}
 	}
 	a.healthFromReports(ctx, list, out, sessions)
+	// A node this home cannot log in to whose agent has no admin API inside
+	// VLESS (by its report) is not unreachable: it is not managed from
+	// here until its agent is upgraded.
+	for i, st := range out {
+		if !st.Managed && st.Problem == "unreachable" && st.Health != nil && !st.Health.Info.Has(agentapi.FeatureAdminVLESS) {
+			out[i].Problem = "not_managed"
+			out[i].Error = "this device cannot log in to it, and its agent has no admin API inside VLESS (older than this kvn)"
+		}
+	}
 	return out, nil
 }
 

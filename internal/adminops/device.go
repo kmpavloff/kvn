@@ -349,7 +349,7 @@ func (c *cluster) enrollmentCoverage(ctx context.Context, v *model.View) (map[st
 		reached[s.Server.Name] = true
 	}
 	var missing []admin.Server
-	for _, srv := range c.servers {
+	for _, srv := range c.all() {
 		if !reached[srv.Name] {
 			missing = append(missing, srv)
 		}

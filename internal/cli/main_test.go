@@ -1,4 +1,4 @@
-package main
+package cli
 
 import (
 	"bytes"
@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -24,6 +25,11 @@ import (
 
 	"rsc.io/qr"
 )
+
+// run is Run over SSH only (no tunnel), as the root module's build.
+func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return Run(ctx, args, stdin, stdout, stderr, Options{})
+}
 
 // kvn runs the CLI in-process against a temporary home.
 func kvn(t *testing.T, home string, stdin string, args ...string) (string, string, int) {

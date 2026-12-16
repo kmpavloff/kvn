@@ -12,7 +12,7 @@ Self-hosted VPN: агент на VPS, общее ядро на Go, прилож�
 
 - Тесты: `go test ./...`
 - Проверка: `make check` (`go vet` с тегом `integration` и без, `gofmt -l`)
-- Сборка: `make build` — `bin/kvn` и `bin/kvn-agent-linux-{amd64,arm64}` (CLI ищет агенты рядом с собой)
+- Сборка: `make build` — `bin/kvn` (из `core/cmd/kvn`: с каналом админа внутри VLESS; `cmd/kvn` корневого модуля — тот же CLI только по SSH, для тестов) и `bin/kvn-agent-linux-{amd64,arm64}` (CLI ищет агенты рядом с собой)
 - Тесты с настоящим xray: `KVN_XRAY_BIN=/path/to/xray go test ./internal/xray/`
 - Интеграционный тест (Docker, интернет): `make integration` — образ «VPS» с заранее установленными пакетами установщика (`provision.Packages`), повторные прогоны берут слои из кэша Docker; `make integration-clean` (`KVN_IT_CLEAN=1`) — голый образ, установщик ставит пакеты и делает `apt-get upgrade` сам (долго). Архивы xray — из `KVN_XRAY_CACHE`, если задан; GitHub в контейнерах заблокирован.
 - Сборки ядра для приложения: `make android` (`build/mobile/kvn.aar`) и `make apple` (`build/mobile/Kvn.xcframework`, `KvnTunnel.xcframework` для Network Extension); `make mobile` — обе. Каталог `build/` не в git. Интерфейс ядра (методы, события, коды ошибок) — `docs/CORE-API.md`.
@@ -21,5 +21,5 @@ Self-hosted VPN: агент на VPS, общее ядро на Go, прилож�
 ## Договорённости
 
 - Общение и документация — на русском; код, идентификаторы и комментарии в коде — на английском.
-- Текущий этап — M2: приложение для macOS и Android (проект этапа — `docs/M2.md`). M1 (агент, установка по SSH, CLI) завершён.
+- M1–M3 завершены (M3, несколько серверов, — `docs/M3.md`; M2, приложение, — `docs/M2.md`); следующий этап — по `docs/ARCHITECTURE.md` п. 12.
 - Клиентское ядро — отдельный модуль Go в `core/` (xray-core как библиотека); его тесты: `cd core && go test ./...`. Логика админа — `internal/adminops` (CLI и ядро приложения — оболочки над ней).
