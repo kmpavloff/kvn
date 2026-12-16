@@ -16,7 +16,8 @@ class WelcomeScreen extends StatelessWidget {
   Widget build(BuildContext context) {
     final l = context.l;
     final theme = Theme.of(context);
-    final name = AppScope.of(context).info?.name ?? '';
+    final app = AppScope.of(context);
+    final name = app.info?.name ?? '';
     return Scaffold(
       appBar: AppBar(
         actions: [
@@ -36,6 +37,10 @@ class WelcomeScreen extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (app.adminDataDamaged || app.profileDamaged) ...[
+                    DataDamagedNotice(admin: app.adminDataDamaged, profile: app.profileDamaged),
+                    const SizedBox(height: 24),
+                  ],
                   const IconBadge(icon: Icons.shield_outlined, size: 96),
                   const SizedBox(height: 24),
                   Text(

@@ -24,6 +24,7 @@ import (
 	"kvn/internal/clientapi"
 	"kvn/internal/invite"
 	"kvn/internal/model"
+	"kvn/internal/secret"
 	"kvn/internal/state"
 	"kvn/internal/store"
 	"kvn/internal/xray"
@@ -620,3 +621,79 @@ func TestRootChange(t *testing.T) {
 		t.Fatalf("root change back to the old root: %v", err)
 	}
 }
+
+// With a sealed store the state file is encrypted; a damaged, swapped or
+// plain state, or a damaged device key, is ErrCorruptState, never "not
+// enrolled".
+func TestSealedState(t *testing.T) {
+	key := make([]byte, secret.KeySize)
+	rand.Read(key)
+	sealed, _ := secret.NewSealed(key)
+	dir := t.TempDir()
+	keys := &sealedKeys{s: sealed, path: filepath.Join(dir, "device.key")}
+	c, err := NewWithStores(dir, keys, sealed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.State(); !errors.Is(err, ErrNotEnrolled) {
+		t.Fatalf("empty: %v", err)
+	}
+	s := &stored{RootKey: make([]byte, 32), DeviceID: "d-secret-q1", NodeID: "n1", Pinned: "vless:n1"}
+	if err := c.save(s); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, stateFile)
+	raw, _ := os.ReadFile(path)
+	if !secret.IsSealed(raw) || bytes.Contains(raw, []byte("d-secret-q1")) {
+		t.Fatal("state not sealed")
+	}
+	if got, err := c.load(); err != nil || got.DeviceID != "d-secret-q1" || got.Pinned != "vless:n1" {
+		t.Fatalf("load: %+v %v", got, err)
+	}
+	if p, err := c.Pinned(); err != nil || p != "vless:n1" {
+		t.Fatalf("pinned: %q %v", p, err)
+	}
+	plain, _ := json.Marshal(s)
+	flipped := bytes.Clone(raw)
+	flipped[len(flipped)-3] ^= 4
+	for name, content := range map[string][]byte{"flipped": flipped, "plain": plain, "garbage": []byte("x")} {
+		os.WriteFile(path, content, 0o600)
+		if _, err := c.State(); !errors.Is(err, ErrCorruptState) || errors.Is(err, ErrNotEnrolled) {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if _, err := c.EngineProfile(); !errors.Is(err, ErrCorruptState) {
+			t.Fatalf("%s profile: %v", name, err)
+		}
+		if err := c.SetPinned(""); !errors.Is(err, ErrCorruptState) {
+			t.Fatalf("%s pin: %v", name, err)
+		}
+		if got, _ := os.ReadFile(path); !bytes.Equal(got, content) {
+			t.Fatalf("%s: damaged state rewritten", name)
+		}
+	}
+	// A damaged device key.
+	if _, err := c.deviceKey(); err != nil {
+		t.Fatal(err)
+	}
+	k, _ := os.ReadFile(keys.path)
+	k[len(k)-1] ^= 1
+	os.WriteFile(keys.path, k, 0o600)
+	if _, err := c.deviceKey(); !errors.Is(err, ErrCorruptState) {
+		t.Fatalf("device key: %v", err)
+	}
+}
+
+type sealedKeys struct {
+	s    *secret.Sealed
+	path string
+}
+
+func (k *sealedKeys) LoadDeviceKey() ([]byte, error) {
+	b, err := k.s.Read(k.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return b, err
+}
+
+func (k *sealedKeys) SaveDeviceKey(seed []byte) error { return k.s.Write(k.path, seed) }

@@ -1,13 +1,18 @@
-// Package secret stores small secret files (private keys): as plain 0600
-// files (the CLI) or sealed with a key the platform keeps in its key store
-// (the app: Keychain on Apple, Keystore on Android; docs/M2.md, section 5).
+// Package secret stores files that must not lie in the clear: as plain
+// 0600 files (the CLI) or sealed with a key the platform keeps in its key
+// store (the app: Keychain on Apple, Keystore on Android; docs/M2.md,
+// section 5). The app seals both its private keys and its data files (the
+// cluster records, the device's profile: they hold VLESS credentials).
 //
 // Sealing is envelope encryption: the platform holds a 32-byte key and
 // hands it to the core; every file is encrypted with XChaCha20-Poly1305
-// (golang.org/x/crypto) under a fresh random 24-byte nonce. The file's base
-// name is authenticated as associated data, so sealed files cannot be
-// swapped for one another (an admin key for a device key, say) without
-// failing to open.
+// (golang.org/x/crypto) under a fresh random 24-byte nonce. The format
+// version (the file's magic and a prefix of the associated data) and the
+// file's base name are authenticated, so sealed files cannot be swapped
+// for one another (an admin key for a device key, the records for the
+// server list) without failing to open. Base names must therefore be
+// unique among the files sealed with one key. What sealing does not stop
+// is putting back an older sealed copy of the same file (rollback).
 package secret
 
 import (
@@ -35,6 +40,10 @@ type Store interface {
 // ErrDecrypt means a sealed file does not open with the given key: the key
 // is wrong or the file was changed.
 var ErrDecrypt = errors.New("secret: cannot decrypt (wrong storage key or corrupt file)")
+
+// ErrNotSealed means a file read through a Sealed store is not sealed (a
+// plain file, or garbage).
+var ErrNotSealed = errors.New("secret: not a sealed file")
 
 // Plain stores files as they are.
 type Plain struct{}
@@ -76,14 +85,20 @@ func (s *Sealed) Seal(path string, data []byte) ([]byte, error) {
 	return aead.Seal(out, out[len(magic):], data, aad(path)), nil
 }
 
+// IsSealed reports whether b looks like a sealed file (magic and room for
+// a nonce and a tag); it says nothing about whether it opens.
+func IsSealed(b []byte) bool {
+	return bytes.HasPrefix(b, magic) && len(b) >= len(magic)+chacha20poly1305.NonceSizeX+chacha20poly1305.Overhead
+}
+
 // Open decrypts what Seal produced for the file name of path.
 func (s *Sealed) Open(path string, sealed []byte) ([]byte, error) {
 	aead, err := chacha20poly1305.NewX(s.key)
 	if err != nil {
 		return nil, err
 	}
-	if !bytes.HasPrefix(sealed, magic) || len(sealed) < len(magic)+aead.NonceSize()+aead.Overhead() {
-		return nil, fmt.Errorf("secret: %s is not a sealed file", filepath.Base(path))
+	if !IsSealed(sealed) {
+		return nil, fmt.Errorf("%w: %s", ErrNotSealed, filepath.Base(path))
 	}
 	nonce := sealed[len(magic) : len(magic)+aead.NonceSize()]
 	data, err := aead.Open(nil, nonce, sealed[len(magic)+aead.NonceSize():], aad(path))
@@ -141,4 +156,43 @@ func WriteFile(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// SyncDir flushes a directory, making renames in it durable.
+func SyncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// SealFile rewrites a plain file at path sealed with s, atomically (a
+// crash leaves either the plain or the sealed file, never neither), and
+// checks that the sealed file opens to the same bytes. A missing file, a
+// file that is sealed already and a plain file that valid rejects (it is
+// left as it is, to be reported as damaged when read) are not rewritten;
+// sealed reports whether the file was rewritten.
+func SealFile(s *Sealed, path string, valid func([]byte) bool) (sealed bool, err error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, err
+	}
+	if IsSealed(raw) || (valid != nil && !valid(raw)) {
+		return false, nil
+	}
+	if err := s.Write(path, raw); err != nil {
+		return false, err
+	}
+	back, err := s.Read(path)
+	if err != nil {
+		return false, err
+	}
+	if !bytes.Equal(back, raw) {
+		return false, fmt.Errorf("secret: %s reads back different after sealing", filepath.Base(path))
+	}
+	return true, nil
 }

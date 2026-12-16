@@ -2,8 +2,10 @@
 // cluster SSH key, the list of known servers and a local copy of the
 // signed records. Everything lives in one directory (KVN_HOME) with 0600
 // files; it is the admin's equivalent of a node's replica. The private
-// keys go through a secret.Store: plain files for the CLI, sealed with a
-// platform key in the app.
+// keys and the data files (configuration, servers, records, recovery
+// state: the records hold VLESS credentials) go through secret.Stores:
+// plain files for the CLI, sealed with a platform key in the app
+// (docs/M2.md, section 5).
 package admin
 
 import (
@@ -45,6 +47,47 @@ var ErrNotInitialized = errors.New("admin: not initialized; run \"kvn init\"")
 // ErrAlreadyInitialized means the home already has an admin key.
 var ErrAlreadyInitialized = errors.New("already initialized")
 
+// ErrCorrupt means a file of the home exists but cannot be read: it does
+// not decrypt (damaged or changed; the storage key itself is checked when
+// the app opens its storage), is not sealed where it must be, or does not
+// parse. The home is never treated as empty then; the way out is a root
+// recovery (the app sets the damaged home aside first).
+var ErrCorrupt = errors.New("admin: a file of the admin home is damaged")
+
+// corruptError names the damaged file and why it cannot be read; it is
+// ErrCorrupt and wraps the cause. The message holds no content of the
+// file.
+type corruptError struct {
+	name string
+	err  error
+}
+
+func (e *corruptError) Error() string {
+	why := "does not parse"
+	switch {
+	case errors.Is(e.err, secret.ErrDecrypt):
+		why = "does not decrypt"
+	case errors.Is(e.err, secret.ErrNotSealed):
+		why = "is not encrypted"
+	}
+	return "admin: " + e.name + " " + why + ": it is damaged or was changed; recover control of the network (root recovery)"
+}
+func (e *corruptError) Is(target error) bool { return target == ErrCorrupt }
+func (e *corruptError) Unwrap() error        { return e.err }
+
+// corrupt marks read errors that mean a damaged file (not a missing one,
+// not an I/O failure).
+func corrupt(name string, err error) error {
+	if errors.Is(err, secret.ErrDecrypt) || errors.Is(err, secret.ErrNotSealed) {
+		return &corruptError{name: name, err: err}
+	}
+	return err
+}
+
+// DataFiles are the names of the home's data files, which go through
+// Home.Data (the app migrates them from plain files once).
+var DataFiles = []string{fileConfig, fileServers, fileRecords, fileRecovery}
+
 // DefaultDir returns $KVN_HOME, or <user config dir>/kvn.
 func DefaultDir() (string, error) {
 	if d := os.Getenv("KVN_HOME"); d != "" {
@@ -63,6 +106,9 @@ type Home struct {
 	// Secrets stores the private keys (admin key, cluster SSH key,
 	// recovery key); nil means plain 0600 files.
 	Secrets secret.Store
+	// Data stores the data files (DataFiles: configuration, servers,
+	// records, recovery state); nil means plain 0600 files.
+	Data secret.Store
 }
 
 func (h *Home) secrets() secret.Store {
@@ -72,7 +118,17 @@ func (h *Home) secrets() secret.Store {
 	return h.Secrets
 }
 
-func (h *Home) readSecret(name string) ([]byte, error) { return h.secrets().Read(h.path(name)) }
+func (h *Home) data() secret.Store {
+	if h.Data == nil {
+		return secret.Plain{}
+	}
+	return h.Data
+}
+
+func (h *Home) readSecret(name string) ([]byte, error) {
+	b, err := h.secrets().Read(h.path(name))
+	return b, corrupt(name, err)
+}
 
 func (h *Home) writeSecret(name string, data []byte) error {
 	if err := os.MkdirAll(h.Dir, 0o700); err != nil {
@@ -133,11 +189,15 @@ func (h *Home) writeFile(name string, data []byte) error {
 }
 
 func (h *Home) readJSON(name string, v any) error {
-	b, err := os.ReadFile(h.path(name))
+	b, err := h.data().Read(h.path(name))
 	if err != nil {
-		return err
+		return corrupt(name, err)
 	}
-	return json.Unmarshal(b, v)
+	if err := json.Unmarshal(b, v); err != nil {
+		// The parser's message may quote the file; it is not kept.
+		return &corruptError{name: name, err: errors.New("admin: not valid JSON")}
+	}
+	return nil
 }
 
 func (h *Home) writeJSON(name string, v any) error {
@@ -145,7 +205,28 @@ func (h *Home) writeJSON(name string, v any) error {
 	if err != nil {
 		return err
 	}
-	return h.writeFile(name, append(b, '\n'))
+	if err := os.MkdirAll(h.Dir, 0o700); err != nil {
+		return err
+	}
+	return h.data().Write(h.path(name), append(b, '\n'))
+}
+
+// Check reads every file of the home that exists (keys and data) and
+// returns the first error: ErrCorrupt for a damaged file. A missing file
+// is no error.
+func (h *Home) Check() error {
+	for _, name := range []string{fileAdminKey, fileClusterSSH, fileRecoveryKey} {
+		if _, err := h.readSecret(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	for _, name := range DataFiles {
+		var v any
+		if err := h.readJSON(name, &v); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // Initialized reports whether an admin key exists.

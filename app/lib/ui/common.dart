@@ -427,3 +427,45 @@ class IconBadge extends StatelessWidget {
     );
   }
 }
+
+/// Says which stored data the core cannot read (`storage_corrupt`) and
+/// the way out: recovery for the admin's data, a new invite for the
+/// profile. Nothing when all data reads.
+class DataDamagedNotice extends StatelessWidget {
+  const DataDamagedNotice({super.key, required this.admin, required this.profile});
+
+  final bool admin;
+  final bool profile;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!admin && !profile) return const SizedBox.shrink();
+    final l = context.l;
+    final theme = Theme.of(context);
+    final p = KvnTokens.of(context).palette;
+    return Card(
+      key: const Key('data.damaged'),
+      color: p.warnSoft,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(Icons.warning_amber, color: p.warn),
+                const SizedBox(width: 12),
+                Expanded(child: Text(l.dataDamagedTitle, style: theme.textTheme.titleMedium)),
+              ],
+            ),
+            if (admin) ...[const SizedBox(height: 8), Text(l.dataDamagedAdmin, key: const Key('data.damaged.admin'))],
+            if (profile) ...[
+              const SizedBox(height: 8),
+              Text(l.dataDamagedProfile, key: const Key('data.damaged.profile')),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}

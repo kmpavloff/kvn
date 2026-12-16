@@ -36,6 +36,14 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Null until an invite was accepted.
   ProfileState? profile;
+
+  /// The core cannot read this app's stored admin data (`storage_corrupt`
+  /// from `cluster.state`): the app starts without the admin role, the
+  /// screens explain, and a root recovery sets the damaged data aside.
+  bool adminDataDamaged = false;
+
+  /// The same for the client profile; a new invite replaces it.
+  bool profileDamaged = false;
   VpnState vpn = const VpnState();
 
   /// The profile's servers with their last check and the chosen mode
@@ -97,7 +105,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       final open = await core.open(dataDir: dataDir);
       xrayBundled = open['xray_bundled'] == true;
       baseDir = open['base_dir'] as String? ?? '';
-      cluster = ClusterState.fromJson(await core.call('cluster.state'));
+      await _loadCluster();
       await _loadProfile();
       vpn = VpnState.fromJson(await core.call('vpn.state'));
       if (systemVpn) {
@@ -162,16 +170,31 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> prepareAdminAssets() => core.prepareAdminAssets();
 
   Future<void> reloadCluster() async {
-    cluster = ClusterState.fromJson(await core.call('cluster.state'));
+    await _loadCluster();
     notifyListeners();
+  }
+
+  /// Damaged admin data does not stop the app (the client side, the
+  /// welcome screen with recovery still work); other errors do.
+  Future<void> _loadCluster() async {
+    try {
+      cluster = ClusterState.fromJson(await core.call('cluster.state'));
+      adminDataDamaged = false;
+    } on CoreException catch (e) {
+      if (e.code != ErrorCode.storageCorrupt) rethrow;
+      cluster = ClusterState.fromJson(const {'initialized': false});
+      adminDataDamaged = true;
+    }
   }
 
   Future<void> _loadProfile() async {
     try {
       profile = ProfileState.fromJson(await core.call('profile.state'));
+      profileDamaged = false;
     } on CoreException catch (e) {
-      if (e.code != ErrorCode.notEnrolled) rethrow;
+      if (e.code != ErrorCode.notEnrolled && e.code != ErrorCode.storageCorrupt) rethrow;
       profile = null;
+      profileDamaged = e.code == ErrorCode.storageCorrupt;
     }
   }
 
@@ -222,6 +245,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   void setProfile(ProfileState p) {
     profile = p;
+    profileDamaged = false;
     notifyListeners();
   }
 
@@ -259,6 +283,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         final st = e.data['state'];
         if (st is Map) {
           profile = ProfileState.fromJson(st.cast<String, dynamic>());
+          profileDamaged = false;
           notifyListeners();
           // Servers may have come or gone.
           unawaited(_loadServers().then((_) => notifyListeners()));

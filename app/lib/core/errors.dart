@@ -13,6 +13,7 @@ enum ErrorCode {
   internal('internal'),
   storage('storage'),
   wrongStorageKey('wrong_storage_key'),
+  storageCorrupt('storage_corrupt'),
   notInitialized('not_initialized'),
   alreadyInitialized('already_initialized'),
   clientRevoked('client_revoked'),

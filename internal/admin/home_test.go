@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"kvn/internal/secret"
@@ -201,5 +203,110 @@ func TestHomeSealed(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(r.Dir, fileRecoveryKey)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("recovery key left behind")
+	}
+}
+
+// With a sealed data store the configuration, servers, records and
+// recovery state are encrypted on disk; a damaged, swapped or plain file
+// is ErrCorrupt (never "empty"), and Check finds it.
+func TestHomeSealedData(t *testing.T) {
+	key := make([]byte, secret.KeySize)
+	rand.Read(key)
+	sealed, _ := secret.NewSealed(key)
+	dir := filepath.Join(t.TempDir(), "kvn")
+	h := &Home{Dir: dir, Secrets: sealed, Data: sealed}
+	if _, err := h.Init("fam-p4Vb"); err != nil {
+		t.Fatal(err)
+	}
+	priv, _ := h.AdminKey()
+	if err := h.PutServer(Server{Name: "vps1", Host: "host-z8Qe.example", SSHPort: 22, NodeID: "n1"}); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := h.Replica()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Sign(rep, priv, "client", "c-1", map[string]string{"name": "carol-m2Kd"}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.SaveReplica(rep); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.SaveRecoveryState(map[string]string{"old_cluster_id": "old-r5Tn"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range DataFiles {
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || !secret.IsSealed(raw) {
+			t.Fatalf("%s not sealed: %v", name, err)
+		}
+		if json.Valid(raw) {
+			t.Fatalf("%s is plain JSON", name)
+		}
+		for _, s := range []string{"fam-p4Vb", "host-z8Qe", "old-r5Tn", "carol"} {
+			if bytes.Contains(raw, []byte(s)) {
+				t.Fatalf("%s holds %q in the clear", name, s)
+			}
+		}
+	}
+	if err := h.Check(); err != nil {
+		t.Fatal(err)
+	}
+	again := &Home{Dir: dir, Secrets: sealed, Data: sealed}
+	if cfg, err := again.Config(); err != nil || cfg.ClusterName != "fam-p4Vb" {
+		t.Fatalf("config: %+v %v", cfg, err)
+	}
+	if s, err := again.Servers(); err != nil || len(s) != 1 || s[0].Host != "host-z8Qe.example" {
+		t.Fatalf("servers: %+v %v", s, err)
+	}
+	if r, err := again.Replica(); err != nil || len(r.Missing(nil)) != len(rep.Missing(nil)) {
+		t.Fatalf("records: %v", err)
+	}
+	// Read as plain (no data store): not taken as JSON.
+	if _, err := (&Home{Dir: dir, Secrets: sealed}).Servers(); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("sealed servers read as plain: %v", err)
+	}
+
+	records := filepath.Join(dir, fileRecords)
+	good, _ := os.ReadFile(records)
+	srv, _ := os.ReadFile(filepath.Join(dir, fileServers))
+	plain, _ := sealed.Read(records)
+	flipped := bytes.Clone(good)
+	flipped[20] ^= 1
+	for name, content := range map[string][]byte{"flipped": flipped, "swapped": srv, "plain": plain, "truncated": good[:10]} {
+		os.WriteFile(records, content, 0o600)
+		if _, err := again.Replica(); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("%s records: %v", name, err)
+		}
+		err := again.Check()
+		if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), fileRecords) || strings.Contains(err.Error(), "carol") {
+			t.Fatalf("%s records, check: %v", name, err)
+		}
+	}
+	os.WriteFile(records, good, 0o600)
+	// Another key: the keys and the data are damaged for it.
+	other := make([]byte, secret.KeySize)
+	rand.Read(other)
+	wrong, _ := secret.NewSealed(other)
+	w := &Home{Dir: dir, Secrets: wrong, Data: wrong}
+	if _, err := w.Config(); !errors.Is(err, ErrCorrupt) || !errors.Is(err, secret.ErrDecrypt) {
+		t.Fatalf("wrong key: %v", err)
+	}
+	// A damaged recovery state is an error, not "no recovery".
+	os.WriteFile(filepath.Join(dir, fileRecovery), flipped, 0o600)
+	var st map[string]any
+	if err := again.RecoveryState(&st); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("recovery state: %v", err)
+	}
+
+	// Plain homes (the CLI): a file that does not parse is ErrCorrupt too,
+	// and the message does not quote it.
+	p := &Home{Dir: filepath.Join(t.TempDir(), "plain")}
+	if _, err := p.Init("x"); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(p.Dir, fileServers), []byte("secret-garbage"), 0o600)
+	if _, err := p.Servers(); !errors.Is(err, ErrCorrupt) || strings.Contains(err.Error(), "secret-garbage") {
+		t.Fatalf("plain garbage: %v", err)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"kvn/core/internal/callapi"
 	"kvn/core/internal/vpnhost"
 	"kvn/core/profile"
+	"kvn/internal/admin"
 	"kvn/internal/adminops"
 	"kvn/internal/model"
 	"kvn/internal/provision"
@@ -362,7 +363,9 @@ func (c *Core) register() {
 	d.Register("cluster.state", method(func(ctx context.Context, _ *empty) (any, error) { return a.ClusterState(ctx) }))
 	d.Register("cluster.recover", longMethod(func(r *recoverReq) string { return r.OperationID },
 		func(r *recoverReq) (string, error) {
-			if a.Home.Initialized() && !a.RecoveryContinues() {
+			// A home that cannot be read is no cluster to keep: recovery
+			// sets it aside (below) and starts a new one.
+			if a.Home.Initialized() && !a.RecoveryContinues() && !errors.Is(a.Home.Check(), admin.ErrCorrupt) {
 				return "", callapi.Errorf(adminops.CodeAlreadyInitialized, "this app already has a cluster; recovery makes a new one")
 			}
 			return "cluster.recover", r.validate()
@@ -370,6 +373,10 @@ func (c *Core) register() {
 		func(ctx context.Context, r *recoverReq) (any, error) {
 			req, err := r.request()
 			if err != nil {
+				return nil, err
+			}
+			aside := a.Home.Dir + ".damaged-" + time.Now().UTC().Format("20060102T150405Z")
+			if _, err := a.SetAsideDamagedHome(ctx, aside); err != nil {
 				return nil, err
 			}
 			return a.Recover(ctx, req)

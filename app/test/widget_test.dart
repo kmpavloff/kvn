@@ -126,6 +126,42 @@ void main() {
       expect(find.text('This device has been removed by the administrator.'), findsNothing);
     });
 
+    testWidgets('damaged stored data: the app starts, says which and the way out', (tester) async {
+      late FakeTransport transport;
+      final methods = clientMethods(() => transport);
+      methods['cluster.state'] = (_) => throw FakeError('storage_corrupt', 'admin: records.json is damaged');
+      methods['profile.state'] = (_) => throw FakeError('storage_corrupt', 'client: the stored profile is damaged');
+      final (t, _, app) = await pumpApp(tester, methods);
+      transport = t;
+      expect(app.phase, BootPhase.ready);
+      expect(app.adminDataDamaged, isTrue);
+      expect(app.profileDamaged, isTrue);
+      expect(find.byKey(const Key('data.damaged.admin')), findsOneWidget);
+      expect(find.byKey(const Key('data.damaged.profile')), findsOneWidget);
+      // The ways out are on the same screen.
+      expect(find.byKey(const Key('welcome.invite')), findsOneWidget);
+      expect(find.byKey(const Key('welcome.recover')), findsOneWidget);
+
+      // A new invite replaces the damaged profile.
+      await tapKey(tester, 'welcome.invite');
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('invite.link')), testInvite);
+      await tapKey(tester, 'invite.continue');
+      await tester.pumpAndSettle();
+      await tapKey(tester, 'invite.accept');
+      await tester.pumpAndSettle();
+      expect(app.profileDamaged, isFalse);
+      expect(app.adminDataDamaged, isTrue);
+    });
+
+    testWidgets('other errors at start still fail the start', (tester) async {
+      await pumpApp(tester, {
+        'cluster.state': (_) => throw FakeError('storage', 'base_dir unusable'),
+        'profile.state': notEnrolled,
+      });
+      expect(find.text('The app cannot use its data folder.'), findsOneWidget);
+    });
+
     testWidgets('a used invite is explained', (tester) async {
       late FakeTransport transport;
       final methods = clientMethods(() => transport)

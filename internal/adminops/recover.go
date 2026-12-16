@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -110,6 +112,28 @@ type recoveryState struct {
 func (a *Admin) RecoveryContinues() bool {
 	var st recoveryState
 	return a.Home.Initialized() && a.Home.RecoveryState(&st) == nil && st.OldClusterID != ""
+}
+
+// SetAsideDamagedHome renames the home directory to aside if a file in it
+// is damaged (admin.ErrCorrupt), so that a root recovery can start in a
+// new, empty home; nothing is deleted. It reports whether it did. The
+// app calls it when a root recovery is asked for and the home cannot be
+// read (docs/M2.md, section 5); the CLI recovers into a new home instead.
+func (a *Admin) SetAsideDamagedHome(ctx context.Context, aside string) (bool, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.recovering {
+		return false, errorf(CodeBusy, "a root recovery into this home is already running")
+	}
+	err := a.Home.Check()
+	if err == nil || !errors.Is(err, admin.ErrCorrupt) {
+		return false, err
+	}
+	if err := os.Rename(a.Home.Dir, aside); err != nil {
+		return false, err
+	}
+	logf(ctx, "the admin data could not be read; it was set aside as %s, the recovery starts with new data", filepath.Base(aside))
+	return true, nil
 }
 
 // recoverRun is one server of a recovery.

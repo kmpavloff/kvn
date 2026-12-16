@@ -314,7 +314,10 @@ class KvnVpnService : VpnService() {
         val e = JSONObject(envelope).optJSONObject("error") ?: JSONObject()
         val code = e.optString("code", "failed")
         Log.i(TAG, "start failed: $code")
-        if (code == CODE_ACCESS_DENIED || code == CODE_PERMISSION || code == "not_enrolled") wantOn(this, false)
+        // Nothing a restore could fix without the user: do not try again.
+        if (code == CODE_ACCESS_DENIED || code == CODE_PERMISSION || code == "not_enrolled" || code == CODE_STORAGE_CORRUPT) {
+            wantOn(this, false)
+        }
         reply(envelope)
         if (!fromUi) {
             // Nobody is looking at the app: say it in a notification.
@@ -363,6 +366,7 @@ class KvnVpnService : VpnService() {
     private fun startFailedText(code: String) = text(
         when (code) {
             "not_enrolled" -> R.string.vpn_stopped_not_enrolled
+            CODE_STORAGE_CORRUPT -> R.string.vpn_stopped_damaged
             CODE_ACCESS_DENIED -> R.string.vpn_stopped_access
             CODE_PERMISSION -> R.string.vpn_stopped_permission
             else -> R.string.vpn_stopped_failed
@@ -454,6 +458,9 @@ class KvnVpnService : VpnService() {
         const val CODE_ACCESS_DENIED = "access_denied"
         const val CODE_ACCESS_LOST = "access_lost"
         const val CODE_REVOKED = "vpn_revoked"
+
+        /** The core cannot read the stored profile (docs/CORE-API.md). */
+        const val CODE_STORAGE_CORRUPT = "storage_corrupt"
 
         private const val TAG = "kvn.vpn"
 

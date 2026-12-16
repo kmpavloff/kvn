@@ -1,0 +1,470 @@
+package kvncore
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"kvn/core/internal/fakenode"
+	"kvn/internal/secret"
+)
+
+// populated is an admin app with a cluster, a server, a client with an
+// app device (enrolled in a second app) and a router, and the strings
+// that must never lie in the clear in either app's directory.
+type populated struct {
+	node          *fakenode.Node
+	agents        string
+	a, b          *testCore
+	keyA, keyB    []byte
+	dirA, dirB    string
+	secrets       []string
+	phoneDeviceID string
+}
+
+func populate(t *testing.T) *populated {
+	t.Helper()
+	p := &populated{node: fakenode.New(t), agents: agentDir(t), keyA: newKey(), keyB: newKey()}
+	p.dirA = filepath.Join(t.TempDir(), "admin-app")
+	p.dirB = filepath.Join(t.TempDir(), "client-app")
+	p.a = openCore(t, p.dirA, p.keyA, p.node, p.agents)
+	p.a.must("cluster.create", map[string]any{"name": "fam-q7Zx"}, nil)
+	if _, end := p.a.runOp("server.add", map[string]any{"host": "vps-k3Lm.example", "password": "pw", "name": "vps1"}, 30*time.Second); end.Type != "operation.done" {
+		t.Fatalf("server.add: %s", end.Raw)
+	}
+	p.a.must("client.add", map[string]any{"name": "alice-w9Rt"}, nil)
+	var phone struct {
+		DeviceID string `json:"device_id"`
+		Invite   struct {
+			Link string `json:"link"`
+		} `json:"invite"`
+	}
+	p.a.must("device.add", map[string]any{"client": "alice-w9Rt", "name": "phone", "invite": true}, &phone)
+	p.phoneDeviceID = phone.DeviceID
+	var router struct {
+		Links []struct{ URL string } `json:"links"`
+	}
+	p.a.must("device.add", map[string]any{"client": "alice-w9Rt", "name": "router", "type": "router"}, &router)
+	routerUUID := strings.TrimPrefix(router.Links[0].URL, "vless://")
+	routerUUID = routerUUID[:strings.IndexByte(routerUUID, '@')]
+
+	p.b = openCore(t, p.dirB, p.keyB, p.node, "")
+	p.b.must("profile.accept", map[string]any{"link": phone.Invite.Link}, nil)
+	var cfg struct {
+		Profile struct {
+			Servers []struct {
+				VLESS struct {
+					UUID string `json:"uuid"`
+				} `json:"vless"`
+			} `json:"servers"`
+		} `json:"profile"`
+	}
+	p.b.must("vpn.config", nil, &cfg)
+	phoneUUID := cfg.Profile.Servers[0].VLESS.UUID
+	if len(phoneUUID) != 36 || len(routerUUID) != 36 {
+		t.Fatalf("uuids %q %q", phoneUUID, routerUUID)
+	}
+	p.secrets = []string{phoneUUID, routerUUID, "alice-w9Rt", "fam-q7Zx", "vps-k3Lm"}
+	return p
+}
+
+func (p *populated) reopen(t *testing.T) {
+	t.Helper()
+	p.a.Close()
+	p.b.Close()
+	p.a = openCore(t, p.dirA, p.keyA, p.node, p.agents)
+	p.b = openCore(t, p.dirB, p.keyB, p.node, "")
+}
+
+// forms are the ways s can show in a file in the clear: as is, and inside
+// base64 (record payloads are []byte in JSON) at each of the three
+// alignments, without the edge groups that depend on the neighbours.
+func forms(s string) []string {
+	out := []string{s}
+	for k := range 3 {
+		enc := base64.StdEncoding.EncodeToString(append(make([]byte, k), s...))
+		if k > 0 {
+			enc = enc[4:]
+		}
+		if len(enc) > 8 {
+			out = append(out, enc[:len(enc)-4])
+		}
+	}
+	return out
+}
+
+func holds(b []byte, secret string) bool {
+	for _, f := range forms(secret) {
+		if bytes.Contains(b, []byte(f)) {
+			return true
+		}
+	}
+	return false
+}
+
+// assertNoPlain fails if any file under dir holds one of the secrets (as
+// is or base64-encoded) or parses as JSON, or a temporary file of an
+// atomic write is left.
+func assertNoPlain(t *testing.T, dir string, secrets []string) {
+	t.Helper()
+	n := 0
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		n++
+		if strings.HasPrefix(d.Name(), ".") {
+			t.Errorf("temporary file left: %s", path)
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, s := range secrets {
+			if holds(b, s) {
+				t.Errorf("%s holds %q in the clear", path, s)
+			}
+		}
+		if json.Valid(b) {
+			t.Errorf("%s is plain JSON", path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n == 0 {
+		t.Fatalf("no files under %s", dir)
+	}
+}
+
+// assertSealed checks that every data file present is sealed and the
+// storage is in the current format.
+func assertSealed(t *testing.T, dir string, key []byte) {
+	t.Helper()
+	s, _ := secret.NewSealed(key)
+	for _, rel := range dataFiles() {
+		raw, err := os.ReadFile(filepath.Join(dir, rel))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !secret.IsSealed(raw) {
+			t.Errorf("%s is not sealed (%v)", rel, err)
+		}
+	}
+	if v, err := s.Read(filepath.Join(dir, checkFile)); err != nil || string(v) != string(checkValue(storageFormat)) {
+		t.Errorf("storage.check: %q %v", v, err)
+	}
+}
+
+// snapshot is what the app sees of its stored data, without the network.
+func snapshot(t *testing.T, p *populated) string {
+	t.Helper()
+	var out []string
+	for _, c := range []struct {
+		core   *testCore
+		method string
+	}{{p.a, "cluster.state"}, {p.a, "server.list"}, {p.a, "admin.list"}, {p.b, "profile.state"}, {p.b, "vpn.config"}, {p.b, "vpn.servers"}} {
+		env, raw := c.core.call(c.method, nil)
+		if env.Error != nil {
+			t.Fatalf("%s: %s", c.method, raw)
+		}
+		out = append(out, c.method+" "+string(env.Result))
+	}
+	return strings.Join(out, "\n")
+}
+
+// downgrade turns a directory into what an app before storage format 2
+// left: the same keys (sealed), data files in the clear, storage.check
+// of format 1.
+func downgrade(t *testing.T, dir string, key []byte) {
+	t.Helper()
+	s, _ := secret.NewSealed(key)
+	for _, rel := range dataFiles() {
+		p := filepath.Join(dir, rel)
+		b, err := s.Read(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if err := secret.WriteFile(p, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.Write(filepath.Join(dir, checkFile), []byte("kvn storage key check v1")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Everything works on sealed storage, and after the operations no file in
+// either app's directory holds a credential, a name or an address in the
+// clear.
+func TestStorageSealed(t *testing.T) {
+	p := populate(t)
+	p.a.must("client.list", nil, nil)
+	p.a.must("device.list", nil, nil)
+	p.a.must("server.status", nil, nil)
+	p.a.must("usage.list", nil, nil)
+	p.b.must("profile.refresh", nil, nil)
+	p.b.must("vpn.select", map[string]any{"server": ""}, nil)
+	before := snapshot(t, p)
+	p.reopen(t)
+	if after := snapshot(t, p); after != before {
+		t.Fatalf("after reopen:\n%s\nbefore:\n%s", after, before)
+	}
+	for _, d := range []struct {
+		dir string
+		key []byte
+	}{{p.dirA, p.keyA}, {p.dirB, p.keyB}} {
+		assertSealed(t, d.dir, d.key)
+		assertNoPlain(t, d.dir, p.secrets)
+	}
+	// The sealed base names are unique (the name is what is authenticated).
+	seen := map[string]bool{checkFile: true, "admin.key": true, "cluster_ssh": true, "recovery.key": true, "device.key": true}
+	for _, rel := range dataFiles() {
+		if seen[filepath.Base(rel)] {
+			t.Fatalf("sealed base name %s used twice", filepath.Base(rel))
+		}
+		seen[filepath.Base(rel)] = true
+	}
+}
+
+// Data of an app version with plain data files is sealed at the first
+// Open, transparently: the app sees the same state, and no plain copy is
+// left. An Open that stops in the middle (a crash) loses nothing: the next
+// one finishes.
+func TestStorageMigration(t *testing.T) {
+	p := populate(t)
+	before := snapshot(t, p)
+	p.a.Close()
+	p.b.Close()
+	downgrade(t, p.dirA, p.keyA)
+	downgrade(t, p.dirB, p.keyB)
+	if raw, _ := os.ReadFile(filepath.Join(p.dirB, "client", "state.json")); !holds(raw, p.secrets[0]) {
+		t.Fatal("downgraded state is not plain")
+	}
+	// The scan would see them: the client name and the router's
+	// credential in the records, the host in the server list.
+	recs, _ := os.ReadFile(filepath.Join(p.dirA, "admin", "records.json"))
+	srvs, _ := os.ReadFile(filepath.Join(p.dirA, "admin", "servers.json"))
+	if !holds(recs, "alice-w9Rt") || !holds(recs, p.secrets[1]) || !holds(srvs, "vps-k3Lm") {
+		t.Fatal("the scan does not see the plain admin data")
+	}
+
+	// Interrupted: the admin app's storage stops after the first data
+	// file of the admin directory.
+	stop := errors.New("simulated crash")
+	sealedSoFar := 0
+	migrateHook = func(rel string) error {
+		if !strings.HasPrefix(rel, "admin") {
+			return nil
+		}
+		if sealedSoFar++; sealedSoFar > 1 {
+			return stop
+		}
+		return nil
+	}
+	cfg, _ := json.Marshal(config{BaseDir: p.dirA})
+	_, err := Open(string(cfg), p.keyA, nil)
+	migrateHook = nil
+	var oe struct{ Code, Message string }
+	if err == nil || json.Unmarshal([]byte(err.Error()), &oe) != nil || oe.Code != CodeStorage {
+		t.Fatalf("interrupted open: %v", err)
+	}
+	var plain, sealed int
+	for _, rel := range dataFiles() {
+		raw, err := os.ReadFile(filepath.Join(p.dirA, rel))
+		if err != nil {
+			continue
+		}
+		if secret.IsSealed(raw) {
+			sealed++
+		} else {
+			plain++
+		}
+	}
+	if sealed == 0 || plain == 0 {
+		t.Fatalf("interrupted migration: %d sealed, %d plain", sealed, plain)
+	}
+
+	p.a = openCore(t, p.dirA, p.keyA, p.node, p.agents)
+	p.b = openCore(t, p.dirB, p.keyB, p.node, "")
+	if after := snapshot(t, p); after != before {
+		t.Fatalf("after migration:\n%s\nbefore:\n%s", after, before)
+	}
+	// Writes work on the migrated storage.
+	p.a.must("client.add", map[string]any{"name": "bob"}, nil)
+	p.b.must("profile.refresh", nil, nil)
+	for _, d := range []struct {
+		dir string
+		key []byte
+	}{{p.dirA, p.keyA}, {p.dirB, p.keyB}} {
+		assertSealed(t, d.dir, d.key)
+		assertNoPlain(t, d.dir, p.secrets)
+	}
+	// Opening again changes nothing (format 2 already).
+	raw1, _ := os.ReadFile(filepath.Join(p.dirA, "admin", "records.json"))
+	p.reopen(t)
+	if raw2, _ := os.ReadFile(filepath.Join(p.dirA, "admin", "records.json")); !bytes.Equal(raw1, raw2) {
+		t.Fatal("records rewritten by a second open")
+	}
+}
+
+// A damaged, swapped or planted plain data file is reported as
+// storage_corrupt, never taken for "no data": the admin's records are not
+// dropped. The ways out: a new invite for the client (profile.accept
+// replaces the damaged state), root recovery for the admin
+// (cluster.recover sets the damaged home aside, nothing is deleted).
+func TestStorageDamage(t *testing.T) {
+	p := populate(t)
+	recs := filepath.Join(p.dirA, "admin", "records.json")
+	servers := filepath.Join(p.dirA, "admin", "servers.json")
+	good, _ := os.ReadFile(recs)
+	goodServers, _ := os.ReadFile(servers)
+	restore := func() {
+		os.WriteFile(recs, good, 0o600)
+		os.WriteFile(servers, goodServers, 0o600)
+		p.a.must("cluster.state", nil, nil)
+	}
+
+	// Bit flip.
+	flipped := bytes.Clone(good)
+	flipped[len(flipped)-1] ^= 1
+	os.WriteFile(recs, flipped, 0o600)
+	msg := p.a.fails("cluster.state", nil, CodeStorageCorrupt)
+	p.a.fails("client.list", nil, CodeStorageCorrupt)
+	p.a.fails("client.add", map[string]any{"name": "carol"}, CodeStorageCorrupt)
+	p.a.fails("cluster.create", map[string]any{"name": "new"}, "already_initialized")
+	if !strings.Contains(msg, "records.json") {
+		t.Fatalf("message does not name the file: %s", msg)
+	}
+	if raw, _ := os.ReadFile(recs); !bytes.Equal(raw, flipped) {
+		t.Fatal("damaged records were rewritten")
+	}
+	restore()
+
+	// Swapped: the server list's sealed bytes in place of the records.
+	os.WriteFile(recs, goodServers, 0o600)
+	p.a.fails("cluster.state", nil, CodeStorageCorrupt)
+	restore()
+
+	// Planted in the clear (valid JSON: the records as they were) after
+	// the migration: not accepted.
+	s, _ := secret.NewSealed(p.keyA)
+	plain, err := s.Read(recs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(recs, plain, 0o600)
+	p.a.fails("cluster.state", nil, CodeStorageCorrupt)
+	p.a.fails("server.list", nil, CodeStorageCorrupt)
+	restore()
+
+	// The client: a damaged state is no "not enrolled".
+	state := filepath.Join(p.dirB, "client", "state.json")
+	st, _ := os.ReadFile(state)
+	st[len(st)/2] ^= 0x40
+	os.WriteFile(state, st, 0o600)
+	p.b.fails("profile.state", nil, CodeStorageCorrupt)
+	p.b.fails("vpn.config", nil, CodeStorageCorrupt)
+	p.b.fails("profile.refresh", nil, CodeStorageCorrupt)
+	env, raw := p.b.call("vpn.start", map[string]any{"mode": "proxy", "socks_listen": "127.0.0.1:0"})
+	if env.Error == nil || env.Error.Code != CodeStorageCorrupt {
+		t.Fatalf("vpn.start on a damaged state: %s", raw)
+	}
+	// A damaged device key too: the new invite brings a new one.
+	dk := filepath.Join(p.dirB, "client", "device.key")
+	k, _ := os.ReadFile(dk)
+	k[len(k)-1] ^= 1
+	os.WriteFile(dk, k, 0o600)
+	// The admin re-issues the device's invite (reset); accepting it
+	// replaces the damaged state.
+	var inv struct {
+		Link string `json:"link"`
+	}
+	p.a.must("device.invite", map[string]any{"device": p.phoneDeviceID, "reset": true}, &inv)
+	var ps profileState
+	p.b.must("profile.accept", map[string]any{"link": inv.Link}, &ps)
+	if ps.Status.State != "active" || ps.DeviceID != p.phoneDeviceID {
+		t.Fatalf("after a new invite: %+v", ps)
+	}
+	p.b.must("profile.state", nil, nil)
+	assertSealed(t, p.dirB, p.keyB)
+
+	// The admin: root recovery over a damaged home sets it aside (it
+	// would be "already_initialized" otherwise) and starts in a new one.
+	os.WriteFile(recs, flipped, 0o600)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	ln.Close() // nobody answers there: the recovery fails at the login
+	_, end := p.a.runOp("cluster.recover", map[string]any{"host": "127.0.0.1", "port": port, "password": "x"}, 60*time.Second)
+	if end.Type != "operation.failed" {
+		t.Fatalf("recovery: %s", end.Raw)
+	}
+	asides, _ := filepath.Glob(filepath.Join(p.dirA, "admin.damaged-*"))
+	if len(asides) != 1 {
+		t.Fatalf("set aside: %v", asides)
+	}
+	if raw, _ := os.ReadFile(filepath.Join(asides[0], "records.json")); !bytes.Equal(raw, flipped) {
+		t.Fatal("the damaged records were not kept")
+	}
+	if raw, _ := os.ReadFile(filepath.Join(asides[0], "servers.json")); !bytes.Equal(raw, goodServers) {
+		t.Fatal("the server list was not kept")
+	}
+	var ci clusterInfo
+	p.a.must("cluster.state", nil, &ci)
+	if ci.Initialized {
+		t.Fatalf("cluster.state after the recovery started: %+v", ci)
+	}
+	var log []string
+	for _, e := range opEvents(p.a.rec.all(), decodeEnd(t, end).ID) {
+		log = append(log, string(e.Data))
+	}
+	if !strings.Contains(strings.Join(log, "\n"), "set aside") {
+		t.Fatalf("no log line about the damaged data: %v", log)
+	}
+	// A healthy home still refuses recovery.
+	q := populate(t)
+	q.a.fails("cluster.recover", map[string]any{"host": "127.0.0.1", "port": port, "password": "x"}, "already_initialized")
+	assertNoPlain(t, p.dirA, p.secrets)
+	assertNoPlain(t, p.dirB, p.secrets)
+}
+
+// Another key is refused at Open (storage.check), and a storage written
+// by a newer format is not touched.
+func TestStorageKeyAndFormat(t *testing.T) {
+	dir := t.TempDir()
+	key := newKey()
+	c := openCore(t, dir, key, nil, "")
+	c.Close()
+	cfg, _ := json.Marshal(config{BaseDir: dir})
+	code := func(k []byte) string {
+		_, err := Open(string(cfg), k, nil)
+		var oe struct{ Code, Message string }
+		if err == nil {
+			return ""
+		}
+		json.Unmarshal([]byte(err.Error()), &oe)
+		return oe.Code
+	}
+	if got := code(newKey()); got != CodeWrongStorageKey {
+		t.Fatalf("another key: %s", got)
+	}
+	s, _ := secret.NewSealed(key)
+	s.Write(filepath.Join(dir, checkFile), checkValue(storageFormat+1))
+	if got := code(key); got != CodeStorage {
+		t.Fatalf("newer format: %s", got)
+	}
+}

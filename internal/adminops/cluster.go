@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 
 	"golang.org/x/crypto/ssh"
@@ -93,7 +95,11 @@ func (a *Admin) clusterInfo() (*ClusterInfo, error) {
 	var st struct {
 		OldClusterID string `json:"old_cluster_id"`
 	}
-	if a.Home.RecoveryState(&st) == nil && st.OldClusterID != "" {
+	switch err := a.Home.RecoveryState(&st); {
+	case err != nil && !errors.Is(err, os.ErrNotExist):
+		// A damaged recovery state is reported, not hidden.
+		return nil, err
+	case err == nil && st.OldClusterID != "":
 		info.Recovery = &RecoveryInfo{OldClusterID: st.OldClusterID, Unrecovered: []string{}}
 		for _, id := range unmanagedNodes(v, servers) {
 			info.Recovery.Unrecovered = append(info.Recovery.Unrecovered, v.Nodes[id].Name)

@@ -16,6 +16,7 @@
     <string name="vpn_stopped_access">There is no access now: open the app to see why.</string>
     <string name="vpn_stopped_revoked">Android turned the VPN off: another VPN app took over, or the permission was withdrawn.</string>
     <string name="vpn_stopped_not_enrolled">This device has not accepted an invite yet: open the app.</string>
+    <string name="vpn_stopped_damaged">The connection profile on this device cannot be read: open the app.</string>
     <string name="vpn_stopped_permission">The VPN permission is missing: open the app and connect.</string>
     <string name="vpn_stopped_failed">The VPN could not start: open the app to try again.</string>
 </resources>

@@ -13,8 +13,10 @@
 // The exported surface follows package engine: plain types and JSON
 // strings, so it can be bound with gomobile. Storage is a directory owned
 // by the caller; files are 0600. The device key goes through KeyStore, the
-// seam for the platform key store (Keychain/Keystore, M2.4); FileKeyStore
-// keeps it unencrypted in the directory until then.
+// seam for the platform key store (Keychain/Keystore, M2.4), and the state
+// file (records with the device's VLESS credentials) through a
+// secret.Store: the app seals both with its storage key (NewWithStores);
+// FileKeyStore and plain files remain for tests and tools.
 package client
 
 import (
@@ -41,6 +43,7 @@ import (
 	"kvn/internal/clientapi"
 	"kvn/internal/invite"
 	"kvn/internal/model"
+	"kvn/internal/secret"
 	"kvn/internal/state"
 )
 
@@ -98,6 +101,7 @@ func engineTunnel(profileJSON string) (func(ctx context.Context, network, addr s
 type Client struct {
 	dir    string
 	keys   KeyStore
+	data   secret.Store
 	tunnel tunnelFunc
 	now    func() time.Time
 
@@ -109,13 +113,24 @@ type Client struct {
 // key in a FileKeyStore there.
 func New(dir string) (*Client, error) { return NewWithKeyStore(dir, &FileKeyStore{Dir: dir}) }
 
-// NewWithKeyStore opens the client directory with a platform key store.
+// NewWithKeyStore opens the client directory with a platform key store;
+// the state file is plain.
 func NewWithKeyStore(dir string, keys KeyStore) (*Client, error) {
+	return NewWithStores(dir, keys, secret.Plain{})
+}
+
+// NewWithStores opens the client directory with a platform key store and
+// a store for the state file (the app: sealed with its storage key).
+func NewWithStores(dir string, keys KeyStore, data secret.Store) (*Client, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Client{dir: dir, keys: keys, tunnel: engineTunnel, now: time.Now}, nil
+	return &Client{dir: dir, keys: keys, data: data, tunnel: engineTunnel, now: time.Now}, nil
 }
+
+// StateFile is the name of the state file in the client directory (the
+// app migrates it from a plain file once).
+const StateFile = stateFile
 
 // callTimeout bounds one client API call, including the tunnel handshake.
 // A node that has just restarted xray needs a few seconds for the first
@@ -204,20 +219,36 @@ var ErrNotEnrolled = errors.New("client: not enrolled; accept an invite first")
 // ErrAlreadyEnrolled: this app already accepted an invite.
 var ErrAlreadyEnrolled = errors.New("client: this app is already enrolled")
 
+// ErrCorruptState: the stored state or device key exists but cannot be
+// read (damaged or changed: it does not decrypt, is not sealed where it
+// must be, or does not parse). It is never taken for "not enrolled"; the
+// way out is a new invite (AcceptInvite replaces the damaged state; the
+// admin re-issues the device's invite with reset).
+var ErrCorruptState = errors.New("client: the stored profile is damaged or was changed and cannot be read; accept a new invite (the admin re-issues it with reset)")
+
+// corruptState marks read errors that mean a damaged file.
+func corruptState(err error) error {
+	if errors.Is(err, secret.ErrDecrypt) || errors.Is(err, secret.ErrNotSealed) {
+		return fmt.Errorf("%w (%w)", ErrCorruptState, err)
+	}
+	return err
+}
+
 // ErrInviteExpired: the invite's expiry time has passed (checked before
 // contacting the node; the node answers clientapi.CodeInviteExpired).
 var ErrInviteExpired = errors.New("client: the invite has expired; ask for a new one")
 
 func (c *Client) load() (*stored, error) {
-	b, err := os.ReadFile(filepath.Join(c.dir, stateFile))
+	b, err := c.data.Read(filepath.Join(c.dir, stateFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrNotEnrolled
 	} else if err != nil {
-		return nil, err
+		return nil, corruptState(err)
 	}
 	var s stored
 	if err := json.Unmarshal(b, &s); err != nil {
-		return nil, fmt.Errorf("client: corrupt state: %w", err)
+		// The parser's message may quote the file; it is not kept.
+		return nil, fmt.Errorf("%w (not valid JSON)", ErrCorruptState)
 	}
 	return &s, nil
 }
@@ -227,7 +258,10 @@ func (c *Client) save(s *stored) error {
 	if err != nil {
 		return err
 	}
-	return writeFile(c.dir, stateFile, b)
+	if err := os.MkdirAll(c.dir, 0o700); err != nil {
+		return err
+	}
+	return c.data.Write(filepath.Join(c.dir, stateFile), b)
 }
 
 // deviceKey loads the device key, creating and storing it on first use.
@@ -235,8 +269,14 @@ func (c *Client) save(s *stored) error {
 func (c *Client) deviceKey() (ed25519.PrivateKey, error) {
 	seed, err := c.keys.LoadDeviceKey()
 	if err != nil {
-		return nil, fmt.Errorf("client: load device key: %w", err)
+		return nil, fmt.Errorf("client: load device key: %w", corruptState(err))
 	}
+	return c.useDeviceKey(seed)
+}
+
+// useDeviceKey checks a loaded seed, creating and storing a new key when
+// there is none.
+func (c *Client) useDeviceKey(seed []byte) (ed25519.PrivateKey, error) {
 	if len(seed) == 0 {
 		seed = make([]byte, ed25519.SeedSize)
 		if _, err := rand.Read(seed); err != nil {
@@ -247,7 +287,7 @@ func (c *Client) deviceKey() (ed25519.PrivateKey, error) {
 		}
 	}
 	if len(seed) != ed25519.SeedSize {
-		return nil, errors.New("client: corrupt device key")
+		return nil, fmt.Errorf("%w (device key)", ErrCorruptState)
 	}
 	return ed25519.NewKeyFromSeed(seed), nil
 }
@@ -259,6 +299,10 @@ func (c *Client) deviceKey() (ed25519.PrivateKey, error) {
 // or access moved to another installation) may accept a new invite: that
 // access is gone, the new profile replaces it. The device key stays, so a
 // retry after a lost answer still proves the same key.
+//
+// A damaged state (ErrCorruptState) is replaced the same way: what it
+// held cannot be used any more. A damaged device key is replaced by a new
+// one then (the old enrollment needed it; a new one does not).
 func (c *Client) AcceptInvite(link string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -266,7 +310,7 @@ func (c *Client) AcceptInvite(link string) (string, error) {
 		if s.Status.State != clientapi.StateRevoked {
 			return "", ErrAlreadyEnrolled
 		}
-	} else if !errors.Is(err, ErrNotEnrolled) {
+	} else if !errors.Is(err, ErrNotEnrolled) && !errors.Is(err, ErrCorruptState) {
 		return "", err
 	}
 	inv, err := profile.ParseInviteLink(link)
@@ -277,6 +321,9 @@ func (c *Client) AcceptInvite(link string) (string, error) {
 		return "", ErrInviteExpired
 	}
 	key, err := c.deviceKey()
+	if errors.Is(err, ErrCorruptState) {
+		key, err = c.useDeviceKey(nil)
+	}
 	if err != nil {
 		return "", err
 	}

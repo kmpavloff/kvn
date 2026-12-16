@@ -11,6 +11,7 @@
     <string name="vpn_stopped_access">Доступа сейчас нет: откройте приложение, чтобы узнать причину.</string>
     <string name="vpn_stopped_revoked">Android выключил VPN: его занял другой VPN или разрешение отозвано.</string>
     <string name="vpn_stopped_not_enrolled">Устройство ещё не приняло приглашение: откройте приложение.</string>
+    <string name="vpn_stopped_damaged">Профиль подключения на этом устройстве не читается: откройте приложение.</string>
     <string name="vpn_stopped_permission">Нет разрешения на VPN: откройте приложение и подключитесь.</string>
     <string name="vpn_stopped_failed">VPN не удалось включить: откройте приложение и попробуйте ещё раз.</string>
 </resources>

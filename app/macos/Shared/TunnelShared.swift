@@ -5,12 +5,21 @@ import Foundation
 /// the App Group, and the file in its container through which the app
 /// hands the extension the engine profile and the last access state.
 ///
-/// The file holds the device's VLESS credentials. It lives in the App
-/// Group container (~/Library/Group Containers/<group>/, owned by the user,
-/// mode 0600), not in the VPN configuration's providerConfiguration: the
-/// system keeps that in /Library/Preferences/com.apple.networkextension.plist,
-/// which is readable by every local user. The same credentials already lie
-/// in the app's own container (the core's client/state.json).
+/// The file holds the device's VLESS credentials (the engine profile: no
+/// device key, no cluster records). It lives in the App Group container
+/// (~/Library/Group Containers/<group>/, owned by the user, mode 0600), not
+/// in the VPN configuration's providerConfiguration: the system keeps that
+/// in /Library/Preferences/com.apple.networkextension.plist, which is
+/// readable by every local user.
+///
+/// Unlike the core's files in the app's container (sealed with the storage
+/// key since storage format 2), this file is in the clear: the extension
+/// has no storage key. The key is a keychain item of the app (file-based
+/// keychain, access bound to the app's signature); sharing it would need a
+/// keychain access group (keychain-access-groups entitlement and a
+/// provisioning profile), which the build does not have, and a key handed
+/// over at start would be missing when the system starts the tunnel
+/// without the app. docs/M2.md, section 5, states the residual risk.
 enum TunnelShared {
   /// Info.plist keys, filled from build settings (Configs/Identity.xcconfig).
   static let appGroupKey = "KvnAppGroup"

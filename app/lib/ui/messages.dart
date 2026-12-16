@@ -15,6 +15,7 @@ String errorText(AppLocalizations l, Object error) {
     ErrorCode.timeout => l.errTimeout,
     ErrorCode.storage => l.errStorage,
     ErrorCode.wrongStorageKey => l.errWrongStorageKey,
+    ErrorCode.storageCorrupt => l.errStorageCorrupt,
     ErrorCode.storageKeyUnavailable => l.errStorageKeyUnavailable,
     ErrorCode.notInitialized => l.errNotInitialized,
     ErrorCode.alreadyInitialized => l.errAlreadyInitialized,

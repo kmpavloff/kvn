@@ -18,11 +18,13 @@
 // that is not the main thread.
 //
 // Storage: everything lives in base_dir (the app's private directory).
-// The private keys (admin key, cluster SSH key, device key) are sealed
-// with the 32-byte storage key the platform keeps in Keychain/Keystore and
-// passes to Open (package kvn/internal/secret). The SSH password of
-// server.add is used for the login only: never stored, logged, put into
-// events or error messages.
+// The private keys (admin key, cluster SSH key, device key) and the data
+// files (admin records, servers, configuration, recovery state; the
+// client's state) are sealed with the 32-byte storage key the platform
+// keeps in Keychain/Keystore and passes to Open (package
+// kvn/internal/secret; storage.go). The SSH password of server.add is
+// used for the login only: never stored, logged, put into events or error
+// messages.
 package kvncore
 
 import (
@@ -63,6 +65,11 @@ type SocketProtector interface {
 // admin library (adminops) and the VPN host (vpnhost).
 const (
 	CodeWrongStorageKey = "wrong_storage_key"
+	// CodeStorageCorrupt: a file of the app's data exists but cannot be
+	// read (damaged or changed). The admin's data: root recovery
+	// (cluster.recover sets the damaged files aside); the client's: a new
+	// invite (profile.accept replaces the damaged state).
+	CodeStorageCorrupt  = "storage_corrupt"
 	CodeNotEnrolled     = "not_enrolled"
 	CodeAlreadyEnrolled = "already_enrolled"
 	CodeInviteInvalid   = clientapi.CodeInviteInvalid
@@ -106,10 +113,6 @@ type Core struct {
 	vpn    *vpnhost.Host
 }
 
-const checkFile = "storage.check"
-
-var checkValue = []byte("kvn storage key check v1")
-
 // openError is an Open failure; its message is the error JSON.
 type openError struct{ e callapi.Error }
 
@@ -145,23 +148,15 @@ func open(cfg config, storageKey []byte, deliver func(string)) (*Core, error) {
 	if err := os.MkdirAll(cfg.BaseDir, 0o700); err != nil {
 		return nil, openErr(CodeStorage, err.Error())
 	}
-	check := filepath.Join(cfg.BaseDir, checkFile)
-	switch v, err := sealed.Read(check); {
-	case err == nil && string(v) == string(checkValue):
-	case errors.Is(err, os.ErrNotExist):
-		if err := sealed.Write(check, checkValue); err != nil {
-			return nil, openErr(CodeStorage, err.Error())
-		}
-	case err == nil || errors.Is(err, secret.ErrDecrypt):
-		return nil, openErr(CodeWrongStorageKey, "the storage key does not open this app's data")
-	default:
-		return nil, openErr(CodeStorage, err.Error())
+	if err := openStorage(cfg.BaseDir, sealed); err != nil {
+		return nil, err
 	}
-	cl, err := client.NewWithKeyStore(filepath.Join(cfg.BaseDir, "client"), &sealedKeyStore{s: sealed, path: filepath.Join(cfg.BaseDir, "client", "device.key")})
+	cl, err := client.NewWithStores(filepath.Join(cfg.BaseDir, "client"),
+		&sealedKeyStore{s: sealed, path: filepath.Join(cfg.BaseDir, "client", "device.key")}, sealed)
 	if err != nil {
 		return nil, openErr(CodeStorage, err.Error())
 	}
-	home := &admin.Home{Dir: filepath.Join(cfg.BaseDir, "admin"), Secrets: sealed}
+	home := &admin.Home{Dir: filepath.Join(cfg.BaseDir, "admin"), Secrets: sealed, Data: sealed}
 	xray := &xraydist.Source{Override: cfg.XrayDir, Cache: xraydist.CacheDir(cfg.BaseDir)}
 	if cfg.XrayDownload != nil && !*cfg.XrayDownload {
 		xray.Cache = "" // only xray_dir: no cache, no download
@@ -264,8 +259,11 @@ func classify(err error) string {
 	}
 	var ce *clientapi.Error
 	switch {
-	case errors.Is(err, secret.ErrDecrypt):
-		return CodeWrongStorageKey
+	// The storage key was proven at Open (storage.check): a file that
+	// does not open now is damaged or was changed.
+	case errors.Is(err, admin.ErrCorrupt), errors.Is(err, client.ErrCorruptState),
+		errors.Is(err, secret.ErrDecrypt), errors.Is(err, secret.ErrNotSealed):
+		return CodeStorageCorrupt
 	case errors.Is(err, client.ErrNotEnrolled):
 		return CodeNotEnrolled
 	case errors.Is(err, client.ErrAlreadyEnrolled):

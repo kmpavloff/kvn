@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 )
 
@@ -76,8 +78,13 @@ func TestSealedWrongKeyTamperAndSwap(t *testing.T) {
 	}
 	// A plain file is not taken as sealed.
 	os.WriteFile(a, []byte("plain"), 0o600)
-	if _, err := s.Read(a); err == nil {
-		t.Fatal("plain file accepted")
+	if _, err := s.Read(a); !errors.Is(err, ErrNotSealed) {
+		t.Fatalf("plain file: %v", err)
+	}
+	// Nor is a truncated sealed file.
+	os.WriteFile(a, raw[:len(magic)+10], 0o600)
+	if _, err := s.Read(a); !errors.Is(err, ErrNotSealed) {
+		t.Fatalf("truncated file: %v", err)
 	}
 	if _, err := NewSealed(make([]byte, 16)); err == nil {
 		t.Fatal("short key accepted")
@@ -102,5 +109,106 @@ func TestPlain(t *testing.T) {
 	}
 	if got, err := (Plain{}).Read(p); err != nil || string(got) != "v" {
 		t.Fatal(err)
+	}
+}
+
+// SealFile turns a plain file into a sealed one with the same content and
+// leaves sealed, missing and invalid files alone; running it again (after
+// a crash, say) changes nothing.
+func TestSealFile(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := NewSealed(key(t))
+	valid := func(b []byte) bool { return strings.HasPrefix(string(b), "{") }
+	p := filepath.Join(dir, "records.json")
+	plain := []byte(`{"uuid":"6f1c1f0e-1111-2222-3333-444455556666"}`)
+	os.WriteFile(p, plain, 0o600)
+	if done, err := SealFile(s, p, valid); err != nil || !done {
+		t.Fatalf("seal: %v %v", done, err)
+	}
+	raw, _ := os.ReadFile(p)
+	if bytes.Contains(raw, []byte("6f1c1f0e")) || !IsSealed(raw) {
+		t.Fatal("still plain after sealing")
+	}
+	if got, err := s.Read(p); err != nil || !bytes.Equal(got, plain) {
+		t.Fatalf("read back: %q %v", got, err)
+	}
+	// Again: already sealed, untouched (same bytes, no new nonce).
+	if done, err := SealFile(s, p, valid); err != nil || done {
+		t.Fatalf("second run: %v %v", done, err)
+	}
+	if raw2, _ := os.ReadFile(p); !bytes.Equal(raw, raw2) {
+		t.Fatal("sealed file rewritten")
+	}
+	// Missing: nothing to do.
+	if done, err := SealFile(s, filepath.Join(dir, "none.json"), valid); err != nil || done {
+		t.Fatalf("missing: %v %v", done, err)
+	}
+	// A plain file that is not valid stays as it is.
+	bad := filepath.Join(dir, "state.json")
+	os.WriteFile(bad, []byte("garbage"), 0o600)
+	if done, err := SealFile(s, bad, valid); err != nil || done {
+		t.Fatalf("invalid: %v %v", done, err)
+	}
+	if raw, _ := os.ReadFile(bad); string(raw) != "garbage" {
+		t.Fatalf("invalid file changed: %q", raw)
+	}
+	// No temporary files are left behind.
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), ".") {
+			t.Fatalf("temporary file left: %s", e.Name())
+		}
+	}
+	if err := SyncDir(dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Concurrent writers of one sealed file never leave a file that does not
+// open: every read sees one complete write (atomic replace, unique
+// temporary names).
+func TestSealedConcurrentWriters(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := NewSealed(key(t))
+	p := filepath.Join(dir, "state.json")
+	if err := s.Write(p, []byte("v-start")); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 25 {
+				if err := s.Write(p, []byte(strings.Repeat("v", 1+w*i%50))); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		}()
+	}
+	stop := make(chan struct{})
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			got, err := s.Read(p)
+			if err != nil || len(got) == 0 || got[0] != 'v' {
+				t.Errorf("read during writes: %q %v", got, err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(stop)
+	<-readerDone
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 1 {
+		t.Fatalf("files left: %d", len(ents))
 	}
 }

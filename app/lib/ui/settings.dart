@@ -42,6 +42,11 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (app.adminDataDamaged || app.profileDamaged)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                      child: DataDamagedNotice(admin: app.adminDataDamaged, profile: app.profileDamaged),
+                    ),
                   SectionTitle(l.settingsLanguage),
                   RadioGroup<String>(
                     groupValue: app.locale?.languageCode ?? '',
