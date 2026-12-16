@@ -28,7 +28,11 @@ func TestReroot(t *testing.T) {
 	sign(rootPriv, KindCluster, old, []byte(`{"name":"fam"}`), false)
 	sign(rootPriv, KindCluster, "stale", []byte(`{"name":"x"}`), false)
 	sign(adminPriv, KindClient, "c-1", []byte(`{"name":"a","status":"active"}`), false)
-	sign(rootPriv, KindDevice, "d-1", []byte(`{}`), true)
+	sign(rootPriv, KindDevice, "d-1", []byte(`{"client_id":"c-1"}`), true)
+	// Node and device tombstones are carried over with their content
+	// (docs/M3.md, 7.6); others are not.
+	sign(rootPriv, KindNode, "n-gone", []byte(`{"name":"vps9"}`), true)
+	sign(rootPriv, KindPolicy, "p-old", nil, true)
 	// The peering credential is not carried over: the new home issues one.
 	sign(rootPriv, KindPeering, old, []byte(`{"vless_uuid":"11111111-1111-4111-8111-111111111111"}`), false)
 
@@ -39,7 +43,7 @@ func TestReroot(t *testing.T) {
 	if !slices.Equal(dropped, []string{string(state.KeyIDOf(adminPub))}) {
 		t.Fatalf("dropped = %v", dropped)
 	}
-	if len(carry) != 2 {
+	if len(carry) != 4 {
 		t.Fatalf("carry = %+v", carry)
 	}
 	for _, r := range carry {
@@ -52,8 +56,16 @@ func TestReroot(t *testing.T) {
 				t.Fatalf("cluster record = %+v", r)
 			}
 		case KindClient:
-			if r.ID != "c-1" {
+			if r.ID != "c-1" || r.Deleted {
 				t.Fatalf("client record = %+v", r)
+			}
+		case KindDevice:
+			if r.ID != "d-1" || !r.Deleted || string(r.Payload) != `{"client_id":"c-1"}` {
+				t.Fatalf("device tombstone = %+v", r)
+			}
+		case KindNode:
+			if r.ID != "n-gone" || !r.Deleted || string(r.Payload) != `{"name":"vps9"}` {
+				t.Fatalf("node tombstone = %+v", r)
 			}
 		default:
 			t.Fatalf("unexpected %s/%s", r.Kind, r.ID)

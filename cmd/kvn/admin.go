@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"strconv"
+	"strings"
 	"text/tabwriter"
 
 	"golang.org/x/crypto/ssh"
@@ -16,33 +20,47 @@ import (
 
 // Admin keys and root recovery (docs/ARCHITECTURE.md, 4.2 and 5.5).
 
-// cmdAdminRecover makes a fresh admin home through root access to a
-// server after every admin key is lost: it moves the server to a new root
-// key generated here (a new cluster ID), re-signing the server's records
-// with it. Devices keep working; old admin keys lose all power over it.
+// hostList collects repeated --host flags.
+type hostList []string
+
+func (h *hostList) String() string     { return strings.Join(*h, ",") }
+func (h *hostList) Set(v string) error { *h = append(*h, v); return nil }
+
+// cmdAdminRecover moves servers to a new root key after every admin key is
+// lost (docs/ARCHITECTURE.md 5.5, docs/M3.md 7.6): into an empty home, all
+// listed servers at once with one new root; in the home of an earlier
+// recovery, a server of the same old cluster that was not reachable then.
+// Devices keep working; old admin keys lose all power over the servers.
 func cmdAdminRecover(ctx context.Context, e *env, args []string) error {
 	fs := newFlags(e, "admin recover")
-	host := fs.String("host", "", "server IP or hostname (required)")
-	port := fs.Int("port", 22, "SSH port")
+	var hosts hostList
+	fs.Var(&hosts, "host", "server IP or hostname, or HOST:PORT (required; repeat for several servers)")
+	port := fs.Int("port", 22, "SSH port (for hosts given without one)")
 	user := fs.String("user", "root", "SSH login user: root, or a user with sudo rights")
 	identity := fs.String("identity", "", "SSH private key file for the login (e.g. a key the hoster installed)")
-	pwStdin := fs.Bool("password-stdin", false, "read the SSH password (also used for sudo) from the first line of stdin")
-	hostKeyFP := fs.String("host-key", "", "expected SSH host key fingerprint (SHA256:...); default: trust on first use")
-	name := fs.String("name", "", "name for the server in this home (default: its name in the cluster)")
-	keepOld := fs.Bool("keep-old-ssh-keys", false, "keep other kvn cluster SSH keys (e.g. the lost one) authorized for root on the server")
+	pwStdin := fs.Bool("password-stdin", false, "read the SSH passwords (also used for sudo) from stdin, one line per host in order")
+	hostKeyFP := fs.String("host-key", "", "expected SSH host key fingerprint (SHA256:...; one server only); default: trust on first use")
+	name := fs.String("name", "", "name for the server in this home (one server only; default: its name in the cluster)")
+	keepOld := fs.Bool("keep-old-ssh-keys", false, "keep other kvn cluster SSH keys (e.g. the lost one) authorized for root on the servers")
 	if _, err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if *host == "" {
+	if len(hosts) == 0 {
 		return usageError("admin recover: --host is required")
+	}
+	if (*name != "" || *hostKeyFP != "") && len(hosts) > 1 {
+		return usageError("admin recover: --name and --host-key need a single --host")
 	}
 	if *name != "" && !model.ValidID(*name) {
 		return usageError("admin recover: name may contain only letters, digits, '.', '_' and '-'")
 	}
-	// Refuse an initialized home before asking for a password.
+	// Refuse a home that can take no recovery before asking for a password.
 	if e.home.Initialized() {
-		_, _, _, err := e.home.PrepareRecovery()
-		return err
+		var st struct{}
+		if err := e.home.RecoveryState(&st); err != nil {
+			_, _, _, err := e.home.PrepareRecovery()
+			return err
+		}
 	}
 	var loginKeys []ssh.Signer
 	if *identity != "" {
@@ -52,32 +70,59 @@ func cmdAdminRecover(ctx context.Context, e *env, args []string) error {
 		}
 		loginKeys = append(loginKeys, k)
 	}
-	password := ""
-	if *pwStdin || *identity == "" {
-		var err error
-		if password, err = readPassword(e, *user, *pwStdin); err != nil {
-			return err
+	req := adminops.RecoverRequest{KeepOldSSHKeys: *keepOld}
+	in := bufio.NewReader(e.in)
+	for _, h := range hosts {
+		host, p := h, *port
+		if hh, ps, err := net.SplitHostPort(h); err == nil {
+			n, err := strconv.Atoi(ps)
+			if err != nil || n < 1 || n > 65535 {
+				return usageError("admin recover: bad port in " + h)
+			}
+			host, p = hh, n
 		}
+		password := ""
+		switch {
+		case *pwStdin:
+			line, err := in.ReadString('\n')
+			if err != nil && line == "" {
+				return fmt.Errorf("read the password for %s from stdin: %w", host, err)
+			}
+			password = strings.TrimRight(line, "\r\n")
+		case *identity == "":
+			var err error
+			if len(hosts) > 1 {
+				fmt.Fprintf(e.log, "%s: ", host)
+			}
+			if password, err = readPassword(e, *user, false); err != nil {
+				return err
+			}
+		}
+		req.Hosts = append(req.Hosts, adminops.RecoverHost{Name: *name, LoginRequest: adminops.LoginRequest{Host: host, Port: p,
+			User: *user, Password: password, LoginKeys: loginKeys, HostKeyFingerprint: *hostKeyFP}})
 	}
-	res, err := e.ops.Recover(ctx, adminops.RecoverRequest{
-		LoginRequest: adminops.LoginRequest{Host: *host, Port: *port, User: *user, Password: password,
-			LoginKeys: loginKeys, HostKeyFingerprint: *hostKeyFP},
-		Name:           *name,
-		KeepOldSSHKeys: *keepOld,
-	})
-	password = ""
+	res, err := e.ops.Recover(ctx, req)
+	for i := range req.Hosts {
+		req.Hosts[i].Password = ""
+	}
 	if err != nil {
 		if errors.Is(err, provision.ErrRootLoginRejected) {
 			return fmt.Errorf("%w\nIf the server has a user with sudo rights, pass it with --user NAME.", err)
 		}
 		return err
 	}
-	e.logf("admin home %s recovered: server %s now belongs to a NEW cluster %q, id %s", e.home.Dir, res.Server, res.ClusterName, res.ClusterID)
-	if res.OldClusterID != res.ClusterID {
-		e.logf("old cluster id: %s; the old root key and every old admin key have no power over this server any more", res.OldClusterID)
+	var names []string
+	for _, s := range res.Servers {
+		names = append(names, s.Name)
+	}
+	e.logf("admin home %s: server(s) %s now belong to a NEW cluster %q, id %s", e.home.Dir, strings.Join(names, ", "), res.ClusterName, res.ClusterID)
+	if res.OldClusterID != "" && res.OldClusterID != res.ClusterID {
+		e.logf("old cluster id: %s; the old root key and every old admin key have no power over these servers any more", res.OldClusterID)
 	}
 	if res.OtherServers > 0 {
-		e.logf("the old cluster lists %d other server(s); they stay in the old cluster until each is recovered the same way", res.OtherServers)
+		e.logf("the cluster has %d other server(s) this home cannot log in to: %s", res.OtherServers, strings.Join(res.Others, ", "))
+		e.logf("each stays in the old cluster until it is recovered the same way (kvn admin recover --host ... in this home);")
+		e.logf("remove the ones that are lost for good with \"kvn server remove NAME\"")
 	}
 	fmt.Fprintln(e.out, res.ClusterID)
 	return nil

@@ -44,6 +44,12 @@ const FeaturePeers = "peers"
 // by every node it exchanges with.
 const FeatureEnrollObs = "enroll_obs"
 
+// FeatureNodeRemoval: the agent reads node tombstones (M3.5, docs/M3.md
+// 7.3): a removed node's reports and enrollment observations stay
+// verifiable by the key in its tombstone, a compromised node's are
+// dropped, and a removed node that calls in is told it was removed.
+const FeatureNodeRemoval = "node_removal"
+
 // Has reports whether the agent announces feature f.
 func (i *Info) Has(f string) bool {
 	for _, x := range i.Features {

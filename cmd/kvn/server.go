@@ -116,14 +116,18 @@ func printEvent(e *env, ev provision.Event) {
 		provision.Running: "..", provision.Done: "ok", provision.Skipped: "--",
 		provision.Warning: "!!", provision.Failed: "XX", provision.Progress: "..",
 	}[ev.Status]
+	title := ev.Title
+	if ev.Server != "" {
+		title = ev.Server + ": " + title
+	}
 	if ev.Status == provision.Running {
-		e.logf("[%s] %s", mark, ev.Title)
+		e.logf("[%s] %s", mark, title)
 		return
 	}
 	if ev.Message != "" {
-		e.logf("[%s] %s: %s", mark, ev.Title, ev.Message)
+		e.logf("[%s] %s: %s", mark, title, ev.Message)
 	} else {
-		e.logf("[%s] %s", mark, ev.Title)
+		e.logf("[%s] %s", mark, title)
 	}
 }
 
@@ -180,7 +184,11 @@ func cmdServerList(ctx context.Context, e *env, args []string) error {
 		if s.VLESSPort != 0 {
 			vl = fmt.Sprintf("%s:%d sni=%s", s.Address, s.VLESSPort, s.SNI)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", s.Name, s.Host, s.NodeID, s.Status, vl)
+		host := s.Host
+		if !s.Managed {
+			host = "- (not managed here)"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", s.Name, host, s.NodeID, s.Status, vl)
 	}
 	return tw.Flush()
 }
@@ -210,6 +218,8 @@ func cmdServerStatus(ctx context.Context, e *env, args []string) error {
 		case "agent_error":
 			fmt.Fprintf(e.out, "%s: agent error: %s\n", st.Name, st.Error)
 			failed++
+		case "not_managed":
+			fmt.Fprintf(e.out, "%s: not managed from this home (not recovered or added here)\n", st.Name)
 		default:
 			fmt.Fprintf(e.out, "%s (node %s)\n", st.Name, h.NodeID)
 		}
@@ -219,7 +229,11 @@ func cmdServerStatus(ctx context.Context, e *env, args []string) error {
 		if v := h.Via; v != nil {
 			fmt.Fprintf(e.out, "  as of its report via %s, made %s (node %s):\n", v.Name, ago(time.Duration(v.AgeSec)*time.Second), h.NodeID)
 		}
-		fmt.Fprintf(e.out, "  agent %s, xray %s, xray running: %v, users loaded: %d\n", h.AgentVersion, h.XrayVersion, h.XrayRunning, h.XrayUsers)
+		old := ""
+		if st.Outdated {
+			old = " (outdated: run \"kvn server upgrade\")"
+		}
+		fmt.Fprintf(e.out, "  agent %s%s, xray %s, xray running: %v, users loaded: %d\n", h.AgentVersion, old, h.XrayVersion, h.XrayRunning, h.XrayUsers)
 		fmt.Fprintf(e.out, "  cpu %.1f%%, load %.2f, mem %s / %s, disk %s / %s, uptime %s\n",
 			h.CPUPercent, h.Load1, bytesHuman(h.MemUsed), bytesHuman(h.MemTotal),
 			bytesHuman(h.DiskUsed), bytesHuman(h.DiskTotal), (time.Duration(h.UptimeSec) * time.Second).String())
@@ -245,20 +259,68 @@ func cmdServerStatus(ctx context.Context, e *env, args []string) error {
 	return nil
 }
 
+func cmdServerSet(ctx context.Context, e *env, args []string) error {
+	fs := newFlags(e, "server set")
+	status := fs.String("status", "", "active, excluded (alias disabled: not handed to clients) or retiring (alias draining: the last candidate)")
+	force := fs.Bool("force", false, "allow taking the last active server out")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 || *status == "" {
+		return usageError("server set NAME --status active|excluded|retiring [--force]")
+	}
+	info, err := e.ops.ServerSet(ctx, pos[0], *status, *force)
+	if err != nil {
+		return err
+	}
+	e.logf("server %s is %s", info.Name, info.Status)
+	return nil
+}
+
 func cmdServerRemove(ctx context.Context, e *env, args []string) error {
 	fs := newFlags(e, "server remove")
-	uninstall := fs.Bool("uninstall", false, "also stop kvn services and delete kvn files on the server")
+	compromised := fs.Bool("compromised", false, "the server may have been broken into: drop everything it signed on every server\n"+
+		"(its traffic stops counting, enrollments made only through it are lost) and replace the node-to-node credential")
+	keep := fs.Bool("keep-files", false, "leave kvn installed on the server (by default it is uninstalled if reachable)")
+	fs.Bool("uninstall", true, "uninstall kvn from the server if reachable (the default; kept for compatibility)")
+	force := fs.Bool("force", false, "allow removing the last active server")
 	pos, err := parseFlags(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) != 1 {
-		return usageError("server remove NAME")
+		return usageError("server remove NAME [--compromised] [--keep-files] [--force]")
 	}
-	if err := e.ops.ServerRemove(ctx, pos[0], *uninstall); err != nil {
+	res, err := e.ops.ServerRemove(ctx, adminops.ServerRemoveRequest{Name: pos[0], Compromised: *compromised, KeepFiles: *keep, Force: *force})
+	if err != nil {
 		return err
 	}
-	e.logf("server %s removed", pos[0])
+	how := "removed"
+	if res.Compromised {
+		how = "removed as compromised"
+	}
+	e.logf("server %s %s", res.Name, how)
+	return nil
+}
+
+func cmdServerUpgrade(ctx context.Context, e *env, args []string) error {
+	fs := newFlags(e, "server upgrade")
+	all := fs.Bool("all", false, "upgrade every server, one by one")
+	agentDir := fs.String("agent-dir", "", "directory with kvn-agent-linux-{amd64,arm64} (default: $KVN_AGENT_DIR or next to kvn)")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if *all == (len(pos) > 0) {
+		return usageError("server upgrade NAME... | --all")
+	}
+	e.ops.AgentBinary = agentBinaryLoader(*agentDir)
+	res, err := e.ops.ServerUpgrade(ctx, adminops.ServerUpgradeRequest{Names: pos, All: *all})
+	if err != nil {
+		return err
+	}
+	e.logf("upgraded: %s", strings.Join(res.Upgraded, ", "))
 	return nil
 }
 

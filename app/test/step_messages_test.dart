@@ -83,9 +83,9 @@ void main() {
     expect(stepTitle(l, 'packages', 'Update system'), 'Установка пакетов');
   });
 
-  test('every step of server.add and cluster.recover has a title', () {
+  test('every step of server.add, server.upgrade and cluster.recover has a title', () {
     for (final l in locales) {
-      for (final step in [...serverAddSteps, 'reroot']) {
+      for (final step in [...serverAddSteps, ...serverUpgradeSteps, 'reroot']) {
         expect(stepTitle(l, step, '\u0000'), isNot('\u0000'), reason: '${l.localeName}: $step');
       }
     }

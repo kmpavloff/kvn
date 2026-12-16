@@ -52,7 +52,8 @@ class ServerInfo {
       address = _str(j['address']),
       vlessPort = _int(j['vless_port']),
       sni = _str(j['sni']),
-      hostKey = _str(j['host_key']);
+      hostKey = _str(j['host_key']),
+      managed = j['managed'] != false;
 
   final String name;
   final String host;
@@ -65,6 +66,11 @@ class ServerInfo {
   final int vlessPort;
   final String sni;
   final String hostKey;
+
+  /// This device can log in to the server (it is in the app's list). A
+  /// node of the cluster's records that it cannot (not recovered here) has
+  /// false: it can be shown, set and removed, not upgraded.
+  final bool managed;
 
   static List<ServerInfo> listFrom(Map<String, dynamic> r) => _list(r['servers']).map(ServerInfo.fromJson).toList();
 }
@@ -88,12 +94,24 @@ class ServerHealth {
       viaName = _str(((j['health'] as Map?)?['via'] as Map?)?['name']),
       viaAgeSec = _int(((j['health'] as Map?)?['via'] as Map?)?['age_sec']),
       hasVia = (j['health'] as Map?)?['via'] is Map,
+      viaReportTime = _time(((j['health'] as Map?)?['via'] as Map?)?['report_time']),
+      time = _time((j['health'] as Map?)?['time']),
+      outdated = j['outdated'] == true,
+      peers = _list((j['health'] as Map?)?['peers']).map(PeerSync.fromJson).toList(),
       hasHealth = j['health'] is Map;
 
   final String name;
 
-  /// Empty, `unreachable` or `agent_error`.
+  /// Empty, `unreachable`, `agent_error` or `not_managed`.
   final String problem;
+
+  /// The agent is older than this app (docs/M3.md, 7.5).
+  final bool outdated;
+
+  /// The server's exchange with each neighbour (as of the report, with
+  /// [hasVia]); [time] is the server's clock when it said so.
+  final List<PeerSync> peers;
+  final DateTime? time;
   final String error;
   final bool hasHealth;
   final String agentVersion;
@@ -112,8 +130,54 @@ class ServerHealth {
   final bool hasVia;
   final String viaName;
   final int viaAgeSec;
+  final DateTime? viaReportTime;
+
+  /// The server's clock at the moment its [peers] are reported: the
+  /// report's time, or its health's.
+  DateTime get peersAt => (hasVia ? viaReportTime : time) ?? DateTime.now();
 
   static List<ServerHealth> listFrom(Map<String, dynamic> r) => _list(r['servers']).map(ServerHealth.fromJson).toList();
+}
+
+/// A server's exchange with one neighbour (`health.peers`).
+class PeerSync {
+  PeerSync.fromJson(Map<String, dynamic> j)
+    : nodeId = _str(j['node_id']),
+      name = _str(j['name']),
+      lastSync = _time(j['last_sync']),
+      inSync = j['in_sync'] == true,
+      error = _str(j['error']);
+
+  final String nodeId;
+  final String name;
+
+  /// End of the last successful round (the server's clock); null: none
+  /// since the agent started.
+  final DateTime? lastSync;
+  final bool inSync;
+
+  /// Why the last round failed; empty if it did not.
+  final String error;
+}
+
+/// The outcome of `server.remove`.
+class ServerRemoved {
+  ServerRemoved.fromJson(Map<String, dynamic> j)
+    : name = _str(j['name']),
+      compromised = j['compromised'] == true,
+      uninstalled = j['uninstalled'] == true,
+      warnings = [for (final w in (j['warnings'] as List?) ?? const []) '$w'],
+      devices = _int(j['devices']);
+
+  final String name;
+  final bool compromised;
+  final bool uninstalled;
+
+  /// What could not be done (the core's English text).
+  final List<String> warnings;
+
+  /// Devices whose credentials the removed server knew.
+  final int devices;
 }
 
 /// An entry of `client.list`.

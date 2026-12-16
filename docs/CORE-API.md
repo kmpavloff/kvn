@@ -65,7 +65,7 @@ interface EventListener { OnEvent(eventJSON string) }
 ### 1.3 Потоки
 
 - `Call` блокирует поток до конца метода; вызывайте его не из UI-потока. Вызовы из разных потоков одновременно допустимы.
-- Долгие методы (`server.add`, `cluster.recover`, `xray.prepare`) не блокируют: `Call` сразу возвращает `operation_id` (раздел 3).
+- Долгие методы (`server.add`, `server.upgrade`, `cluster.recover`, `xray.prepare`) не блокируют: `Call` сразу возвращает `operation_id` (раздел 3).
 - Изменения локального состояния админа выполняются по одному; долгие операции берут эту блокировку только на короткие локальные шаги, поэтому остальные вызовы во время установки сервера работают.
 - События приходят по порядку из одной горутины (не главный поток). В обработчике события нельзя вызывать `Close`; вызывать `Call` можно.
 
@@ -118,6 +118,9 @@ interface EventListener { OnEvent(eventJSON string) }
 | `host_key_mismatch` | ключ хоста не совпал с закреплённым или с `host_key` |
 | `agent_binary_missing` | нет бинарника агента в `agent_dir` |
 | `agent_too_old` | агент на сервере не умеет восстановление или перерегистрацию устройства (`device.invite` с `reset`) |
+| `agent_newer` | на сервере агент новее, чем в этом приложении (`server.upgrade`, `server.add`): старый не ставится поверх нового — обновите приложение |
+| `last_server` | изменение оставит клиентов без активного сервера (`server.set`, `server.remove`); повторите с `force` |
+| `node_removed` | сервер удалён из кластера (`server.set`; `server.add` узла, удалённого как скомпрометированный) |
 | `xray_unavailable` | архив xray не найден, не скачался или не прошёл проверку |
 | `not_enrolled` | приложение ещё не приняло приглашение |
 | `already_enrolled` | приложение уже приняло приглашение |
@@ -149,7 +152,7 @@ interface EventListener { OnEvent(eventJSON string) }
 | Тип | `data` |
 |---|---|
 | `operation.started` | `{"operation_id", "method"}` |
-| `operation.progress` | `{"operation_id"}` и одно из: `"step": {"step", "title", "status", "message", "message_id", "message_args"}` — шаг установки (`status`: `running`, `done`, `skipped`, `warning`, `failed`, `progress`; `message_id` и `message_args` — ниже, «Сообщения шагов»); `"log": "..."` — строка хода или предупреждения (например, `trusting host key SHA256:... on first use`); `"download": {"asset", "done", "total"}` — загрузка архива xray в байтах (`total` = -1, если размер неизвестен) |
+| `operation.progress` | `{"operation_id"}` и одно из: `"step": {"step", "title", "status", "message", "message_id", "message_args", "server"}` — шаг установки (`server` — имя сервера в операциях над несколькими серверами: `server.upgrade`, `cluster.recover`; в `server.add` его нет) (`status`: `running`, `done`, `skipped`, `warning`, `failed`, `progress`; `message_id` и `message_args` — ниже, «Сообщения шагов»); `"log": "..."` — строка хода или предупреждения (например, `trusting host key SHA256:... on first use`); `"download": {"asset", "done", "total"}` — загрузка архива xray в байтах (`total` = -1, если размер неизвестен) |
 | `operation.done` | `{"operation_id", "method", "result"}` |
 | `operation.failed` | `{"operation_id", "method", "error": {"code", "message"}}` |
 | `vpn.state` | `{"state": "stopped|starting|running|stopping|failed", "message"}` (`message` объясняет `failed`) |
@@ -160,7 +163,7 @@ interface EventListener { OnEvent(eventJSON string) }
 | `profile.changed` | `{"state": <состояние профиля, как в profile.state>}` — после `profile.accept` и `profile.refresh` |
 | `error` | `{"message"}` — событие не удалось закодировать (ошибка ядра) |
 
-Шаги `server.add` (`step`): `connect`, `root-access`, `os`, `existing`, `packages`, `auto-upgrades`, `bbr`, `ssh-key`, `ssh-harden`, `firewall`, `fail2ban`, `xray`, `agent`, `units`, `init`, `start`, `records`, `self-check`. Шаги `cluster.recover`: `connect`, `root-access`, `ssh-key`, `reroot`.
+Шаги `server.add` (`step`): `connect`, `root-access`, `os`, `existing`, `packages`, `auto-upgrades`, `bbr`, `ssh-key`, `ssh-harden`, `firewall`, `fail2ban`, `xray`, `agent`, `units`, `init`, `start`, `records`, `self-check`. Шаги `cluster.recover`: `connect`, `root-access`, `ssh-key` — для каждого сервера по очереди (вход на все до любых изменений), затем `reroot` для каждого. Шаги `server.upgrade` — для каждого сервера по очереди: `connect`, `os`, `existing`, `xray`, `agent`, `units`, `start`, `records`, `self-check`, `peers` (ожидание синхронизации с соседями).
 
 **Сообщения шагов.** `title` и `message` — английский текст для CLI и журналов. Для перевода в интерфейсе шаг узнаётся по `step`, а сообщение — по `message_id` (если есть) с подстановкой значений из `message_args` (объект строк; объём — в байтах). Нет `message_id` — у сообщения нет постоянного вида (неожиданная ошибка, вывод команды на сервере): показывается `message` как есть. Незнакомые `step` и `message_id` (ядро новее приложения) показываются так же — `title` и `message`. Тест `TestCoreAPIDoc` проверяет, что каждый ID из исходников есть в этой таблице, а тест приложения `step_messages_test` — что у каждого ID из таблицы есть перевод.
 
@@ -192,6 +195,8 @@ interface EventListener { OnEvent(eventJSON string) }
 | `existing.fresh` | `skipped` | — | установки нет |
 | `existing.found` | `done` | `node` | найдена установка этого кластера, её состояние сохраняется |
 | `existing.foreign_cluster` | `failed` | `found`, `expected` | сервер принадлежит другому кластеру |
+| `existing.missing` | `failed` | — | на сервере нет kvn (обновлять нечего; нужен `server.add`) |
+| `existing.wrong_node` | `failed` | `node`, `expected` | на сервере другой узел, чем в записи |
 | `packages.done` | `done` | — | система обновлена, пакеты установлены |
 | `packages.no_upgrade` | `done` | — | пакеты установлены без обновления системы |
 | `auto_upgrades.not_started` | `warning` | `error` | служба автообновлений не запустилась |
@@ -222,6 +227,7 @@ interface EventListener { OnEvent(eventJSON string) }
 | `agent.up_to_date` | `skipped` | — | агент уже этой версии |
 | `agent.done` | `done` | `sha256` | агент установлен (начало контрольной суммы) |
 | `agent.checksum` | `failed` | — | контрольная сумма загруженного агента не совпала |
+| `agent.newer` | `failed` | `installed`, `new` | на сервере агент новее устанавливаемого; не заменён |
 | `units.unchanged` | `done` | — | службы не изменились |
 | `init.done` | `done` | `node` | ключи узла созданы |
 | `init.foreign_cluster` | `failed` | — | агент принадлежит другому кластеру |
@@ -237,6 +243,11 @@ interface EventListener { OnEvent(eventJSON string) }
 | `reroot.already_done` | `skipped` | — | сделано прерванным запуском раньше |
 | `reroot.resigned` | `progress` | `count` | записи переподписаны новым корневым ключом |
 | `reroot.done` | `done` | `node`, `from`, `to`, `backup` | узел перешёл в новый кластер, старая база сохранена |
+| `peers.in_sync` | `done` | `count` | обмен с соседями после обновления прошёл, записи совпали |
+| `peers.none` | `skipped` | — | ждать некого (соседей нет или они не обмениваются) |
+| `peers.waiting` | `progress` | `pending` | ждём соседей (имена через запятую) |
+| `peers.timeout` | `failed` | `pending` | соседи не синхронизировались за 2 минуты |
+| `peers.unhealthy` | `failed` | `error` | агент после обновления не отвечает или xray не работает |
 
 ## 5. Методы
 
@@ -283,22 +294,24 @@ interface EventListener { OnEvent(eventJSON string) }
 
 ### `cluster.recover`
 
-Долгая операция (раздел 3). Восстановление доступа через root (`ARCHITECTURE.md` п. 5.5): переводит сервер на новый корневой ключ, созданный в этом приложении; устройства продолжают работать, старые ключи админов теряют власть над сервером.
+Долгая операция (раздел 3). Восстановление доступа через root (`ARCHITECTURE.md` п. 5.5, `M3.md` п. 7.6): переводит серверы на новый корневой ключ, созданный в этом приложении; устройства продолжают работать, старые ключи админов теряют власть над серверами.
 
 ```json
 {"operation_id": "rec-1", "host": "203.0.113.5", "port": 22, "user": "root",
  "password": "...", "identity_pem": "-----BEGIN OPENSSH PRIVATE KEY-----...", "host_key": "SHA256:...",
- "name": "vps1", "keep_old_ssh_keys": false}
+ "name": "vps1", "keep_old_ssh_keys": false,
+ "hosts": [{"host": "198.51.100.7", "port": 22, "user": "root", "password": "...", "identity_pem": "", "host_key": "", "name": ""}]}
 ```
 
-`host` обязателен; `port` — 22, `user` — `root` (или пользователь с sudo); пароль или ключ (`identity_pem`, без пароля) — как удобнее; `host_key` — ожидаемый отпечаток (без него — доверие при первом подключении, отпечаток приходит в `log`). Результат в `operation.done`:
+Серверы — `host` (с полями входа рядом) и/или `hosts` (у каждого свои поля входа); хотя бы один. `port` — 22, `user` — `root` (или пользователь с sudo); пароль или ключ (`identity_pem`, без пароля) — как удобнее; `host_key` — ожидаемый отпечаток (без него — доверие при первом подключении, отпечаток приходит в `log`). Сначала вход на все серверы (если хоть один не удался — ничего не меняется, новый ключ SSH снимается с тех, куда уже вошли), затем записи всех сливаются, переподписываются один раз и все серверы переводятся одним набором. В пустом приложении создаётся новый кластер; в приложении, которое само восстановило кластер раньше, — переводится сервер того же старого кластера, недоступный тогда (на тот же корень). Результат в `operation.done`:
 
 ```json
 {"cluster_id": "...", "old_cluster_id": "...", "cluster_name": "fam", "server": "vps1", "node_id": "...",
- "removed_ssh_keys": 1, "other_servers": 0}
+ "servers": [{"name": "vps1", "host": "203.0.113.5", "node_id": "...", "already": false}],
+ "removed_ssh_keys": 1, "other_servers": 1, "others": ["vps3"]}
 ```
 
-События: `operation.*` с шагами и строками `log` (какие ключи теряют доступ). Ошибки: синхронно `bad_request`, `already_initialized`, `busy`; в операции — `ssh_auth_failed`, `no_sudo`, `host_key_mismatch`, `agent_too_old`, `cancelled`, `failed`.
+`server`/`node_id` — первый сервер; `already` — сервер перевёл прерванный запуск раньше; `others` — узлы кластера, на которые это приложение не входит (не восстановлены): их можно восстановить так же позже или удалить (`server.remove`). События: `operation.*` с шагами (поле `server`) и строками `log` (какие ключи теряют доступ). Ошибки: синхронно `bad_request`, `already_initialized` (в приложении есть кластер, и это не восстановление), `busy`; в операции — `ssh_auth_failed`, `no_sudo`, `host_key_mismatch`, `agent_too_old`, `foreign_cluster` (серверы из разных кластеров), `cancelled`, `failed`.
 
 ### Серверы
 
@@ -323,15 +336,23 @@ interface EventListener { OnEvent(eventJSON string) }
 
 ### `server.list`
 
-`{}` → `{"servers": [{"name": "vps1", "host": "203.0.113.5", "ssh_port": 22, "node_id": "...", "status": "active", "address": "203.0.113.5", "vless_port": 443, "sni": "www.samsung.com", "host_key": "SHA256:..."}]}`. `status` — `active`, `retiring`, `excluded` или `missing record`. Без сети.
+`{}` → `{"servers": [{"name": "vps1", "host": "203.0.113.5", "ssh_port": 22, "node_id": "...", "status": "active", "address": "203.0.113.5", "vless_port": 443, "sni": "www.samsung.com", "host_key": "SHA256:..."}]}`. `status` — `active`, `retiring`, `excluded` или `missing record`; `managed` — приложение входит на сервер (он в его списке). Узлы из записей кластера, на которые приложение не входит (не восстановлены после восстановления через root), идут следом с `"managed": false` и без `host`: их можно показать, изменить статус и удалить, но не обновить. Без сети.
 
 ### `server.status`
 
-`{"name": "vps1"}` (`name` необязательно — все) → `{"servers": [{"name": "vps1", "problem": "", "error": "", "health": {...}}]}`. `problem` — пусто, `unreachable` или `agent_error` (с `error`). `health`: `node_id`, `agent_version`, `xray_version`, `xray_running`, `xray_users`, `cpu_percent`, `load1`, `mem_used`, `mem_total`, `disk_used`, `disk_total`, `uptime_sec`, `last_poll`, `last_error`, `cluster_id`, `features` (например, `["reenroll", "peers", "enroll_obs"]`; `enroll_obs` — агент M3.3 и новее, реплицирует регистрации) и `peers` — обмен записями этого сервера с каждым соседом (`docs/M3.md`, п. 3.6): `[{"node_id", "name", "last_sync", "in_sync", "error"}]`; `last_sync` — конец последнего удачного раунда (RFC 3339, нет поля — не было с запуска агента), `in_sync` — последний раунд удался и записи у обоих совпали, `error` — почему не удался последний раунд (`unreachable: ...`, `wrong_cluster: ...` — сосед на другом корневом ключе, `unauthorized: ...` — например, расходятся часы). `peers` нет у агентов M2 и пока у кластера нет записи `peering`. Если сервер прочитать не удалось (`problem` не пусто), `health` берётся из его последнего отчёта (`docs/M3.md`, п. 4.2 и 7.4), который хранит доступный сосед; тогда в `health` есть `via`: `{"node_id", "name", "report_time", "age_sec"}` — сосед, у которого взят отчёт, время отчёта по часам сервера (RFC 3339) и его возраст в секундах. Поля такого `health` — те же, `peers` — на момент отчёта, `cluster_id` — из записей админа. Отчёт проверяется подписью узла по записи `node` у админа; нет отчёта (соседи до M3.2 или недоступны) — `health` нет, как раньше. Подключается к серверам (до 30 с на сервер); если запрошен один сервер и он недоступен — и к остальным, за его отчётом.
+`{"name": "vps1"}` (`name` необязательно — все) → `{"servers": [{"name": "vps1", "problem": "", "error": "", "outdated": false, "health": {...}}]}`. `problem` — пусто, `unreachable`, `agent_error` (с `error`) или `not_managed` (узел, на который приложение не входит; `health` — только из отчёта). `outdated` — агент старше этого ядра: версия меньше или нет одной из `features` агентов этой версии (`reenroll`, `peers`, `enroll_obs`, `node_removal`); экран показывает «агент устарел». `health`: `node_id`, `agent_version`, `xray_version`, `xray_running`, `xray_users`, `cpu_percent`, `load1`, `mem_used`, `mem_total`, `disk_used`, `disk_total`, `uptime_sec`, `last_poll`, `last_error`, `cluster_id`, `features` (например, `["reenroll", "peers", "enroll_obs", "node_removal"]`; `enroll_obs` — агент M3.3 и новее, реплицирует регистрации; `node_removal` — M3.5 и новее, читает надгробия узлов) и `peers` — обмен записями этого сервера с каждым соседом (`docs/M3.md`, п. 3.6): `[{"node_id", "name", "last_sync", "in_sync", "error"}]`; `last_sync` — конец последнего удачного раунда (RFC 3339, нет поля — не было с запуска агента), `in_sync` — последний раунд удался и записи у обоих совпали, `error` — почему не удался последний раунд (`unreachable: ...`, `wrong_cluster: ...` — сосед на другом корневом ключе, `unauthorized: ...` — например, расходятся часы). `peers` нет у агентов M2 и пока у кластера нет записи `peering`. Если сервер прочитать не удалось (`problem` не пусто), `health` берётся из его последнего отчёта (`docs/M3.md`, п. 4.2 и 7.4), который хранит доступный сосед; тогда в `health` есть `via`: `{"node_id", "name", "report_time", "age_sec"}` — сосед, у которого взят отчёт, время отчёта по часам сервера (RFC 3339) и его возраст в секундах. Поля такого `health` — те же, `peers` — на момент отчёта, `cluster_id` — из записей админа. Отчёт проверяется подписью узла по записи `node` у админа; нет отчёта (соседи до M3.2 или недоступны) — `health` нет, как раньше. Подключается к серверам (до 30 с на сервер); если запрошен один сервер и он недоступен — и к остальным, за его отчётом.
+
+### `server.set`
+
+`{"name": "vps1", "status": "excluded", "force": false}` → `{"name", "host", "ssh_port", "node_id", "status", "address", "vless_port", "sni", "host_key", "managed"}` (как в `server.list`). Статус сервера (`M3.md` п. 7.2): `active`; `excluded` (синоним `disabled`) — остаётся в кластере и в обмене, в профили не попадает, приложения уходят с него сразу; `retiring` (синоним `draining`) — последний кандидат. В записи — только три значения (агенты других значений не принимают). `name` — имя сервера или узла из записей, или ID узла. Перевод последнего активного сервера в другой статус — только с `force`. Ошибки: `bad_request`, `not_found`, `ambiguous`, `node_removed`, `last_server`, `not_delivered`, `rejected`; в `log` — доставка, как у других изменений.
 
 ### `server.remove`
 
-`{"name": "vps1", "uninstall": false}` → `{}`. Подписывает надгробие узла; с `uninstall` удаляет kvn с сервера. Ошибки: `not_found`, `server_unreachable` (для `uninstall`).
+`{"name": "vps1", "compromised": false, "keep_files": false, "force": false}` → `{"name", "node_id", "compromised", "uninstalled", "warnings": [], "devices"}`. Удаляет сервер из кластера (`M3.md` п. 7.3): надгробие узла с его именем и ключом (отчёты и регистрации узла остаются проверяемыми: его трафик за месяц считается, приложения, зарегистрированные через него, работают) доставляется остальным серверам и самому удаляемому; сервер, если доступен, лишается kvn (без `keep_files`); из списка приложения он уходит в любом случае. Работает, когда сервер недоступен (`warnings` скажет, что kvn там остался; узел перестанет обслуживать, как только услышит об удалении от любого сервера M3.5). `compromised` — сервер мог быть взломан: надгробие без ключа, его счётчики, отчёты и регистрации удаляются на всех узлах и больше не принимаются, выпускается новая учётная запись узлов (`kvn.peer`, удаляемый её не получает); `devices` — сколько устройств, чьи учётные данные он знал (их стоит перевыпустить: `device.invite` с `reset`, статические ссылки — отзыв и новое устройство). Повтор для уже удалённого сервера (по имени или ID узла) — без изменений, но с `compromised` переводит удаление в «скомпрометирован». Удаление последнего активного сервера — только с `force`. `uninstall` принимается для совместимости (удаление файлов — по умолчанию). Ошибки: `not_found`, `ambiguous`, `last_server`.
+
+### `server.upgrade`
+
+Долгая операция. `{"operation_id": "up-1", "names": ["vps1", "vps2"]}` или `{"all": true}` → в `operation.done`: `{"upgraded": ["vps1", "vps2"], "failed": "", "not_started": []}`. Обновляет агента (и xray) серверов по одному (`M3.md` п. 7.5): шаги установщика без обновления системы, затем ждёт, пока агент ответит, xray заработает и обмен с каждым соседом пройдёт с совпавшими записями (до 2 минут); соседи, недоступные админу в начале или не обменивающиеся (агенты до M3), не ждутся. Останавливается на первой ошибке: операция завершается `operation.failed`, в сообщении — где остановилась, что обновлено и что не начато. Старый агент поверх нового не ставится (`agent_newer`). События: `operation.progress` со `step` (поле `server`, шаги — раздел 4), `log` (`upgrading vps2 (2 of 3)`), `download`. Ошибки: синхронно `bad_request`, `not_initialized`, `busy` (обновление уже идёт); в операции — `not_found`, `agent_binary_missing`, `agent_newer`, `node_removed`, `host_key_mismatch`, `ssh_auth_failed`, `xray_unavailable`, `cancelled`, `failed`.
 
 ### Клиенты
 

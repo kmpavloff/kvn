@@ -318,3 +318,201 @@ func TestPropertyReportExchange(t *testing.T) {
 		}
 	}
 }
+
+// TestPropertyReportExchangeRemoval extends the report exchange with
+// removal (docs/M3.md, 7.3): one node is removed with its key in the
+// tombstone and, in half of the runs, the forger is removed as
+// compromised. The tombstones reach some nodes at once and spread with the
+// rounds (and from the admin at the end); a removed node keeps reporting
+// until it learns of its removal, a node that knows of a removal stops
+// calling the removed node, a node that learns of a compromised node drops
+// its report and counters and takes none again. After quiet the nodes
+// still in the cluster hold the same reports, the removed node's latest
+// report and counters are everywhere (its traffic still counts), and
+// nothing of the compromised node is left anywhere.
+func TestPropertyReportExchangeRemoval(t *testing.T) {
+	seed := *propSeed
+	if seed == 0 {
+		seed = uint64(time.Now().UnixNano())
+	}
+	t.Logf("seed %d (rerun with -prop.seed=%d)", seed, seed)
+	const removed, compromised = "removed", "compromised"
+	for run := range *propRuns {
+		rng := mrand.New(mrand.NewPCG(seed, uint64(run)+7<<32))
+		nodes := make([]*reportNode, 3+rng.IntN(3))
+		keys := map[string]ed25519.PublicKey{}
+		for i := range nodes {
+			pub, priv := reportKey(t)
+			nodes[i] = &reportNode{id: string(KeyIDOf(pub)), priv: priv, own: map[string]uint64{},
+				set: NewReportSet(), usage: NewUsageSet()}
+			keys[nodes[i].id] = pub
+		}
+		forger, gone := nodes[0], nodes[1]
+		evil := rng.IntN(2) == 0
+		fail := func(format string, a ...any) {
+			t.Helper()
+			t.Fatalf("run %d (seed %d, %d nodes, compromised %v): %s", run, seed, len(nodes), evil, fmt.Sprintf(format, a...))
+		}
+		// knows[i][x]: what node i knows of node x's removal.
+		knows := make([]map[string]string, len(nodes))
+		for i := range knows {
+			knows[i] = map[string]string{}
+		}
+		keyAt := func(i int) map[string]ed25519.PublicKey {
+			out := map[string]ed25519.PublicKey{}
+			for id, k := range keys {
+				if knows[i][id] != compromised {
+					out[id] = k
+				}
+			}
+			return out
+		}
+		keep := func(i int) func(string) bool {
+			return func(node string) bool { return knows[i][node] != compromised }
+		}
+		learn := func(i int, x, what string) {
+			if knows[i][x] == compromised || knows[i][x] == what {
+				return
+			}
+			knows[i][x] = what
+			if what == compromised && nodes[i].id != x {
+				nodes[i].set.Delete(x)
+				nodes[i].usage.DropNode(x)
+			}
+		}
+		// spread: a round carries the tombstones each side holds.
+		spread := func(i, j int) {
+			for x, w := range knows[j] {
+				learn(i, x, w)
+			}
+			for x, w := range knows[i] {
+				learn(j, x, w)
+			}
+		}
+		out := func(i int) bool { // a node that knows it was removed
+			return knows[i][nodes[i].id] != ""
+		}
+		round := func(i, j int, lossy bool) {
+			a, b := nodes[i], nodes[j]
+			if !out(j) {
+				b.report()
+			}
+			resp, digest := b.set.Missing(a.set.Digest(keep(i)), keep(j)), b.set.Digest(keep(j))
+			if lossy && rng.IntN(8) == 0 {
+				return
+			}
+			for x, w := range knows[j] { // records first
+				learn(i, x, w)
+			}
+			a.accept(keyAt(i), resp)
+			push := a.set.Missing(digest, keep(i))
+			if lossy && rng.IntN(8) == 0 {
+				return
+			}
+			for x, w := range knows[i] {
+				learn(j, x, w)
+			}
+			b.accept(keyAt(j), push)
+		}
+		remove := func(x *reportNode, what string) {
+			for i := range nodes {
+				if rng.IntN(2) == 0 {
+					learn(i, x.id, what)
+				}
+			}
+		}
+		removeAt, compAt := rng.IntN(*propSteps), rng.IntN(*propSteps)
+		up := map[[2]int]bool{}
+		for step := range *propSteps {
+			if step == removeAt {
+				remove(gone, removed)
+			}
+			if evil && step == compAt {
+				remove(forger, compromised)
+			}
+			for i, n := range nodes {
+				if !out(i) && rng.IntN(2) == 0 {
+					n.own[fmt.Sprintf("d-%d", rng.IntN(4))] += uint64(rng.IntN(1000))
+				}
+			}
+			if rng.IntN(3) == 0 {
+				victim := nodes[1+rng.IntN(len(nodes)-1)]
+				f := NodeReport{NodeID: victim.id, Seq: victim.seq + 1000, Payload: []byte(`{"usage":[{"device":"d-0","period":"2026-12","up":999999999}]}`)}
+				f.Sign(forger.priv)
+				k := rng.IntN(len(nodes))
+				nodes[k].accept(keyAt(k), []NodeReport{f})
+			}
+			if rng.IntN(2) == 0 {
+				i, j := rng.IntN(len(nodes)), rng.IntN(len(nodes))
+				if i != j {
+					up[[2]int{i, j}] = !up[[2]int{i, j}]
+				}
+			}
+			for range rng.IntN(len(nodes) * len(nodes)) {
+				i, j := rng.IntN(len(nodes)), rng.IntN(len(nodes))
+				if i == j || !up[[2]int{i, j}] || out(i) || knows[i][nodes[j].id] != "" {
+					continue
+				}
+				nodes[i].report()
+				round(i, j, true)
+			}
+		}
+		// Quiet: the admin delivers every tombstone to every node; the
+		// nodes still in the cluster run rounds until nothing moves.
+		for i := range nodes {
+			learn(i, gone.id, removed)
+			if evil {
+				learn(i, forger.id, compromised)
+			}
+		}
+		var live []int
+		for i := range nodes {
+			if !out(i) {
+				live = append(live, i)
+			}
+		}
+		for range 3 {
+			for _, i := range live {
+				for _, j := range live {
+					if i != j {
+						resp, digest := nodes[j].set.Missing(nodes[i].set.Digest(keep(i)), keep(j)), nodes[j].set.Digest(keep(j))
+						nodes[i].accept(keyAt(i), resp)
+						nodes[j].accept(keyAt(j), nodes[i].set.Missing(digest, keep(i)))
+						spread(i, j)
+					}
+				}
+			}
+		}
+		ref := nodes[live[0]]
+		want := ref.set.All()
+		for _, i := range live {
+			if got := nodes[i].set.All(); !reflect.DeepEqual(got, want) {
+				fail("node %d holds other reports than node %d", i, live[0])
+			}
+		}
+		for _, i := range live {
+			n := nodes[i]
+			if evil {
+				if _, ok := n.set.Get(forger.id); ok || n.usage.HasNode(forger.id) {
+					fail("node %d still holds data of the compromised node", i)
+				}
+			}
+			latest, ok := n.set.Get(gone.id)
+			if !ok {
+				continue // it never reported to anyone still here
+			}
+			c, _ := ReportCounters(latest)
+			snap := n.usage.Snapshot()
+			for k, u := range c {
+				if snap[k] != u {
+					fail("node %d: %v of the removed node = %v, it last reported %v", i, k, snap[k], u)
+				}
+			}
+			for k := range snap {
+				if k.Node == n.id {
+					fail("node %d holds counters of its own from a report", i)
+				}
+			}
+		}
+	}
+}

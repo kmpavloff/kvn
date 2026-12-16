@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -123,6 +124,11 @@ func (a *Admin) ServerAdd(ctx context.Context, req ServerAddRequest) (*ServerAdd
 			return nil, err
 		}
 		v := c.view()
+		if _, ok := v.CompromisedNodes[id.NodeID]; ok {
+			// Its node key is distrusted for good (docs/M3.md, 7.3).
+			return nil, errorf(CodeNodeRemoved, "node %s was removed as compromised and its key is no longer trusted: "+
+				"delete /var/lib/kvn on the server (or reinstall its system) and add it again", id.NodeID)
+		}
 		shortIDs := []string{model.NewShortID()}
 		if old, ok := v.Nodes[id.NodeID]; ok && old.VLESS != nil && len(old.VLESS.ShortIDs) > 0 {
 			shortIDs = old.VLESS.ShortIDs
@@ -332,9 +338,16 @@ type ServerInfo struct {
 	SNI       string `json:"sni,omitempty"`
 	// HostKey is the pinned SSH host key fingerprint.
 	HostKey string `json:"host_key"`
+	// Managed: this home can log in to the server (it is in the home's
+	// server list). A node of the cluster's records that is not (e.g. not
+	// recovered yet after a root recovery, docs/M3.md 7.6) is listed with
+	// Managed false and without Host: it can be shown, set and removed,
+	// not upgraded.
+	Managed bool `json:"managed"`
 }
 
-// ServerList lists the known servers (local state only).
+// ServerList lists the known servers (local state only): the home's
+// servers, then the live nodes of the records it cannot log in to.
 func (a *Admin) ServerList(ctx context.Context) ([]ServerInfo, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -345,7 +358,7 @@ func (a *Admin) ServerList(ctx context.Context) ([]ServerInfo, error) {
 	v := c.view()
 	out := []ServerInfo{}
 	for _, s := range c.servers {
-		si := ServerInfo{Name: s.Name, Host: s.Host, Port: s.SSHPort, NodeID: s.NodeID, Status: "missing record"}
+		si := ServerInfo{Name: s.Name, Host: s.Host, Port: s.SSHPort, NodeID: s.NodeID, Status: "missing record", Managed: true}
 		if hk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(s.HostKey)); err == nil {
 			si.HostKey = sshx.Fingerprint(hk)
 		}
@@ -357,16 +370,46 @@ func (a *Admin) ServerList(ctx context.Context) ([]ServerInfo, error) {
 		}
 		out = append(out, si)
 	}
+	for _, id := range unmanagedNodes(v, c.servers) {
+		n := v.Nodes[id]
+		si := ServerInfo{Name: n.Name, NodeID: id, Status: n.Status}
+		if n.VLESS != nil {
+			si.Address, si.VLESSPort, si.SNI = n.Address, n.VLESS.Port, n.VLESS.SNI
+		}
+		out = append(out, si)
+	}
 	return out, nil
+}
+
+// unmanagedNodes are the live nodes of v that are not among servers, by
+// name then ID.
+func unmanagedNodes(v *model.View, servers []admin.Server) []string {
+	managed := map[string]bool{}
+	for _, s := range servers {
+		managed[s.NodeID] = true
+	}
+	var out []string
+	for _, id := range sortedKeys(v.Nodes) {
+		if !managed[id] {
+			out = append(out, id)
+		}
+	}
+	slices.SortStableFunc(out, func(x, y string) int { return strings.Compare(v.Nodes[x].Name, v.Nodes[y].Name) })
+	return out
 }
 
 // ServerStatus is the health of one server.
 type ServerStatus struct {
 	Name string `json:"name"`
-	// Problem is "" (healthy), "unreachable" or "agent_error"; Error
-	// explains it.
+	// Problem is "" (healthy), "unreachable", "agent_error" or
+	// "not_managed" (a node of the records this home cannot log in to,
+	// see ServerInfo.Managed); Error explains it.
 	Problem string `json:"problem,omitempty"`
 	Error   string `json:"error,omitempty"`
+	// Outdated: the agent is older than this kvn (its version, or it
+	// lacks a feature this kvn's agents have), docs/M3.md 7.5. Unknown
+	// (no health): false.
+	Outdated bool `json:"outdated,omitempty"`
 	// Health is read from the server, or, if it could not be (Problem
 	// set), taken from its latest report held by a reachable neighbour
 	// (Health.Via says which, docs/M3.md 7.4); nil if there is none.
@@ -413,13 +456,32 @@ func (a *Admin) ServerStatus(ctx context.Context, name string) ([]ServerStatus, 
 		}
 		out = append(out, st)
 	}
+	// Nodes of the records this home cannot log in to: from their reports.
+	if rep, err := a.Home.Replica(); err == nil {
+		view, _ := model.NewView(rep)
+		for _, id := range unmanagedNodes(view, list) {
+			n := view.Nodes[id]
+			if name != "" && n.Name != name && id != name {
+				continue
+			}
+			list = append(list, admin.Server{Name: n.Name, NodeID: id})
+			out = append(out, ServerStatus{Name: n.Name, Problem: "not_managed",
+				Error: "this device cannot log in to it (not recovered or added here)"})
+			blind = true
+		}
+	}
+	defer func() {
+		for i := range out {
+			out[i].Outdated = outdated(out[i].Health)
+		}
+	}()
 	if !blind {
 		return out, nil
 	}
 	if name != "" {
 		// One server asked for and not reached: ask the others.
 		for _, srv := range list {
-			if srv.Name == name {
+			if srv.Name == name || srv.Host == "" {
 				continue
 			}
 			if s, err := a.connect(ctx, srv); err == nil {
@@ -506,48 +568,6 @@ func latestReports(ctx context.Context, view *model.View, sessions []*Session) m
 		}
 	}
 	return best
-}
-
-// ServerRemove removes a server from the cluster: a node tombstone is
-// signed and delivered, and with uninstall kvn is removed from the server.
-func (a *Admin) ServerRemove(ctx context.Context, name string, uninstall bool) error {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	srv, err := a.findServer(name)
-	if err != nil {
-		return err
-	}
-	c, err := a.open(ctx, true)
-	if err != nil {
-		return err
-	}
-	defer c.Close()
-	rec, err := c.sign(model.KindNode, srv.NodeID, nil, true)
-	if err != nil {
-		return err
-	}
-	if err := c.commit(ctx, rec); err != nil {
-		c.logf("warning: %v", err)
-	}
-	if uninstall {
-		var sess *Session
-		for _, s := range c.sessions {
-			if s.Server.Name == srv.Name {
-				sess = s
-			}
-		}
-		if sess == nil || sess.Run == nil {
-			return errorf(CodeServerUnreachable, "server %s unreachable; not uninstalled, kept in the server list", srv.Name)
-		}
-		err := sess.Run(ctx, "systemctl disable --now kvn-agent.service kvn-xray.service kvn-firewall.service 2>/dev/null; "+
-			"rm -f /etc/systemd/system/kvn-agent.service /etc/systemd/system/kvn-xray.service /etc/systemd/system/kvn-firewall.service; "+
-			"systemctl daemon-reload; rm -rf /usr/local/lib/kvn /etc/kvn /var/lib/kvn")
-		if err != nil {
-			return fmt.Errorf("uninstall: %w", err)
-		}
-		c.logf("kvn removed from %s (SSH hardening, fail2ban and the cluster SSH key were left in place)", srv.Name)
-	}
-	return a.Home.RemoveServer(srv.Name)
 }
 
 func (a *Admin) findServer(name string) (admin.Server, error) {

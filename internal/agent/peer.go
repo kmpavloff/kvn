@@ -276,6 +276,12 @@ func (a *Agent) PeerRound(ctx context.Context, nodeID string) (inSync bool, err 
 	}
 	a.setNeighbourFeatures(nodeID, sr.Features)
 	got := a.ApplyFromPeer(sr.Missing)
+	if rec, ok := a.rep.Get(model.KindNode, a.id.NodeID()); ok && rec.Deleted {
+		// This node was removed (the neighbour dismissed it, or the
+		// tombstone came with the records): nothing to push, no more
+		// rounds (it has no neighbours now).
+		return false, errRemoved
+	}
 	var gotReports, gotObs int
 	var rejReports, rejObs []peerapi.Rejection
 	var pushReports []state.NodeReport
@@ -451,6 +457,7 @@ func (a *Agent) ApplyFromPeer(recs []state.Record) peerapi.PushResponse {
 			a.opt.Log.Error("persist records", "err", err)
 		}
 		a.pruneObs()
+		a.purgeCompromised()
 		a.trigger()
 	}
 	return resp
@@ -490,8 +497,13 @@ func (a *Agent) servePeer(method string, h func(from string, body []byte) (any, 
 			writePeerErr(w, errf(http.StatusBadRequest, peerapi.CodeBadRequest, err.Error()))
 			return
 		}
-		if e := a.authenticatePeer(auth, body); e != nil {
+		removed, e := a.authenticatePeer(auth, body)
+		if e != nil {
 			writePeerErr(w, e)
+			return
+		}
+		if removed {
+			writeJSON(w, a.dismissal(auth.From))
 			return
 		}
 		resp, e := h(auth.From, body)
@@ -509,39 +521,69 @@ func writePeerErr(w http.ResponseWriter, e *apiErr) {
 	writeJSONBody(w, peerapi.Error{Code: e.code, Message: e.msg})
 }
 
+// errRemoved ends a round of a node that learned it was removed.
+var errRemoved = errors.New("this node was removed from the cluster")
+
 var errPeerUnauthorized = errf(http.StatusUnauthorized, peerapi.CodeUnauthorized, "request not authorized")
 
 // authenticatePeer checks a neighbour's request: addressed to this node,
 // signed by the key of a live node record other than this node's, for
-// this cluster, fresh and not replayed.
-func (a *Agent) authenticatePeer(auth *peerapi.Auth, body []byte) *apiErr {
+// this cluster, fresh and not replayed. A sync signed by a removed node
+// with the key in its tombstone passes too, as removed: it is answered
+// with the tombstone only (dismissal).
+func (a *Agent) authenticatePeer(auth *peerapi.Auth, body []byte) (removed bool, _ *apiErr) {
 	self := a.id.NodeID()
 	if auth.To != self {
-		return errf(http.StatusBadRequest, peerapi.CodeWrongNode, "request is for another node")
+		return false, errf(http.StatusBadRequest, peerapi.CodeWrongNode, "request is for another node")
 	}
 	key := a.nodeKey(auth.From)
 	if key == nil && auth.Method == peerapi.MethodSync && auth.From != self {
 		a.learnCaller(auth.From, body)
 		key = a.nodeKey(auth.From)
+		if key == nil {
+			if t := a.nodeTombstone(auth.From); t != nil && t.NodeKey != nil {
+				key, removed = ed25519.PublicKey(t.NodeKey), true
+			}
+		}
 	}
 	if key == nil || auth.From == self || !auth.Verify(key, body) {
-		return errPeerUnauthorized
+		return false, errPeerUnauthorized
 	}
 	if auth.ClusterID != a.rep.ClusterID() {
-		return errf(http.StatusForbidden, peerapi.CodeWrongCluster,
+		return false, errf(http.StatusForbidden, peerapi.CodeWrongCluster,
 			fmt.Sprintf("request is for cluster %s; this node is in cluster %s", auth.ClusterID, a.rep.ClusterID()))
 	}
 	now := a.opt.Now()
 	if !auth.Fresh(now) {
-		return errf(http.StatusUnauthorized, peerapi.CodeUnauthorized, "request time is off; check the node clocks")
+		return false, errf(http.StatusUnauthorized, peerapi.CodeUnauthorized, "request time is off; check the node clocks")
 	}
 	switch a.ps.nonces.add("peer/"+auth.From, auth.Nonce, auth.Time, now) {
 	case nonceReplay:
-		return errPeerUnauthorized
+		return false, errPeerUnauthorized
 	case nonceFull:
-		return errf(http.StatusTooManyRequests, peerapi.CodeRateLimited, "too many requests; try later")
+		return false, errf(http.StatusTooManyRequests, peerapi.CodeRateLimited, "too many requests; try later")
 	}
-	return nil
+	return removed, nil
+}
+
+// dismissal answers the sync of a removed node (docs/M3.md, 7.3): its own
+// tombstone and the grant of the tombstone's author, so it stops serving
+// and exchanging even if the admin never reaches it, and nothing else (it
+// learns no record made after its removal). The digest is this node's, so
+// an agent before M3.5, which pushes what this node lacks before it
+// notices, pushes little (and is refused).
+func (a *Agent) dismissal(node string) peerapi.SyncResponse {
+	resp := peerapi.SyncResponse{Features: a.peerFeat, Digest: a.rep.Digest()}
+	rec, ok := a.rep.Get(model.KindNode, node)
+	if !ok || !rec.Deleted {
+		return resp
+	}
+	resp.Missing = []state.Record{rec}
+	if g, ok := a.rep.Get(state.KindAdmin, string(rec.Author)); ok && !g.Deleted {
+		resp.Missing = append(resp.Missing, g)
+	}
+	a.opt.Log.Info("a removed node called in; told it was removed", "node", node)
+	return resp
 }
 
 // nodeKey returns the node key of a live, valid node record, or nil.

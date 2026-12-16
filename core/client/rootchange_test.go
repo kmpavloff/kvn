@@ -204,3 +204,38 @@ func TestRootChangeOneActiveNode(t *testing.T) {
 		t.Fatal("state not moved")
 	}
 }
+
+// While one node's announcement waits for a second, a node still on the
+// current root that comes earlier in the order does not end the refresh:
+// the remaining nodes are asked too, and a second moved node confirms
+// (docs/M3.md, 7.8). With no confirmation the profile under the current
+// root counts, as before.
+func TestRootChangeConfirmedPastAnOldNode(t *testing.T) {
+	h := newClusterN(t, 3)
+	c := h.enrolled(0)
+	for _, i := range []int{1, 2} {
+		if n, rej := h.nodes[i].Agent().AcceptObs(h.nodes[0].Agent().Obs("d-1")); n != 1 || len(rej) != 0 {
+			t.Fatalf("observation to node %d: %d %+v", i, n, rej)
+		}
+	}
+	oldCID := h.rep.ClusterID()
+	pub, priv := newRoot(t)
+	h.rerootNode(0, priv)
+	setLastNode(t, c, h.ids[0])
+	if out, err := c.Refresh(); err != nil || decodeState(t, out).ClusterID != oldCID {
+		t.Fatalf("one node moved: %v %s", err, out)
+	}
+	if s := stateOf(t, c); len(s.PendingRoots) != 1 || s.LastNode != h.ids[1] {
+		t.Fatalf("after one announcement: pending %+v, last node %s", s.PendingRoots, s.LastNode)
+	}
+	// Node 2 moves too; node 1, still on the old root, comes before it.
+	h.rerootNode(2, priv)
+	setLastNode(t, c, h.ids[0])
+	out, err := c.Refresh()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := decodeState(t, out); st.ClusterID != string(state.KeyIDOf(pub)) || st.RootChangedAt == nil {
+		t.Fatalf("not followed past the old node: %s", out)
+	}
+}

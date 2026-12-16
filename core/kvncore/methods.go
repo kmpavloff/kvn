@@ -14,6 +14,7 @@ import (
 	"kvn/core/internal/vpnhost"
 	"kvn/core/profile"
 	"kvn/internal/adminops"
+	"kvn/internal/model"
 	"kvn/internal/provision"
 	"kvn/internal/version"
 )
@@ -148,8 +149,53 @@ type serverAddReq struct {
 type recoverReq struct {
 	callapi.OpField
 	loginReq
-	Name           string `json:"name,omitempty"`
-	KeepOldSSHKeys bool   `json:"keep_old_ssh_keys,omitempty"`
+	Name string `json:"name,omitempty"`
+	// Hosts: more servers to recover with the same new root (or all of
+	// them, without host).
+	Hosts          []recoverHostReq `json:"hosts,omitempty"`
+	KeepOldSSHKeys bool             `json:"keep_old_ssh_keys,omitempty"`
+}
+
+type recoverHostReq struct {
+	loginReq
+	Name string `json:"name,omitempty"`
+}
+
+func (r *recoverReq) validate() error {
+	if r.Host == "" && len(r.Hosts) == 0 {
+		return badRequest("host is required")
+	}
+	if r.Host != "" {
+		if err := r.loginReq.validate(); err != nil {
+			return err
+		}
+	}
+	for i := range r.Hosts {
+		if err := r.Hosts[i].validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// request converts and forgets the secrets of the request.
+func (r *recoverReq) request() (adminops.RecoverRequest, error) {
+	out := adminops.RecoverRequest{Name: r.Name, KeepOldSSHKeys: r.KeepOldSSHKeys}
+	var err error
+	if r.Host != "" {
+		if out.LoginRequest, err = r.login(); err != nil {
+			return out, err
+		}
+	}
+	for i := range r.Hosts {
+		l, err := r.Hosts[i].login()
+		if err != nil {
+			return out, err
+		}
+		out.Hosts = append(out.Hosts, adminops.RecoverHost{LoginRequest: l, Name: r.Hosts[i].Name})
+	}
+	r.Hosts = nil
+	return out, nil
 }
 
 type nameReq struct {
@@ -161,8 +207,25 @@ type serverStatusReq struct {
 }
 
 type serverRemoveReq struct {
-	Name      string `json:"name"`
-	Uninstall bool   `json:"uninstall,omitempty"`
+	Name        string `json:"name"`
+	Compromised bool   `json:"compromised,omitempty"`
+	KeepFiles   bool   `json:"keep_files,omitempty"`
+	Force       bool   `json:"force,omitempty"`
+	// Uninstall is accepted for compatibility: uninstalling (if
+	// reachable) is the default; keep_files skips it.
+	Uninstall bool `json:"uninstall,omitempty"`
+}
+
+type serverSetReq struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Force  bool   `json:"force,omitempty"`
+}
+
+type serverUpgradeReq struct {
+	callapi.OpField
+	Names []string `json:"names,omitempty"`
+	All   bool     `json:"all,omitempty"`
 }
 
 type limitsReq struct {
@@ -277,17 +340,17 @@ func (c *Core) register() {
 	d.Register("cluster.state", method(func(ctx context.Context, _ *empty) (any, error) { return a.ClusterState(ctx) }))
 	d.Register("cluster.recover", longMethod(func(r *recoverReq) string { return r.OperationID },
 		func(r *recoverReq) (string, error) {
-			if a.Home.Initialized() {
+			if a.Home.Initialized() && !a.RecoveryContinues() {
 				return "", callapi.Errorf(adminops.CodeAlreadyInitialized, "this app already has a cluster; recovery makes a new one")
 			}
 			return "cluster.recover", r.validate()
 		},
 		func(ctx context.Context, r *recoverReq) (any, error) {
-			login, err := r.login()
+			req, err := r.request()
 			if err != nil {
 				return nil, err
 			}
-			return a.Recover(ctx, adminops.RecoverRequest{LoginRequest: login, Name: r.Name, KeepOldSSHKeys: r.KeepOldSSHKeys})
+			return a.Recover(ctx, req)
 		}))
 
 	// server
@@ -321,8 +384,34 @@ func (c *Core) register() {
 		if err := required("name", r.Name); err != nil {
 			return nil, err
 		}
-		return empty{}, a.ServerRemove(ctx, r.Name, r.Uninstall)
+		return a.ServerRemove(ctx, adminops.ServerRemoveRequest{Name: r.Name, Compromised: r.Compromised, KeepFiles: r.KeepFiles, Force: r.Force})
 	}))
+	d.Register("server.set", method(func(ctx context.Context, r *serverSetReq) (any, error) {
+		if err := required("name", r.Name); err != nil {
+			return nil, err
+		}
+		if _, ok := model.ParseNodeStatus(r.Status); !ok {
+			return nil, badRequest("status must be active, excluded or retiring")
+		}
+		return a.ServerSet(ctx, r.Name, r.Status, r.Force)
+	}))
+	d.Register("server.upgrade", longMethod(func(r *serverUpgradeReq) string { return r.OperationID },
+		func(r *serverUpgradeReq) (string, error) {
+			if !r.All && len(r.Names) == 0 {
+				return "", badRequest("names or all is required")
+			}
+			if r.All && len(r.Names) > 0 {
+				return "", badRequest("names and all exclude each other")
+			}
+			if !a.Home.Initialized() {
+				return "", callapi.Errorf(adminops.CodeNotInitialized, "no cluster yet: create one first")
+			}
+			// One upgrade at a time: it goes server by server.
+			return "server.upgrade", nil
+		},
+		func(ctx context.Context, r *serverUpgradeReq) (any, error) {
+			return a.ServerUpgrade(ctx, adminops.ServerUpgradeRequest{Names: r.Names, All: r.All})
+		}))
 
 	// client
 	d.Register("client.add", method(func(ctx context.Context, r *clientAddReq) (any, error) {

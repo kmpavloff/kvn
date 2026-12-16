@@ -305,8 +305,7 @@
       }
     }
   },
-  "serverRemoveText": "Devices stop using this server. This cannot be undone.",
-  "serverRemoveUninstall": "Also uninstall kvn from the server",
+  "serverRemoveText": "Devices stop using this server and move to the other servers. Its traffic this month still counts, and apps that joined through it keep working. If the server answers, kvn is removed from it.",
   "clientsEmptyTitle": "Nobody here yet",
   "clientsEmptyText": "Add the first person — for example, yourself. Then add their devices and send the invites.",
   "clientsNoServerTitle": "Add a server first",
@@ -1152,5 +1151,217 @@
   "vpnTurnOnAuto": "Turn on automatic choice",
   "@vpnTurnOnAuto": {
     "description": "Button in the no-link panel with a pinned server"
-  }
+  },
+  "serversInSync": "In sync",
+  "serversSyncing": "Syncing with {name}",
+  "@serversSyncing": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "serversNoExchange": "No exchange with {name} for {age}",
+  "@serversNoExchange": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "age": {
+        "type": "String"
+      }
+    }
+  },
+  "serversNoExchangeYet": "No exchange with {name} yet",
+  "@serversNoExchangeYet": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "serversOutdated": "Agent outdated",
+  "serversNotResponding": "Not responding",
+  "serversNotRespondingVia": "Not responding · as reported by {name} {age} ago",
+  "@serversNotRespondingVia": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "age": {
+        "type": "String"
+      }
+    }
+  },
+  "serversNotManaged": "Not managed from this device",
+  "serversNotManagedVia": "Not managed here · as reported by {name} {age} ago",
+  "@serversNotManagedVia": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "age": {
+        "type": "String"
+      }
+    }
+  },
+  "serversOneHint": "Add a second server at another hoster: if this one is blocked, clients move to the second.",
+  "serversUpgradeAll": "Upgrade all",
+  "serverSyncTitle": "Sync with other servers",
+  "serverPeerInSync": "in sync · {age} ago",
+  "@serverPeerInSync": {
+    "placeholders": {
+      "age": {
+        "type": "String"
+      }
+    }
+  },
+  "serverPeerSyncing": "syncing",
+  "serverPeerFailing": "no exchange for {age}",
+  "@serverPeerFailing": {
+    "placeholders": {
+      "age": {
+        "type": "String"
+      }
+    }
+  },
+  "serverPeerNever": "no exchange yet",
+  "serverOutdatedNote": "The agent on this server is older than this app. Upgrade it.",
+  "serverNotManagedNote": "This device cannot log in to this server: it was not added or recovered here. You can change its role or remove it, but not upgrade it.",
+  "serverRoleTitle": "For clients",
+  "serverSetActive": "Return to service",
+  "serverSetActiveText": "Clients get this server again.",
+  "serverSetExcluded": "Exclude from subscriptions",
+  "serverSetExcludedText": "The server stays in the network, but apps stop using it and move to the other servers.",
+  "serverSetRetiring": "Retire",
+  "serverSetRetiringText": "Apps use it only when no other server answers. For a server you plan to remove.",
+  "serverSaved": "Saved",
+  "serverLastTitle": "This is the only working server",
+  "serverLastSetText": "Clients will be left without a server they use first. Continue anyway?",
+  "serverLastRemoveText": "After removing it, clients will have no server until you add another one. Remove anyway?",
+  "serverContinue": "Continue",
+  "serverUpgrade": "Upgrade agent",
+  "serverUpgradeTitle": "Upgrade the agent on {name}?",
+  "@serverUpgradeTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "serverUpgradeAllTitle": "Upgrade the agents on all servers?",
+  "serverUpgradeText": "Servers are upgraded one at a time. While a server restarts, its devices reconnect within seconds. The system on the server is not updated.",
+  "serverUpgradeStart": "Upgrade",
+  "upgradeTitle": "Agent upgrade",
+  "upgradeRunning": "Upgrading the servers one by one",
+  "upgradeRunningText": "After each server the app waits until it syncs with the others. Keep the app open.",
+  "upgradeDone": "The agents are upgraded",
+  "upgradeDoneList": "Upgraded: {names}",
+  "@upgradeDoneList": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "upgradeStopped": "The upgrade stopped at {name}",
+  "@upgradeStopped": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "upgradeStoppedText": "The servers after it were left as they were. Fix the cause and start the upgrade again.",
+  "upgradeNotStarted": "Not started: {names}",
+  "@upgradeNotStarted": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "upgradeServerWaiting": "waiting",
+  "upgradeServerRunning": "upgrading…",
+  "upgradeServerDone": "upgraded",
+  "upgradeServerFailed": "stopped here",
+  "serverRemoveCompromised": "The server may have been broken into",
+  "serverRemoveCompromisedText": "Choose this if someone else may have got into the server. Everything it recorded is thrown away: its traffic stops counting, and apps that joined only through it will need a new invite. It knew the access keys of all devices, so give everyone new invites and links afterwards.",
+  "serverRemovedTitle": "{name} removed",
+  "@serverRemovedTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "serverRemovedCompromisedText": "The server knew the access keys of every device (devices: {count}). Give each app a new invite with a reset, and for routers and other links remove the device and add it again.",
+  "@serverRemovedCompromisedText": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "serverRemovedNotes": "What could not be done:",
+  "stepPeers": "Sync with the other servers",
+  "smAgentNewer": "The server has a newer agent ({installed}) than this app ({latest}); update the app",
+  "@smAgentNewer": {
+    "placeholders": {
+      "installed": {
+        "type": "String"
+      },
+      "latest": {
+        "type": "String"
+      }
+    }
+  },
+  "smExistingMissing": "kvn is not installed on this server; add it as a new server",
+  "smExistingWrongNode": "The server runs another node ({node}) than expected ({expected})",
+  "@smExistingWrongNode": {
+    "placeholders": {
+      "node": {
+        "type": "String"
+      },
+      "expected": {
+        "type": "String"
+      }
+    }
+  },
+  "smPeersInSync": "In sync with the other servers ({count})",
+  "@smPeersInSync": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "smPeersNone": "No other servers to wait for",
+  "smPeersWaiting": "Waiting for {pending}",
+  "@smPeersWaiting": {
+    "placeholders": {
+      "pending": {
+        "type": "String"
+      }
+    }
+  },
+  "smPeersTimeout": "{pending}: no sync within 2 minutes",
+  "@smPeersTimeout": {
+    "placeholders": {
+      "pending": {
+        "type": "String"
+      }
+    }
+  },
+  "smPeersUnhealthy": "The agent did not come back working: {error}",
+  "@smPeersUnhealthy": {
+    "placeholders": {
+      "error": {
+        "type": "String"
+      }
+    }
+  },
+  "errLastServer": "This is the only working server: clients would be left without one.",
+  "errAgentNewer": "The server has a newer agent than this app. Update the app first.",
+  "errNodeRemoved": "This server has been removed from the network."
 }

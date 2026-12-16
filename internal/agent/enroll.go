@@ -29,17 +29,20 @@ import (
 //
 // Rules of acceptance (the same on every node, like those of reports):
 //   - an observation is taken only with the signature of its node, the key
-//     from the node's live record (this node's own key for its own); one of
-//     a node without a key here (unknown yet, or removed) is skipped
-//     without a refusal: the records exchange settles who is a node;
+//     from the node's live record or its tombstone (this node's own key for
+//     its own; see reportKey); one of a node without a key here (unknown
+//     yet, removed before M3.5 or as compromised) is skipped without a
+//     refusal: the records exchange settles who is a node;
 //   - one of a device this node has no record of (live or revoked) is
 //     skipped: devices are bounded by the admin's records, and the round
 //     that brings the record (records go first) brings it again;
-//   - observations of a node removed later stay, dormant: they still count
-//     for the device's enrollment (an app enrolled through a removed node
-//     keeps working where its observation got to), but they are neither
-//     passed on nor listed, and they never displace an observation that is
-//     passed on (until node tombstones carry the key, M3.5).
+//   - observations of a removed node whose tombstone carries its key are
+//     exchanged as before (an app enrolled through it keeps working on
+//     every node); those of a node removed before M3.5 (a tombstone
+//     without a key) stay, dormant: they still count for the device's
+//     enrollment, but they are neither passed on nor listed, and they
+//     never displace an observation that is passed on;
+//   - observations of a node removed as compromised are dropped.
 
 const (
 	// peerObsBudget bounds the observations of one message; the rest
@@ -83,6 +86,9 @@ func (a *Agent) retainDevice(dev string, obs []state.EnrollObs) []state.EnrollOb
 	}
 	var ex, dorm []state.EnrollObs
 	for _, o := range obs {
+		if a.compromised(o.NodeID) {
+			continue
+		}
 		if a.reportKey(o.NodeID) != nil {
 			ex = append(ex, o)
 		} else {

@@ -46,6 +46,7 @@ sealed class OperationProgress {
         message: step['message'] as String? ?? '',
         messageId: step['message_id'] as String? ?? '',
         messageArgs: {for (final e in ((step['message_args'] as Map?) ?? const {}).entries) '${e.key}': '${e.value}'},
+        server: step['server'] as String? ?? '',
       );
     }
     final dl = d['download'];
@@ -72,6 +73,7 @@ class StepProgress extends OperationProgress {
     required this.message,
     this.messageId = '',
     this.messageArgs = const {},
+    this.server = '',
   });
 
   final String step;
@@ -86,6 +88,10 @@ class StepProgress extends OperationProgress {
   /// section 4, "Сообщения шагов"); empty for a message without an ID.
   final String messageId;
   final Map<String, String> messageArgs;
+
+  /// The server of the step in operations over several servers
+  /// (server.upgrade, cluster.recover); empty in server.add.
+  final String server;
 }
 
 /// A progress or warning line (e.g. trusting a host key on first use).

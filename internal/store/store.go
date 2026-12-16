@@ -362,6 +362,24 @@ func (s *Store) SaveReports(reports []state.NodeReport, usage map[state.UsageKey
 	return tx.Commit()
 }
 
+// DropNode deletes what this node holds of another node: its counters and
+// its report, in one transaction (a node removed as compromised, docs/M3.md
+// 7.3). Its enrollment observations go through SaveEnrollObs.
+func (s *Store) DropNode(node string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM usage WHERE node = ?`, node); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM node_reports WHERE node_id = ?`, node); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // Enrollment is a row of the M2 enrollments table: an app enrolled as a
 // device with an invite (this node's observation before M3.3). Since
 // schema 4 the agent converts the rows into signed observations on start

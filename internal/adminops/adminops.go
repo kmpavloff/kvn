@@ -98,6 +98,8 @@ func CodeOf(err error) string {
 		return CodeNoSudo
 	case errors.Is(err, provision.ErrAgentTooOld):
 		return CodeAgentTooOld
+	case errors.Is(err, provision.ErrAgentNewer):
+		return CodeAgentNewer
 	case errors.Is(err, state.ErrRevoked):
 		return CodeAlreadyRevoked
 	case errors.Is(err, state.ErrNotRoot):
@@ -175,6 +177,12 @@ type Admin struct {
 	Connect func(ctx context.Context, srv admin.Server) (*Session, error)
 	// Provision runs the provisioner; nil: provision.Run. Tests replace it.
 	Provision func(ctx context.Context, cfg provision.Config) (*provision.Result, error)
+	// Upgrade upgrades an installed node; nil: provision.Upgrade. Tests
+	// replace it.
+	Upgrade func(ctx context.Context, cfg provision.Config) (*provision.Result, error)
+	// UpgradeSyncTimeout bounds the wait for a server's neighbours after
+	// its upgrade; 0: DefaultUpgradeSyncTimeout.
+	UpgradeSyncTimeout time.Duration
 
 	mu sync.Mutex // serializes access to the home's local state
 	// recovering is set while Recover runs (guarded by mu).

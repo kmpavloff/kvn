@@ -482,7 +482,7 @@ class _AddServerScreenState extends State<AddServerScreen> {
               children: [
                 for (final id in order)
                   if (_steps[id] != null || _phase == _Phase.running)
-                    _StepTile(id: id, step: _steps[id], active: _phase == _Phase.running),
+                    StepTile(id: id, step: _steps[id], active: _phase == _Phase.running),
               ],
             ),
           ),
@@ -492,10 +492,15 @@ class _AddServerScreenState extends State<AddServerScreen> {
   }
 }
 
-class _StepTile extends StatelessWidget {
-  const _StepTile({required this.id, required this.step, required this.active});
+/// One step of a long operation: its state icon, title and message in
+/// the app's language (server.add, server.upgrade).
+class StepTile extends StatelessWidget {
+  const StepTile({super.key, required this.id, required this.step, required this.active, this.keyPrefix = ''});
 
   final String id;
+
+  /// Tells apart the tiles of several servers ("vps1/").
+  final String keyPrefix;
   final StepProgress? step;
 
   /// The operation still runs (a "running" step of a finished operation
@@ -519,7 +524,7 @@ class _StepTile extends StatelessWidget {
       _ => Icon(Icons.circle_outlined, color: scheme.outline),
     };
     return ListTile(
-      key: Key('step.$id'),
+      key: Key('step.$keyPrefix$id'),
       dense: true,
       leading: SizedBox(width: 24, child: Center(child: icon)),
       title: Text(stepTitle(l, id, s?.title ?? '')),

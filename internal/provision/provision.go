@@ -62,6 +62,10 @@ type Event struct {
 	// unexpected error, output of a command): Message is all there is.
 	MessageID   string            `json:"message_id,omitempty"`
 	MessageArgs map[string]string `json:"message_args,omitempty"`
+	// Server names the server of the step in operations over several
+	// servers (agent upgrade, recovery of several servers); empty in a
+	// server add.
+	Server string `json:"server,omitempty"`
 }
 
 // Config describes one provisioning run.
@@ -105,6 +109,11 @@ type Config struct {
 	// SkipUpgrade skips "apt-get upgrade" (package lists are still updated
 	// and required packages installed). Meant for tests.
 	SkipUpgrade bool
+	// AgentVersion is the version of the agent binaries (default: this
+	// kvn's version): an installed agent that is newer is not replaced.
+	AgentVersion string
+	// NodeID, for Upgrade, is the node the server must already run.
+	NodeID string
 	// Progress receives step events; it may be nil.
 	Progress func(Event)
 }
@@ -123,6 +132,11 @@ type Result struct {
 // ErrForeignCluster means the server already runs a kvn agent of another
 // cluster. Nothing was changed on the server.
 var ErrForeignCluster = errors.New("provision: server belongs to another kvn cluster")
+
+// ErrAgentNewer means the server runs a newer kvn agent than the one to
+// install: its database may not open with the older one (docs/M3.md, 7.5).
+// Nothing was installed.
+var ErrAgentNewer = errors.New("provision: the server runs a newer kvn agent")
 
 type run struct {
 	cfg      Config
@@ -182,6 +196,64 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		return nil, err
 	}
 	return &r.res, nil
+}
+
+// Upgrade replaces the agent and xray of an installed node of this
+// cluster with the ones of this kvn (kvn server upgrade, docs/M3.md 7.5):
+// the steps of Run that install them and check the result, with the
+// parameters of the node's record, without touching the system packages,
+// SSH or the firewall. It logs in as root with the cluster key (LoginKeys
+// and Password, if given, are tried too), requires the node to be
+// installed as cfg.NodeID, refuses an agent older than the installed one
+// and restarts the agent only if something changed. Records pushes the
+// admin's records to the agent once it runs, as in Run.
+func Upgrade(ctx context.Context, cfg Config) (*Result, error) {
+	if cfg.ClusterKey == nil || len(cfg.AuthorizedKey) == 0 || cfg.HostKey == nil || len(cfg.RootKey) != ed25519.PublicKeySize ||
+		cfg.AgentBinary == nil || cfg.XrayBinary == nil || cfg.Records == nil || cfg.NodeID == "" {
+		return nil, errors.New("provision: incomplete config")
+	}
+	if cfg.VLESSPort == 0 {
+		cfg.VLESSPort = 443
+	}
+	cfg.Target.User = "root"
+	r := &run{cfg: cfg}
+	defer func() {
+		if r.c != nil {
+			r.c.Close()
+		}
+	}()
+	steps := []step{
+		{"connect", "Connect over SSH", r.connect},
+		{"os", "Check OS, architecture and ports", r.checkOS},
+		{"existing", "Look for the installation", r.requireExisting},
+		{"xray", "Install xray-core " + version.Xray, r.installXray},
+		{"agent", "Install kvn-agent", r.installAgent},
+		{"units", "Install systemd units", r.units},
+		{"start", "Start services", r.start},
+		{"records", "Push signed cluster records", r.pushRecords},
+		{"self-check", "Self-check", r.selfCheck},
+	}
+	if err := r.runSteps(ctx, steps); err != nil {
+		return nil, err
+	}
+	return &r.res, nil
+}
+
+// requireExisting is detectExisting for an upgrade: the node must be
+// installed, in this cluster, as the expected node.
+func (r *run) requireExisting(ctx context.Context) (note, error) {
+	n, err := r.detectExisting(ctx)
+	if errors.Is(err, errSkip) {
+		return note{}, failNote(errors.New("kvn is not installed on this server; add it with \"server add\""), "existing.missing")
+	}
+	if err != nil {
+		return n, err
+	}
+	if got := r.res.Identity.NodeID; got != r.cfg.NodeID {
+		return note{}, failNote(fmt.Errorf("the server runs node %s, expected %s", got, r.cfg.NodeID),
+			"existing.wrong_node", "node", got, "expected", r.cfg.NodeID)
+	}
+	return n, nil
 }
 
 // Login connects to the server as root and makes sure the cluster key is
@@ -829,6 +901,19 @@ func (r *run) installAgent(ctx context.Context) (note, error) {
 	want := hex.EncodeToString(sum[:])
 	if out, _ := r.sh(ctx, "sha256sum "+agentBin+" 2>/dev/null"); strings.HasPrefix(out, want+" ") {
 		return say("agent.up_to_date", "already up to date"), errSkip
+	}
+	// Never an older agent over a newer one: the database of a newer
+	// agent may not open with it (docs/M3.md, 7.5).
+	newVer := r.cfg.AgentVersion
+	if newVer == "" {
+		newVer = version.Version
+	}
+	if out, err := r.sh(ctx, "test -x "+agentBin+" && "+agentBin+" version"); err == nil {
+		cur := strings.TrimSpace(out)
+		if c, ok := version.Compare(cur, newVer); ok && c > 0 {
+			return note{}, failNote(fmt.Errorf("%w (%s) than this one (%s); use a newer kvn", ErrAgentNewer, cur, newVer),
+				"agent.newer", "installed", cur, "new", newVer)
+		}
 	}
 	if _, err := r.sh(ctx, "mkdir -p "+libDir); err != nil {
 		return note{}, err

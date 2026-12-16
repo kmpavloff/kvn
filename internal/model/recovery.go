@@ -24,13 +24,16 @@ func Admins(rep *state.Replica) []AdminInfo {
 
 // Reroot plans the move of a node's records to a new root key (root
 // recovery, docs/ARCHITECTURE.md 5.5): it returns the records to re-sign
-// with the new root, unsigned, with the same kind, ID and payload, and the
-// admin keys that lose access. Admin records are not carried over (the new
-// root grants anew), tombstones neither (nothing older can come back in the
-// new cluster), and the cluster settings record moves to the new cluster
-// ID. The peering record is not carried over either: the owner of the lost
-// root knew its credential, so the new home issues a new one on its first
-// network command (docs/M3.md, 7.6).
+// with the new root, unsigned, with the same kind, ID, deletion and
+// payload, and the admin keys that lose access. Admin records are not
+// carried over (the new root grants anew), and the cluster settings record
+// moves to the new cluster ID. Tombstones of devices and nodes are carried
+// over with their content (docs/M3.md, 7.6): a revoked device's traffic
+// still counts for its client, a removed node's key keeps its reports and
+// enrollment observations verifiable. Other tombstones are not: nothing
+// older can come back in the new cluster. The peering record is not
+// carried over either: the owner of the lost root knew its credential, so
+// the new home issues a new one.
 func Reroot(recs []state.Record, oldClusterID, newClusterID string) (carry []state.Record, dropped []string) {
 	for _, r := range recs {
 		switch {
@@ -39,14 +42,14 @@ func Reroot(recs []state.Record, oldClusterID, newClusterID string) (carry []sta
 				dropped = append(dropped, r.ID)
 			}
 			continue
-		case r.Deleted, r.Kind == KindPeering:
+		case r.Deleted && r.Kind != KindDevice && r.Kind != KindNode, r.Kind == KindPeering:
 			continue
 		case r.Kind == KindCluster && r.ID != oldClusterID:
 			continue
 		case r.Kind == KindCluster:
 			r.ID = newClusterID
 		}
-		carry = append(carry, state.Record{Kind: r.Kind, ID: r.ID, Payload: r.Payload})
+		carry = append(carry, state.Record{Kind: r.Kind, ID: r.ID, Deleted: r.Deleted, Payload: r.Payload})
 	}
 	return carry, dropped
 }

@@ -98,7 +98,7 @@ func TestCoreAPIDoc(t *testing.T) {
 	// Step message IDs (section 4, "Сообщения шагов"): every ID in the
 	// sources is in the table, and the table lists no others (the app's
 	// step_messages_test checks it translates every row).
-	steps := "connect|root_access|os|existing|packages|auto_upgrades|bbr|ssh_key|ssh_harden|firewall|fail2ban|xray|agent|units|init|start|records|self_check|reroot"
+	steps := "connect|root_access|os|existing|packages|auto_upgrades|bbr|ssh_key|ssh_harden|firewall|fail2ban|xray|agent|units|init|start|records|self_check|reroot|peers"
 	idRE := regexp.MustCompile(`"((?:` + steps + `)\.[a-z_]+)"`)
 	used := map[string]bool{}
 	for _, dir := range []string{"../../internal/provision", "../../internal/adminops"} {

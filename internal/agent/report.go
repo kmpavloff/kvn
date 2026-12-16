@@ -25,9 +25,14 @@ import (
 //
 // Rules:
 //   - a report about node X is accepted only with X's signature, the key
-//     from X's live node record (a removed node's reports are neither
-//     accepted nor passed on until tombstones carry the key, M3.5; the
-//     counters already merged stay);
+//     from X's live node record or, once X is removed, from its tombstone
+//     (docs/M3.md, 7.3): a removed node's traffic this month keeps
+//     counting and its reports keep travelling. A node removed as
+//     compromised has no key in its tombstone: its report and its
+//     counters are dropped and nothing of it is taken again. A tombstone
+//     without a payload (removed before M3.5) has no key either: the
+//     counters already merged stay, its held report is kept but not
+//     passed on, and no new one is taken;
 //   - a node never takes its own counters from a report, not even from
 //     its own report coming back (it only raises its seq floor);
 //   - a node makes a new report at the start of each of its rounds and
@@ -63,7 +68,8 @@ func (a *Agent) Reports() *state.ReportSet { return a.reports }
 
 // loadReports reads the stored reports. A stored report that fails its
 // node's current key is dropped; reports of nodes without a key now
-// (removed) are kept, dormant.
+// (removed before M3.5) are kept, dormant; those of compromised nodes go
+// with purgeCompromised.
 func (a *Agent) loadReports() error {
 	reps, err := a.opt.Store.LoadReports()
 	if err != nil {
@@ -79,13 +85,76 @@ func (a *Agent) loadReports() error {
 	return nil
 }
 
-// reportKey is the key reports about node must be signed with: this
-// node's own, or the key of the node's live record; nil if there is none.
+// reportKey is the key reports and enrollment observations of node must
+// be signed with: this node's own, the key of the node's live record, or
+// the key its tombstone carries (removed, docs/M3.md 7.3); nil if there is
+// none (unknown, removed before M3.5, or removed as compromised).
 func (a *Agent) reportKey(node string) ed25519.PublicKey {
 	if node == a.id.NodeID() {
 		return a.id.NodeKey.Public().(ed25519.PublicKey)
 	}
-	return a.nodeKey(node)
+	if k := a.nodeKey(node); k != nil {
+		return k
+	}
+	if t := a.nodeTombstone(node); t != nil && t.NodeKey != nil {
+		return ed25519.PublicKey(t.NodeKey)
+	}
+	return nil
+}
+
+// nodeTombstone returns the readable tombstone of node, or nil (live,
+// unknown, or a tombstone without a payload).
+func (a *Agent) nodeTombstone(node string) *model.NodeTombstone {
+	rec, ok := a.rep.Get(model.KindNode, node)
+	if !ok || !rec.Deleted {
+		return nil
+	}
+	t, _ := model.DecodeNodeTombstone(rec)
+	return t
+}
+
+// compromised reports whether node was removed as compromised: what it
+// signed is dropped and refused. Never this node itself.
+func (a *Agent) compromised(node string) bool {
+	if node == a.id.NodeID() {
+		return false
+	}
+	t := a.nodeTombstone(node)
+	return t != nil && t.Compromised
+}
+
+// purgeCompromised drops the counters and the report of every node removed
+// as compromised (its enrollment observations go with the retention,
+// pruneObs). It runs after the records change and on start; with nothing
+// to drop it does nothing.
+func (a *Agent) purgeCompromised() {
+	view, _ := model.NewView(a.rep)
+	if len(view.CompromisedNodes) == 0 {
+		return
+	}
+	a.rs.mu.Lock()
+	defer a.rs.mu.Unlock()
+	dropped := false
+	for node := range view.CompromisedNodes {
+		if node == a.id.NodeID() {
+			continue
+		}
+		_, held := a.reports.Get(node)
+		if !held && !a.usage.HasNode(node) {
+			continue
+		}
+		if err := a.opt.Store.DropNode(node); err != nil {
+			a.opt.Log.Error("drop the data of a compromised node", "node", node, "err", err)
+			continue
+		}
+		a.reports.Delete(node)
+		a.usage.DropNode(node)
+		dropped = true
+		a.opt.Log.Info("counters and report of a node removed as compromised dropped", "node", node)
+	}
+	if dropped {
+		a.trigger() // re-evaluate the policies without its counters
+	}
 }
 
 // exchangeable: reports about node are passed on and listed (it has a
@@ -197,8 +266,8 @@ func (a *Agent) ownReport() state.NodeReport {
 // AcceptReports takes reports from a neighbour: each one superseding the
 // held report of its node and signed by that node is kept and its counters
 // merged (never this node's own). A report of a node without a key here
-// (unknown yet or removed) is ignored: the records exchange settles who is
-// a node. It returns how many were kept and those refused.
+// (unknown yet, removed before M3.5 or as compromised) is ignored: the
+// records exchange settles who is a node. It returns how many were kept and those refused.
 func (a *Agent) AcceptReports(reps []state.NodeReport) (int, []peerapi.Rejection) {
 	if len(reps) == 0 || !a.reportsEnabled() {
 		return 0, nil

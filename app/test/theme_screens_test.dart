@@ -20,6 +20,7 @@ import 'package:kvn_app/state/app_controller.dart';
 import 'package:kvn_app/ui/add_server.dart';
 import 'package:kvn_app/ui/new_device.dart';
 import 'package:kvn_app/ui/root.dart';
+import 'package:kvn_app/ui/server_upgrade.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'fakes.dart';
@@ -250,6 +251,96 @@ Future<void> _push(WidgetTester tester, Widget screen, {bool settle = true}) asy
   }
 }
 
+/// The admin's three servers (docs/M3.md 6.5): one in sync, one that does
+/// not answer (its state from a neighbour's report), one with an outdated
+/// agent.
+Map<String, FakeMethod> _fleet() {
+  final now = DateTime.now().toUtc();
+  Map<String, Object?> server(String name, String ip, {String status = 'active'}) => {
+    'name': name,
+    'host': ip,
+    'ssh_port': 22,
+    'node_id': 'n-$ip',
+    'status': status,
+    'address': ip,
+    'vless_port': 443,
+    'sni': 'www.samsung.com',
+    'host_key': 'SHA256:Qm9vZ3JhcGhpdGVLZXk1234abcd',
+    'managed': true,
+  };
+  Map<String, Object?> peer(String name, {int ago = 12}) => {
+    'node_id': 'n-$name',
+    'name': name,
+    'last_sync': _iso(now.subtract(Duration(seconds: ago))),
+    'in_sync': true,
+    'error': '',
+  };
+  Map<String, Object?> health({List<Map<String, Object?>> peers = const [], String version = '0.1.0'}) => {
+    'node_id': 'n',
+    'agent_version': version,
+    'xray_version': '26.11.9',
+    'xray_running': true,
+    'xray_users': 6,
+    'cpu_percent': 4.0,
+    'mem_used': 310000000,
+    'mem_total': 1000000000,
+    'disk_used': 4200000000,
+    'disk_total': 20000000000,
+    'uptime_sec': 12 * 86400,
+    'time': _iso(now),
+    'peers': peers,
+  };
+  final statuses = [
+    {
+      'name': 'Амстердам',
+      'health': health(peers: [peer('Франкфурт'), peer('Хельсинки', ago: 25)]),
+    },
+    {
+      'name': 'Франкфурт',
+      'problem': 'unreachable',
+      'error': 'dial tcp 198.51.100.7:22: i/o timeout',
+      'health': {
+        ...health(peers: [peer('Амстердам', ago: 50)]),
+        'via': {
+          'node_id': 'n-1',
+          'name': 'Амстердам',
+          'report_time': _iso(now.subtract(const Duration(seconds: 40))),
+          'age_sec': 40,
+        },
+      },
+    },
+    {
+      'name': 'Хельсинки',
+      'outdated': true,
+      'health': health(peers: [peer('Амстердам')], version: '0.0.9'),
+    },
+  ];
+  return {
+    ..._admin(),
+    'cluster.state': (_) => {...clusterJson(initialized: true, servers: 3), 'name': 'Семья'},
+    'server.list': (_) => {
+      'servers': [
+        server('Амстердам', '203.0.113.5'),
+        server('Франкфурт', '198.51.100.7'),
+        server('Хельсинки', '192.0.2.44', status: 'retiring'),
+      ],
+    },
+    'server.status': (r) => {
+      'servers': [
+        for (final st in statuses)
+          if (r['name'] == null || st['name'] == r['name']) st,
+      ],
+    },
+    'server.upgrade': (r) => {'operation_id': r['operation_id']},
+  };
+}
+
+Future<void> _openServers(WidgetTester tester) async {
+  await _pump(tester, _fleet());
+  await tester.tap(find.text('Серверы').last);
+  await tester.pumpAndSettle();
+}
+
 /// Every screen: a file name and how to get there.
 final _screens = <(String, Future<void> Function(WidgetTester))>[
   ('01-connection-off', (tester) async => _pump(tester, _client())),
@@ -421,6 +512,72 @@ final _screens = <(String, Future<void> Function(WidgetTester))>[
       await _settle(tester);
       // The step list below the outcome.
       await tester.drag(find.byType(SingleChildScrollView).first, const Offset(0, -900));
+      await tester.pump(const Duration(milliseconds: 500));
+    },
+  ),
+  ('12-servers', _openServers),
+  (
+    '12b-server-detail',
+    (tester) async {
+      await _openServers(tester);
+      await tester.tap(find.byKey(const Key('server.Амстердам')));
+      await tester.pumpAndSettle();
+    },
+  ),
+  (
+    '12c-server-remove',
+    (tester) async {
+      await _openServers(tester);
+      await tester.tap(find.byKey(const Key('server.Франкфурт')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('server.remove')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('server.remove')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('server.removeCompromised')));
+      await tester.pumpAndSettle();
+    },
+  ),
+  (
+    '12d-server-upgrade',
+    (tester) async {
+      final (t, _) = await _pump(tester, _fleet());
+      await _push(tester, const ServerUpgradeScreen(servers: ['Амстердам', 'Франкфурт', 'Хельсинки'], all: true));
+      final id = t.requestsOf('server.upgrade').single['operation_id'] as String;
+      void step(
+        String server,
+        String step,
+        String status, [
+        String messageId = '',
+        Map<String, String> args = const {},
+      ]) => t.emit('operation.progress', {
+        'operation_id': id,
+        'step': {
+          'step': step,
+          'title': step,
+          'status': status,
+          'message': '',
+          'server': server,
+          if (messageId.isNotEmpty) 'message_id': messageId,
+          if (args.isNotEmpty) 'message_args': args,
+        },
+      });
+      step('Амстердам', 'connect', 'done', 'connect.cluster_key', {'address': '203.0.113.5:22'});
+      step('Амстердам', 'peers', 'done', 'peers.in_sync', {'count': '2'});
+      step('Франкфурт', 'connect', 'done', 'connect.cluster_key', {'address': '198.51.100.7:22'});
+      step('Франкфурт', 'os', 'done', 'os.done', {'os': 'Debian GNU/Linux 12 (bookworm)', 'arch': 'amd64'});
+      step('Франкфурт', 'existing', 'done', 'existing.found', {'node': 'n-2b3c4d'});
+      step('Франкфурт', 'xray', 'skipped', 'xray.installed', {'version': '26.11.9'});
+      step('Франкфурт', 'agent', 'done', 'agent.done', {'sha256': '4f2a9c0d1e3b5a7c'});
+      step('Франкфурт', 'units', 'done', 'units.unchanged');
+      step('Франкфурт', 'start', 'done');
+      step('Франкфурт', 'records', 'done', 'records.done', {'sent': '24', 'new': '0'});
+      step('Франкфурт', 'self-check', 'done', 'self_check.done', {'agent': '0.1.0', 'xray': '26.11.9', 'port': '443'});
+      step('Франкфурт', 'peers', 'running');
+      step('Франкфурт', 'peers', 'progress', 'peers.waiting', {'pending': 'Хельсинки'});
+      await _settle(tester);
+      // The step being waited for and the server still to come.
+      await tester.drag(find.byType(SingleChildScrollView).first, const Offset(0, -500));
       await tester.pump(const Duration(milliseconds: 500));
     },
   ),

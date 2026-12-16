@@ -219,3 +219,12 @@ func (s *ReportSet) Missing(d ReportDigest, keep func(node string) bool) []NodeR
 
 // All returns every held report, sorted by node ID.
 func (s *ReportSet) All() []NodeReport { return s.Missing(nil, nil) }
+
+// Delete drops the held report of node and reports whether there was one.
+func (s *ReportSet) Delete(node string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.m[node]
+	delete(s.m, node)
+	return ok
+}

@@ -23,6 +23,13 @@ type View struct {
 	// RevokedDevices maps deleted devices to their client, from tombstones
 	// that name it (DeviceTombstone).
 	RevokedDevices map[string]string
+	// RemovedNodes are removed nodes whose tombstone carries their node
+	// key (NodeTombstone): their reports and enrollment observations stay
+	// verifiable. A node whose record is live again is not in it.
+	RemovedNodes map[string]*NodeTombstone
+	// CompromisedNodes maps nodes removed as compromised to their name:
+	// what they signed is dropped and refused.
+	CompromisedNodes map[string]string
 }
 
 // Source is the subset of state.Replica a View is built from.
@@ -40,16 +47,29 @@ func NewView(src Source) (*View, []error) {
 		Clients:  map[string]*Client{},
 		Devices:  map[string]*Device{},
 
-		RevokedDevices: map[string]string{},
+		RevokedDevices:   map[string]string{},
+		RemovedNodes:     map[string]*NodeTombstone{},
+		CompromisedNodes: map[string]string{},
 	}
 	if all, ok := src.(interface{ Records() []state.Record }); ok {
 		for _, rec := range all.Records() {
-			if rec.Kind != KindDevice || !rec.Deleted || len(rec.Payload) == 0 {
+			if !rec.Deleted || len(rec.Payload) == 0 {
 				continue
 			}
-			var t DeviceTombstone
-			if json.Unmarshal(rec.Payload, &t) == nil && ValidID(t.ClientID) {
-				v.RevokedDevices[rec.ID] = t.ClientID
+			switch rec.Kind {
+			case KindDevice:
+				var t DeviceTombstone
+				if json.Unmarshal(rec.Payload, &t) == nil && ValidID(t.ClientID) {
+					v.RevokedDevices[rec.ID] = t.ClientID
+				}
+			case KindNode:
+				if t, ok := DecodeNodeTombstone(rec); ok {
+					if t.Compromised {
+						v.CompromisedNodes[rec.ID] = t.Name
+					} else if t.NodeKey != nil {
+						v.RemovedNodes[rec.ID] = t
+					}
+				}
 			}
 		}
 	}
@@ -86,6 +106,24 @@ func NewView(src Source) (*View, []error) {
 		}
 	}
 	return v, errs
+}
+
+// DecodeNodeTombstone reads the payload of a node's tombstone. ok is
+// false for anything else, or a payload it cannot read. A key that does
+// not match the record ID is dropped (the tombstone counts as one without
+// a key); a compromised node's tombstone never yields a key.
+func DecodeNodeTombstone(rec state.Record) (*NodeTombstone, bool) {
+	if rec.Kind != KindNode || !rec.Deleted || len(rec.Payload) == 0 || !ValidID(rec.ID) {
+		return nil, false
+	}
+	var t NodeTombstone
+	if json.Unmarshal(rec.Payload, &t) != nil {
+		return nil, false
+	}
+	if t.Compromised || len(t.NodeKey) != 32 || string(state.KeyIDOf(t.NodeKey)) != rec.ID {
+		t.NodeKey = nil
+	}
+	return &t, true
 }
 
 // ClientDevices returns the IDs of a client's live devices ordered by

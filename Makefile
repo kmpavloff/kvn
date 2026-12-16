@@ -30,14 +30,14 @@ check:
 integration:
 	go test -tags integration -run TestIntegration -v -timeout 40m ./cmd/kvn
 	cd core && go test -tags integration -run TestIntegrationInvite -v -timeout 30m ./client
-	cd core && go test -tags integration -run TestIntegrationCore -v -timeout 30m ./kvncore
+	cd core && go test -tags integration -run TestIntegrationCore -v -timeout 60m ./kvncore
 
 # Same on a bare image: the provisioner really installs the packages and
 # runs apt-get upgrade. Slow (the whole package download every run).
 integration-clean:
 	KVN_IT_CLEAN=1 go test -tags integration -run TestIntegration -v -timeout 60m ./cmd/kvn
 	cd core && go test -tags integration -run TestIntegrationInvite -v -timeout 30m ./client
-	cd core && go test -tags integration -run TestIntegrationCore -v -timeout 30m ./kvncore
+	cd core && go test -tags integration -run TestIntegrationCore -v -timeout 60m ./kvncore
 
 # App core bindings (docs/CORE-API.md) into build/mobile (gitignored):
 # kvn.aar (package kvncore) for Android; Kvn.xcframework (kvncore) for the

@@ -31,15 +31,18 @@ type cluster2 struct {
 	t     *testing.T
 	priv  ed25519.PrivateKey
 	rep   *state.Replica
-	nodes [2]*fakenode.Node
-	ids   [2]string
-	pubs  [2]agentapi.Public
+	nodes []*fakenode.Node
+	ids   []string
+	pubs  []agentapi.Public
 	net   *fakenode.Cluster
 	tok   []byte
 	exp   time.Time
 }
 
-func newCluster2(t *testing.T) *cluster2 {
+func newCluster2(t *testing.T) *cluster2 { return newClusterN(t, 2) }
+
+// newClusterN is cluster2 with n nodes.
+func newClusterN(t *testing.T, n int) *cluster2 {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	h := &cluster2{t: t, priv: priv, rep: state.NewReplica(pub)}
 	type started struct {
@@ -47,15 +50,15 @@ func newCluster2(t *testing.T) *cluster2 {
 		id agentapi.Public
 	}
 	var ns []started
-	for range 2 {
-		n := fakenode.New(t)
-		ns = append(ns, started{n, n.Start(pub)})
+	for range n {
+		x := fakenode.New(t)
+		ns = append(ns, started{x, x.Start(pub)})
 	}
 	sort.Slice(ns, func(i, j int) bool { return ns[i].id.NodeID < ns[j].id.NodeID })
-	for i, s := range ns {
-		h.nodes[i], h.ids[i], h.pubs[i] = s.n, s.id.NodeID, s.id
+	for _, s := range ns {
+		h.nodes, h.ids, h.pubs = append(h.nodes, s.n), append(h.ids, s.id.NodeID), append(h.pubs, s.id)
 	}
-	h.net = fakenode.NewCluster(h.nodes[0], h.nodes[1])
+	h.net = fakenode.NewCluster(h.nodes...)
 
 	tok, hash := model.NewInviteToken()
 	h.tok, h.exp = tok, time.Now().Add(time.Hour).Truncate(time.Second).UTC()
@@ -92,7 +95,9 @@ func (h *cluster2) sign(kind, id string, payload any) state.Record {
 func (h *cluster2) apply(recs []state.Record, to ...int) {
 	h.t.Helper()
 	if len(to) == 0 {
-		to = []int{0, 1}
+		for i := range h.nodes {
+			to = append(to, i)
+		}
 	}
 	for _, i := range to {
 		h.nodes[i].Apply(recs...)

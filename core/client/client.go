@@ -562,6 +562,11 @@ func (c *Client) refresh(ctx context.Context, via *tunnelTo, spread bool, timeou
 	// pending: a node announced a root change that waits for a second
 	// node (noted in s); the device keeps working under its root.
 	pending := false
+	// current: a profile under the current root that a node served while
+	// a root change is pending; the remaining nodes are still asked, so
+	// that a second node can confirm the change even when nodes still on
+	// the current root come first in the order (docs/M3.md, 7.8).
+	var current *stored
 	for _, a := range tries {
 		req := clientapi.NewRequest(clientapi.MethodProfile, rep.ClusterID(), a.node, s.DeviceID, c.now())
 		req.Sign(key)
@@ -623,7 +628,23 @@ func (c *Client) refresh(ctx context.Context, via *tunnelTo, spread bool, timeou
 			}
 			continue
 		}
+		if pending && p.RootChange == nil && p.ClusterID == rep.ClusterID() {
+			if current == nil {
+				current = &next
+			}
+			continue
+		}
 		*s = next
+		if err := c.saveLocked(s); err != nil {
+			return "", err
+		}
+		return s.stateJSON("")
+	}
+	if current != nil {
+		// No second node confirmed: the profile under the current root,
+		// with the announcement remembered.
+		current.PendingRoots = s.PendingRoots
+		*s = *current
 		if err := c.saveLocked(s); err != nil {
 			return "", err
 		}

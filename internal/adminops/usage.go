@@ -15,6 +15,9 @@ import (
 // are grow-only, so merging replicated copies takes the maximum.
 func (c *cluster) usage(ctx context.Context) *state.UsageSet {
 	set := state.NewUsageSet()
+	// A node removed as compromised counts for nobody, even where an
+	// agent before M3.5 still holds its counters (docs/M3.md, 7.3).
+	view, _ := model.NewView(c.rep)
 	for _, s := range c.sessions {
 		resp, err := s.API.Usage(ctx)
 		if err != nil {
@@ -22,6 +25,9 @@ func (c *cluster) usage(ctx context.Context) *state.UsageSet {
 			continue
 		}
 		for _, u := range resp.Entries {
+			if _, bad := view.CompromisedNodes[u.Node]; bad {
+				continue
+			}
 			set.Merge(u.UsageKey, u.Usage)
 		}
 	}
@@ -61,6 +67,11 @@ func (a *Admin) Usage(ctx context.Context, period string) ([]UsageRow, error) {
 	nodeName := map[string]string{}
 	for id, n := range v.Nodes {
 		nodeName[id] = n.Name
+	}
+	for id, t := range v.RemovedNodes {
+		if t.Name != "" {
+			nodeName[id] = t.Name + " (removed)"
+		}
 	}
 	rows := []UsageRow{}
 	for k, u := range c.usage(ctx).Snapshot() {

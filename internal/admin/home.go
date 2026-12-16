@@ -33,6 +33,10 @@ const (
 	// fileRecoveryKey holds the new admin key while a root recovery is in
 	// progress; it becomes admin.key when the recovery completes.
 	fileRecoveryKey = "recovery.key"
+	// fileRecovery is what a root recovery of several servers needs to
+	// move more servers of the old cluster to the same new root later
+	// (docs/M3.md, 7.6): the old cluster and a copy of its records.
+	fileRecovery = "recovery.json"
 )
 
 // ErrNotInitialized means "kvn init" has not been run for this home.
@@ -395,6 +399,18 @@ func (h *Home) PrepareRecovery() (ed25519.PrivateKey, ssh.Signer, []byte, error)
 		return nil, nil, nil, err
 	}
 	return priv, signer, line, nil
+}
+
+// RecoveryState reads the state of a root recovery (fileRecovery) into v;
+// os.ErrNotExist if there is none.
+func (h *Home) RecoveryState(v any) error { return h.readJSON(fileRecovery, v) }
+
+// SaveRecoveryState writes the state of a root recovery.
+func (h *Home) SaveRecoveryState(v any) error {
+	if err := os.MkdirAll(h.Dir, 0o700); err != nil {
+		return err
+	}
+	return h.writeJSON(fileRecovery, v)
 }
 
 // CompleteRecovery writes the configuration, servers and records of a

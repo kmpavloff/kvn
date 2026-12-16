@@ -839,8 +839,9 @@ func TestReroot(t *testing.T) {
 	if _, ok := rep.Get(state.KindAdmin, string(state.KeyIDOf(aPub))); ok {
 		t.Fatal("old admin carried over")
 	}
-	if _, ok := rep.Get(model.KindDevice, "d-0"); ok {
-		t.Fatal("tombstone carried over")
+	// Device tombstones are carried over (docs/M3.md, 7.6).
+	if r, ok := rep.Get(model.KindDevice, "d-0"); !ok || !r.Deleted || r.Author != state.KeyID(newCID) {
+		t.Fatal("device tombstone not carried over")
 	}
 	h.tick()
 	if h.xr.users["d-1"] != uuid || h.total("d-1") != 55 {

@@ -43,8 +43,17 @@ commands:
                                            provision a server over SSH as root or a sudo user
                                            (see "kvn server add -h")
   server list                              list known servers
-  server status [NAME]                     show health and versions
-  server remove NAME [--uninstall]         remove a server from the cluster
+  server status [NAME]                     show health, versions and the sync between servers
+  server set NAME --status active|excluded|retiring [--force]
+                                           excluded (alias disabled): not handed to clients, apps move off;
+                                           retiring (alias draining): handed to clients as the last candidate
+  server remove NAME [--compromised] [--keep-files] [--force]
+                                           remove a server from the cluster (works when it is unreachable;
+                                           uninstalls kvn from it if reachable); --compromised: it may have
+                                           been broken into: drop what it signed, replace the node credential
+  server upgrade NAME... | --all [--agent-dir DIR]
+                                           upgrade the agents one by one, waiting for each to sync with
+                                           its neighbours; stops at the first failure
   client add NAME [--quota 50GB] [--expires 2027-01-31] [--max-devices N]
   client set CLIENT [--quota ..] [--expires ..] [--max-devices ..]
   client list
@@ -60,10 +69,11 @@ commands:
   device link DEVICE [--qr]
   device revoke DEVICE
   usage [--period YYYY-MM] [--json]
-  admin recover --host HOST [--user USER] [--identity FILE] [--password-stdin]
-                                           lost every admin key: move a server to a new root key made
-                                           in this (empty) home, through root access to the server;
-                                           the server becomes a new cluster, devices keep working
+  admin recover --host HOST [--host HOST2 ...] [--user USER] [--identity FILE] [--password-stdin]
+                                           lost every admin key: move servers to a new root key made
+                                           in this (empty) home, through root access to them; they
+                                           become a new cluster, devices keep working; run again in
+                                           the same home with --host for a server reached later
   admin list                               list admin keys
   admin revoke KEY [--discard]             revoke an admin key (needs the root key), re-signing what
                                            it signed (--discard: drop it); the key cannot be granted again
@@ -150,8 +160,12 @@ func dispatch(ctx context.Context, e *env, args []string) error {
 			return cmdServerList(ctx, e, rest[1:])
 		case "status":
 			return cmdServerStatus(ctx, e, rest[1:])
+		case "set":
+			return cmdServerSet(ctx, e, rest[1:])
 		case "remove":
 			return cmdServerRemove(ctx, e, rest[1:])
+		case "upgrade":
+			return cmdServerUpgrade(ctx, e, rest[1:])
 		}
 	case "client":
 		switch sub {

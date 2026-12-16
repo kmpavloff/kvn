@@ -196,6 +196,7 @@ func New(opt Options) (*Agent, error) {
 	if err := a.loadReports(); err != nil {
 		return nil, fmt.Errorf("agent: load node reports: %w", err)
 	}
+	a.purgeCompromised()
 	return a, nil
 }
 
@@ -683,6 +684,7 @@ func (a *Agent) Apply(recs []state.Record) agentapi.ApplyResponse {
 	}
 	if resp.Applied > 0 {
 		a.pruneObs()
+		a.purgeCompromised()
 		a.ps.fanout.Store(true)
 		a.trigger()
 	}
@@ -737,7 +739,7 @@ func (a *Agent) agentFeatures() []string {
 	if a.obsEnabled() {
 		f = append(f, agentapi.FeatureEnrollObs)
 	}
-	return f
+	return append(f, agentapi.FeatureNodeRemoval)
 }
 
 // runtimeStatus returns fields for the health report.

@@ -68,8 +68,25 @@ const PeerUserID = "kvn.peer"
 const (
 	NodeActive   = "active"
 	NodeExcluded = "excluded" // stays in the cluster, not handed to clients
-	NodeRetiring = "retiring"
+	NodeRetiring = "retiring" // handed to clients as the last candidate
 )
+
+// ParseNodeStatus accepts a node status as an admin types it: the record
+// values and their aliases "disabled" (excluded) and "draining"
+// (retiring). Records only ever hold the three values above: an agent
+// rejects any other (Node.Validate), so new spellings stay on the admin
+// side (docs/M3.md, 3.5).
+func ParseNodeStatus(s string) (string, bool) {
+	switch s {
+	case NodeActive:
+		return NodeActive, true
+	case NodeExcluded, "disabled":
+		return NodeExcluded, true
+	case NodeRetiring, "draining":
+		return NodeRetiring, true
+	}
+	return "", false
+}
 
 // Node is one VPS. The record signed by an admin doubles as the node
 // certificate: it binds the node's own Ed25519 key (NodeKey) to its ID.
@@ -80,6 +97,20 @@ type Node struct {
 	NodeKey []byte `json:"node_key"`
 	Status  string `json:"status"`
 	VLESS   *VLESS `json:"vless,omitempty"`
+}
+
+// NodeTombstone is the payload of a node's deletion (server remove,
+// docs/M3.md 7.3): its name and node key, so that its reports and
+// enrollment observations stay verifiable after its record is gone (its
+// traffic this month still counts, enrollments made through it stay in
+// force). A node removed as compromised has no key in its tombstone:
+// everything it signed is dropped on every node and no longer accepted.
+// Tombstones without a payload (before M3.5) are neither: what a node
+// already holds of such a node stays, dormant, and nothing new is taken.
+type NodeTombstone struct {
+	Name        string `json:"name,omitempty"`
+	NodeKey     []byte `json:"node_key,omitempty"`
+	Compromised bool   `json:"compromised,omitempty"`
 }
 
 // VLESS holds the public VLESS+Reality parameters of a node. The Reality

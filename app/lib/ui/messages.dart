@@ -31,6 +31,9 @@ String errorText(AppLocalizations l, Object error) {
     ErrorCode.noSudo => l.errNoSudo,
     ErrorCode.hostKeyMismatch => l.errHostKeyMismatch,
     ErrorCode.agentBinaryMissing => l.errAgentBinaryMissing,
+    ErrorCode.agentNewer => l.errAgentNewer,
+    ErrorCode.lastServer => l.errLastServer,
+    ErrorCode.nodeRemoved => l.errNodeRemoved,
     ErrorCode.xrayUnavailable => l.errXrayUnavailable,
     ErrorCode.notEnrolled => l.errNotEnrolled,
     ErrorCode.alreadyEnrolled => l.errAlreadyEnrolled,
@@ -102,6 +105,7 @@ String stepTitle(AppLocalizations l, String step, String fallback) => switch (st
   'records' => l.stepRecords,
   'self-check' => l.stepSelfCheck,
   'reroot' => l.stepReroot,
+  'peers' => l.stepPeers,
   _ => fallback.isNotEmpty ? fallback : step,
 };
 
@@ -117,6 +121,7 @@ String? stepMessageText(AppLocalizations l, String id, Map<String, String> args)
   String a(String name) => args[name] ?? '';
   // "22,443" reads as a decimal number in Russian.
   String ports() => a('ports').split(',').join(', ');
+  String pending() => a('pending');
   return switch (id) {
     'connect.root' => l.smConnectRoot(a('address')),
     'connect.cluster_key' => l.smConnectClusterKey(a('address')),
@@ -144,6 +149,8 @@ String? stepMessageText(AppLocalizations l, String id, Map<String, String> args)
     'existing.fresh' => l.smExistingFresh,
     'existing.found' => l.smExistingFound(a('node')),
     'existing.foreign_cluster' => l.smExistingForeignCluster,
+    'existing.missing' => l.smExistingMissing,
+    'existing.wrong_node' => l.smExistingWrongNode(a('node'), a('expected')),
     'packages.done' => l.smPackagesDone,
     'packages.no_upgrade' => l.smPackagesNoUpgrade,
     'auto_upgrades.not_started' => l.smAutoUpgradesNotStarted(a('error')),
@@ -174,6 +181,7 @@ String? stepMessageText(AppLocalizations l, String id, Map<String, String> args)
     'agent.up_to_date' => l.smAgentUpToDate,
     'agent.done' => l.smAgentDone(a('sha256')),
     'agent.checksum' => l.smAgentChecksum,
+    'agent.newer' => l.smAgentNewer(a('installed'), a('new')),
     'units.unchanged' => l.smUnitsUnchanged,
     'init.done' => l.smInitDone(a('node')),
     'init.foreign_cluster' => l.smInitForeignCluster,
@@ -189,6 +197,11 @@ String? stepMessageText(AppLocalizations l, String id, Map<String, String> args)
     'reroot.already_done' => l.smRerootAlreadyDone,
     'reroot.resigned' => l.smRerootResigned(a('count')),
     'reroot.done' => l.smRerootDone,
+    'peers.in_sync' => l.smPeersInSync(a('count')),
+    'peers.none' => l.smPeersNone,
+    'peers.waiting' => l.smPeersWaiting(pending()),
+    'peers.timeout' => l.smPeersTimeout(pending()),
+    'peers.unhealthy' => l.smPeersUnhealthy(a('error')),
     _ => null,
   };
 }
@@ -213,6 +226,21 @@ const serverAddSteps = [
   'start',
   'records',
   'self-check',
+];
+
+/// The order of a server's steps in server.upgrade (docs/CORE-API.md,
+/// section 4).
+const serverUpgradeSteps = [
+  'connect',
+  'os',
+  'existing',
+  'xray',
+  'agent',
+  'units',
+  'start',
+  'records',
+  'self-check',
+  'peers',
 ];
 
 String clientStatusText(AppLocalizations l, String status) => switch (status) {

@@ -69,3 +69,30 @@ func (s *UsageSet) Snapshot() map[UsageKey]Usage {
 	}
 	return out
 }
+
+// DropNode removes every counter of node and reports whether there was
+// any (a node removed as compromised: what it signed no longer counts).
+func (s *UsageSet) DropNode(node string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	found := false
+	for k := range s.m {
+		if k.Node == node {
+			delete(s.m, k)
+			found = true
+		}
+	}
+	return found
+}
+
+// HasNode reports whether any counter of node is held.
+func (s *UsageSet) HasNode(node string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for k := range s.m {
+		if k.Node == node {
+			return true
+		}
+	}
+	return false
+}
