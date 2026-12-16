@@ -7,8 +7,10 @@ import '../core/kvn_core.dart';
 import '../core/models.dart';
 import '../state/app_controller.dart';
 import 'accept_invite.dart';
+import 'admins.dart';
 import 'common.dart';
 import 'create_cluster.dart';
+import 'recover.dart';
 
 /// Language, diagnostics, versions; the "other role" entries (accept an
 /// invite on an admin device, set up a server on a client device).
@@ -65,6 +67,23 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                         ],
                       ),
                     ),
+                    ListTile(
+                      key: const Key('settings.admins'),
+                      leading: const Icon(Icons.admin_panel_settings_outlined),
+                      title: Text(l.settingsAdmins),
+                      subtitle: Text(l.settingsAdminsText),
+                      onTap: () =>
+                          Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AdminsScreen())),
+                    ),
+                    if (cluster.recovery case final r? when r.unrecovered.isNotEmpty)
+                      ListTile(
+                        key: const Key('settings.recoverMore'),
+                        leading: const Icon(Icons.key_outlined),
+                        title: Text(l.settingsRecoverMore),
+                        subtitle: Text(l.settingsRecoverMoreText(r.unrecovered.join(', '))),
+                        onTap: () =>
+                            Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const RecoverScreen())),
+                      ),
                   ],
                   SectionTitle(l.settingsMore),
                   if (!app.isClient)
@@ -82,6 +101,15 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                       subtitle: Text(l.settingsSetupText),
                       onTap: () =>
                           Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const CreateClusterScreen())),
+                    ),
+                  if (!app.isAdmin)
+                    ListTile(
+                      key: const Key('settings.recover'),
+                      leading: const Icon(Icons.key_outlined),
+                      title: Text(l.settingsRecover),
+                      subtitle: Text(l.settingsRecoverText),
+                      onTap: () =>
+                          Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const RecoverScreen())),
                     ),
                   ListTile(
                     key: const Key('settings.diagnostics'),

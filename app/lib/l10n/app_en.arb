@@ -1373,5 +1373,149 @@
   },
   "errLastServer": "This is the only working server: clients would be left without one.",
   "errAgentNewer": "The server has a newer agent than this app. Update the app first.",
-  "errNodeRemoved": "This server has been removed from the network."
+  "errNodeRemoved": "This server has been removed from the network.",
+  "recoverEntry": "Lost the device that managed your network?",
+  "recoverTitle": "Restore control",
+  "settingsRecover": "Restore control of a network",
+  "settingsRecoverText": "If the device that managed it is lost",
+  "settingsRecoverMore": "Restore the remaining servers",
+  "settingsRecoverMoreText": "Not restored yet: {names}",
+  "@settingsRecoverMoreText": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "recoverIntroTitle": "Make this device the network’s administrator",
+  "recoverIntro": "For when the phone or computer that managed your servers is lost. The app logs in to the servers with their root password or key and gives control of the network to this device.",
+  "recoverKeepsTitle": "What stays",
+  "recoverKeeps": "Everyone’s devices keep working; nobody has to do anything. People, devices and the traffic counted so far move to the restored network.",
+  "recoverCostsTitle": "What changes",
+  "recoverCosts": "The lost device loses control of the network for good, and so does any other administrator device. Its SSH access to the servers is removed.",
+  "recoverServersTitle": "Which servers",
+  "recoverServersText": "Add every server you can log in to now; with several servers, at least two. If only one of several is restored, apps keep working through it but do not get changes made here until a second one is restored. Servers left out keep working in the old network; you can restore them later from this device.",
+  "recoverMoreTitle": "Restore the remaining servers",
+  "recoverMoreText": "Not on this device’s key yet: {names}. Log in to them the same way: they move to the same key and get the changes made since.",
+  "@recoverMoreText": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "recoverServer": "Server {number}",
+  "@recoverServer": {
+    "placeholders": {
+      "number": {
+        "type": "String"
+      }
+    }
+  },
+  "recoverAddServer": "Add another server",
+  "recoverRemoveServer": "Remove from the list",
+  "recoverDuplicate": "This server is already in the list",
+  "recoverStart": "Restore control",
+  "recoverStartMore": "Move to this device’s key",
+  "recoverRunning": "Restoring control",
+  "recoverRunningText": "First the app logs in to every server; nothing changes until all of them answer. Then the servers move to the new key one by one.",
+  "recoverStopTitle": "Stop restoring?",
+  "recoverStopText": "Servers that already moved stay on the new key; start again to finish the rest.",
+  "recoverStop": "Stop",
+  "recoverServerWaiting": "waiting",
+  "recoverServerLoggingIn": "logging in…",
+  "recoverServerLoggedIn": "logged in",
+  "recoverServerMoving": "moving…",
+  "recoverServerMoved": "moved",
+  "recoverServerAlready": "moved earlier",
+  "recoverServerUnchanged": "not changed",
+  "recoverServerFailed": "stopped here",
+  "recoverHostKey": "Server key accepted on first connection: {fingerprint}",
+  "@recoverHostKey": {
+    "placeholders": {
+      "fingerprint": {
+        "type": "String"
+      }
+    }
+  },
+  "recoverDone": "This device now manages «{name}»",
+  "@recoverDone": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "recoverDoneServers": "On the new key: {names}",
+  "@recoverDoneServers": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "recoverNextTitle": "What next",
+  "recoverNextDevices": "Devices keep working. Apps move to the restored network by themselves within a few minutes.",
+  "recoverNextOneServer": "Only one server of several is restored. Apps keep working through it, but changes you make here reach them only after a second server is restored. If the others are lost, give each app a new invite: People → the device → “New invite (reinstall)”.",
+  "recoverNextOldAdmin": "The lost device can no longer change anything in the network.",
+  "recoverNextOthers": "Not restored yet: {names}. They keep serving in the old network. Restore them later in Settings → “Restore the remaining servers”, or remove the ones lost for good on the Servers tab.",
+  "@recoverNextOthers": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "recoverFailedNothing": "Nothing changed on the servers.",
+  "recoverFailedPartly": "Already on the new key: {names}. Try again to finish: those servers are recognised.",
+  "@recoverFailedPartly": {
+    "placeholders": {
+      "names": {
+        "type": "String"
+      }
+    }
+  },
+  "recoverEdit": "Change",
+  "recoverErrForeign": "These servers belong to different kvn networks. Restore each network on its own.",
+  "recoverErrInitialized": "This app already manages a network, and restoring makes a new one. Restore on another device.",
+  "errAgentTooOld": "The kvn agent on the server is too old for this.",
+  "errAlreadyRevoked": "This key is already revoked.",
+  "errRootKeyIrrevocable": "The main administrator’s key cannot be revoked.",
+  "settingsAdmins": "Administrators",
+  "settingsAdminsText": "Who can change the network",
+  "adminsTitle": "Administrators",
+  "adminsIntro": "Each administrator device has its own key. The main administrator’s key was made with the network (or when control was restored); it can revoke the others.",
+  "adminThisDevice": "This device",
+  "adminRevoked": "Revoked",
+  "adminRevoke": "Revoke",
+  "adminRevokeTitle": "Revoke this administrator?",
+  "adminRevokeText": "The key {id} loses control of the network on every server at once and cannot be given it again. People and devices it added stay: this device takes them over.",
+  "@adminRevokeText": {
+    "placeholders": {
+      "id": {
+        "type": "String"
+      }
+    }
+  },
+  "adminRevokeDiscard": "The device may be in the wrong hands",
+  "adminRevokeDiscardText": "Also undo everything this key did: what it added or changed is removed from every server, and devices it added stop working.",
+  "adminRevokedKept": "Administrator revoked. Changes taken over by this device: {count}",
+  "@adminRevokedKept": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "adminRevokedDiscarded": "Administrator revoked. Changes undone: {count}",
+  "@adminRevokedDiscarded": {
+    "placeholders": {
+      "count": {
+        "type": "String"
+      }
+    }
+  },
+  "adminsOnlyRoot": "Only the main administrator can revoke keys.",
+  "adminsSecondDevice": "Giving control to a second device is not available yet. If this device is lost, restore control on a new one with your servers’ root passwords: “Lost the device that managed your network?” on the first screen.",
+  "recoverPasswordHelp": "The root password from the hoster, or the password of the user with sudo."
 }

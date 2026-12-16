@@ -30,7 +30,9 @@ class ClusterState {
       root = j['root'] == true,
       servers = _int(j['servers']),
       clients = _int(j['clients']),
-      devices = _int(j['devices']);
+      devices = _int(j['devices']),
+      adminKey = _str(j['admin_key']),
+      recovery = j['recovery'] is Map ? RecoveryState.fromJson((j['recovery'] as Map).cast<String, dynamic>()) : null;
 
   final bool initialized;
   final String name;
@@ -39,6 +41,48 @@ class ClusterState {
   final int servers;
   final int clients;
   final int devices;
+
+  /// This app's admin key ID.
+  final String adminKey;
+
+  /// Set when this app made the cluster by a root recovery: it can move
+  /// more servers of the old cluster to the same root.
+  final RecoveryState? recovery;
+}
+
+/// `cluster.state` `recovery`: what is left of a root recovery.
+class RecoveryState {
+  RecoveryState.fromJson(Map<String, dynamic> j)
+    : oldClusterId = _str(j['old_cluster_id']),
+      unrecovered = [for (final n in (j['unrecovered'] as List?) ?? const []) '$n'];
+
+  final String oldClusterId;
+
+  /// Servers of the old cluster this app does not log in to: not moved
+  /// yet, or lost (until removed).
+  final List<String> unrecovered;
+}
+
+/// An entry of `admin.list`.
+class AdminKeyInfo {
+  AdminKeyInfo.fromJson(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      root = j['root'] == true,
+      revoked = j['revoked'] == true,
+      self = j['self'] == true;
+
+  final String id;
+
+  /// The cluster's root key ("main administrator"): it revokes the others.
+  final bool root;
+  final bool revoked;
+
+  /// This app's key.
+  final bool self;
+
+  static List<AdminKeyInfo> listFromJson(Map<String, dynamic> j) => [
+    for (final m in _list(j['admins'])) AdminKeyInfo.fromJson(m),
+  ];
 }
 
 /// An entry of `server.list`.

@@ -4,6 +4,7 @@ import '../state/app_controller.dart';
 import 'accept_invite.dart';
 import 'common.dart';
 import 'create_cluster.dart';
+import 'recover.dart';
 import 'settings.dart';
 import 'theme.dart';
 
@@ -62,6 +63,13 @@ class WelcomeScreen extends StatelessWidget {
                     text: l.welcomeSetupText,
                     onTap: () =>
                         Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const CreateClusterScreen())),
+                  ),
+                  const SizedBox(height: 16),
+                  TextButton(
+                    key: const Key('welcome.recover'),
+                    onPressed: () =>
+                        Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const RecoverScreen())),
+                    child: Text(l.recoverEntry, textAlign: TextAlign.center),
                   ),
                 ],
               ),

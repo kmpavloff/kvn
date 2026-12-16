@@ -26,6 +26,8 @@ String errorText(AppLocalizations l, Object error) {
     ErrorCode.rejected => l.errRejected,
     ErrorCode.deviceEnrolled => l.errDeviceEnrolled,
     ErrorCode.notRoot => l.errNotRoot,
+    ErrorCode.alreadyRevoked => l.errAlreadyRevoked,
+    ErrorCode.rootKeyIrrevocable => l.errRootKeyIrrevocable,
     ErrorCode.foreignCluster => l.errForeignCluster,
     ErrorCode.sshAuthFailed => l.errSshAuthFailed,
     ErrorCode.noSudo => l.errNoSudo,
@@ -34,6 +36,7 @@ String errorText(AppLocalizations l, Object error) {
     ErrorCode.identityPassphraseWrong => l.errIdentityPassphraseWrong,
     ErrorCode.identityUnsupported => l.errIdentityUnsupported,
     ErrorCode.agentBinaryMissing => l.errAgentBinaryMissing,
+    ErrorCode.agentTooOld => l.errAgentTooOld,
     ErrorCode.agentNewer => l.errAgentNewer,
     ErrorCode.lastServer => l.errLastServer,
     ErrorCode.nodeRemoved => l.errNodeRemoved,
@@ -245,6 +248,10 @@ const serverUpgradeSteps = [
   'self-check',
   'peers',
 ];
+
+/// The order of a server's steps in cluster.recover (docs/CORE-API.md,
+/// section 4): the login of every server first, then each moves.
+const recoverSteps = ['connect', 'root-access', 'ssh-key', 'reroot'];
 
 String clientStatusText(AppLocalizations l, String status) => switch (status) {
   'active' => l.statusActive,

@@ -19,6 +19,7 @@ import 'package:kvn_app/platform.dart';
 import 'package:kvn_app/state/app_controller.dart';
 import 'package:kvn_app/ui/add_server.dart';
 import 'package:kvn_app/ui/new_device.dart';
+import 'package:kvn_app/ui/recover.dart';
 import 'package:kvn_app/ui/root.dart';
 import 'package:kvn_app/ui/server_upgrade.dart';
 import 'package:material_ui/material_ui.dart';
@@ -385,6 +386,117 @@ final _screens = <(String, Future<void> Function(WidgetTester))>[
       'profile.state': (_) => throw FakeError('not_enrolled', 'no invite accepted'),
     }),
   ),
+  ('06b-recover-intro', (tester) async => _recover(tester)),
+  (
+    '06c-recover-servers',
+    (tester) async {
+      await _recover(tester);
+      await tester.tap(find.byKey(const Key('recover.continue')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('recover.0.host')), '203.0.113.5');
+      await tester.enterText(find.byKey(const Key('recover.0.password')), 'password');
+      await tester.ensureVisible(find.byKey(const Key('recover.add')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('recover.add')));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('recover.1.host')), '198.51.100.7');
+      FocusManager.instance.primaryFocus?.unfocus();
+      await tester.pumpAndSettle();
+      // The first server's card and the start of the second.
+      await tester.drag(find.byType(SingleChildScrollView).first, const Offset(0, -260));
+      await tester.pumpAndSettle();
+    },
+  ),
+  (
+    '06d-recover-running',
+    (tester) async {
+      final (t, id) = await _recoverRun(tester);
+      _recoverLogin(t, id, 'Амстердам');
+      t.emit('operation.progress', {'operation_id': id, 'step': _rstep('Франкфурт', 'connect', 'running')});
+      t.emit('operation.progress', {
+        'operation_id': id,
+        'log': 'trusting host key SHA256:Qm9vZ3JhcGhpdGVLZXk1234abcd on first use',
+      });
+      t.emit('operation.progress', {
+        'operation_id': id,
+        'step': _rstep('Франкфурт', 'connect', 'done', 'connect.root', {'address': '198.51.100.7:22'}),
+      });
+      t.emit('operation.progress', {'operation_id': id, 'step': _rstep('Франкфурт', 'root-access', 'running')});
+      await _settle(tester);
+    },
+  ),
+  (
+    '06e-recover-done',
+    (tester) async {
+      final (t, id) = await _recoverRun(tester);
+      for (final s in ['Амстердам', 'Франкфурт']) {
+        _recoverLogin(t, id, s);
+      }
+      for (final s in ['Амстердам', 'Франкфурт']) {
+        t.emit('operation.progress', {'operation_id': id, 'step': _rstep(s, 'reroot', 'done', 'reroot.done')});
+      }
+      await tester.pump();
+      _recovered = 2;
+      t.emit('operation.done', {
+        'operation_id': id,
+        'method': 'cluster.recover',
+        'result': {
+          'cluster_id': 'new',
+          'old_cluster_id': 'old',
+          'cluster_name': 'Семья',
+          'servers': [
+            {'name': 'Амстердам', 'host': 'Амстердам', 'node_id': 'n1', 'already': false},
+            {'name': 'Франкфурт', 'host': 'Франкфурт', 'node_id': 'n2', 'already': false},
+          ],
+          'removed_ssh_keys': 2,
+          'other_servers': 1,
+          'others': ['Хельсинки'],
+        },
+      });
+      await _settle(tester);
+    },
+  ),
+  (
+    '06f-recover-one-server',
+    (tester) async {
+      final (t, id) = await _recoverRun(tester, servers: 1);
+      _recoverLogin(t, id, 'Амстердам');
+      t.emit('operation.progress', {'operation_id': id, 'step': _rstep('Амстердам', 'reroot', 'done', 'reroot.done')});
+      await tester.pump();
+      _recovered = 1;
+      t.emit('operation.done', {
+        'operation_id': id,
+        'method': 'cluster.recover',
+        'result': {
+          'cluster_name': 'Семья',
+          'servers': [
+            {'name': 'Амстердам', 'host': 'Амстердам', 'node_id': 'n1', 'already': false},
+          ],
+          'others': ['Франкфурт', 'Хельсинки'],
+        },
+      });
+      await _settle(tester);
+    },
+  ),
+  (
+    '06g-recover-failed',
+    (tester) async {
+      final (t, id) = await _recoverRun(tester);
+      _recoverLogin(t, id, 'Амстердам');
+      t.emit('operation.progress', {'operation_id': id, 'step': _rstep('Франкфурт', 'connect', 'running')});
+      t.emit('operation.progress', {
+        'operation_id': id,
+        'step': _rstep('Франкфурт', 'connect', 'failed', 'connect.root_password_rejected'),
+      });
+      await tester.pump();
+      t.emit('operation.failed', {
+        'operation_id': id,
+        'method': 'cluster.recover',
+        'error': {'code': 'ssh_auth_failed', 'message': 'Франкфурт: ssh: unable to authenticate'},
+      });
+      await _settle(tester);
+    },
+  ),
   ('07-people', (tester) async => _pump(tester, _admin())),
   (
     '08-person',
@@ -589,7 +701,130 @@ final _screens = <(String, Future<void> Function(WidgetTester))>[
       await tester.pumpAndSettle();
     },
   ),
+  (
+    '11b-settings-recovered',
+    (tester) async {
+      await _pump(tester, {
+        ..._admin(),
+        'cluster.state': (_) => {
+          ...clusterJson(initialized: true, servers: 2),
+          'name': 'Семья',
+          'recovery': {
+            'old_cluster_id': '1a2b3c4d5e6f7a8b',
+            'unrecovered': ['Хельсинки'],
+          },
+        },
+      });
+      await tester.tap(find.text('Настройки'));
+      await tester.pumpAndSettle();
+      await tester.drag(find.byType(ListView).first, const Offset(0, -240));
+      await tester.pumpAndSettle();
+    },
+  ),
+  ('11c-admins', (tester) async => _admins(tester)),
+  (
+    '11d-admin-revoke',
+    (tester) async {
+      await _admins(tester);
+      await tester.tap(find.byKey(const Key('admin.revoke.5c0ffee15bad1dea')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('admin.revokeDiscard')));
+      await tester.pumpAndSettle();
+    },
+  ),
 ];
+
+/// The welcome screen's recovery, at its explanation.
+Future<(FakeTransport, FakePlatform)> _recover(WidgetTester tester) async {
+  _recovered = 0;
+  final r = await _pump(tester, {
+    ..._base(),
+    'cluster.state': (_) =>
+        _recovered == 0 ? clusterJson() : {...clusterJson(initialized: true, servers: _recovered), 'name': 'Семья'},
+    'profile.state': (_) => throw FakeError('not_enrolled', 'no invite accepted'),
+    'cluster.recover': (r) => {'operation_id': r['operation_id']},
+    'client.list': (_) => {'clients': []},
+    'server.list': (_) => {'servers': []},
+  });
+  await _push(tester, const RecoverScreen());
+  return r;
+}
+
+/// Servers this home holds after the recovery of the scene.
+var _recovered = 0;
+
+/// A recovery of [servers] servers started (their names as addresses, so
+/// that the cards read as on a real network); the operation's ID.
+Future<(FakeTransport, String)> _recoverRun(WidgetTester tester, {int servers = 2}) async {
+  final (t, _) = await _recover(tester);
+  await tester.tap(find.byKey(const Key('recover.continue')));
+  await tester.pumpAndSettle();
+  for (final (i, name) in ['Амстердам', 'Франкфурт'].take(servers).indexed) {
+    if (i > 0) {
+      await tester.ensureVisible(find.byKey(const Key('recover.add')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('recover.add')));
+      await tester.pumpAndSettle();
+    }
+    await tester.enterText(find.byKey(Key('recover.$i.host')), name);
+    await tester.enterText(find.byKey(Key('recover.$i.password')), 'password');
+  }
+  await tester.ensureVisible(find.byKey(const Key('recover.start')));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(const Key('recover.start')));
+  await tester.pump();
+  await tester.pump();
+  final id = t.requestsOf('cluster.recover').single['operation_id'] as String;
+  t.emit('operation.started', {'operation_id': id, 'method': 'cluster.recover'});
+  return (t, id);
+}
+
+Map<String, Object?> _rstep(
+  String server,
+  String step,
+  String status, [
+  String messageId = '',
+  Map<String, String> args = const {},
+]) => {
+  'step': step,
+  'title': step,
+  'status': status,
+  'message': '',
+  'server': server,
+  if (messageId.isNotEmpty) 'message_id': messageId,
+  if (args.isNotEmpty) 'message_args': args,
+};
+
+void _recoverLogin(FakeTransport t, String id, String server) {
+  for (final st in [
+    _rstep(server, 'connect', 'done', 'connect.root', {'address': '$server:22'}),
+    _rstep(server, 'root-access', 'skipped', 'root_access.not_needed'),
+    _rstep(server, 'ssh-key', 'done', 'ssh_key.done'),
+  ]) {
+    t.emit('operation.progress', {'operation_id': id, 'step': st});
+  }
+}
+
+/// The admin keys of a cluster whose main administrator is this device:
+/// another administrator and a revoked one.
+Future<void> _admins(WidgetTester tester) async {
+  await _pump(tester, {
+    ..._admin(),
+    'admin.list': (_) => {
+      'admins': [
+        {'id': '088fac5a9ab987f7', 'root': true, 'revoked': false, 'self': true},
+        {'id': '5c0ffee15bad1dea', 'root': false, 'revoked': false, 'self': false},
+        {'id': '0ddba11cafe0babe', 'root': false, 'revoked': true, 'self': false},
+      ],
+    },
+  });
+  await tester.tap(find.text('Настройки'));
+  await tester.pumpAndSettle();
+  await tester.ensureVisible(find.byKey(const Key('settings.admins')));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(const Key('settings.admins')));
+  await tester.pumpAndSettle();
+}
 
 /// Opens the add-server wizard and starts a setup; the operation's ID.
 Future<(FakeTransport, String)> _addServer(WidgetTester tester) async {

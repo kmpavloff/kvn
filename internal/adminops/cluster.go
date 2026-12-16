@@ -27,6 +27,17 @@ type ClusterInfo struct {
 	Servers  int    `json:"servers"`
 	Clients  int    `json:"clients"`
 	Devices  int    `json:"devices"`
+	// Recovery is set in a home made by a root recovery: it can take more
+	// servers of the old cluster (Recover again).
+	Recovery *RecoveryInfo `json:"recovery,omitempty"`
+}
+
+// RecoveryInfo is what is left of a root recovery, from the local state.
+type RecoveryInfo struct {
+	OldClusterID string `json:"old_cluster_id"`
+	// Unrecovered names the nodes of the records this home cannot log in
+	// to: not moved to the new root yet (or lost, until they are removed).
+	Unrecovered []string `json:"unrecovered"`
 }
 
 // CreateCluster creates the admin key, the cluster SSH key and the
@@ -77,8 +88,18 @@ func (a *Admin) clusterInfo() (*ClusterInfo, error) {
 	if v.ClusterName != "" {
 		name = v.ClusterName
 	}
-	return &ClusterInfo{Initialized: true, Name: name, ID: cfg.ClusterID, AdminKey: me, Root: me == cfg.ClusterID,
-		Servers: len(servers), Clients: len(v.Clients), Devices: len(v.Devices)}, nil
+	info := &ClusterInfo{Initialized: true, Name: name, ID: cfg.ClusterID, AdminKey: me, Root: me == cfg.ClusterID,
+		Servers: len(servers), Clients: len(v.Clients), Devices: len(v.Devices)}
+	var st struct {
+		OldClusterID string `json:"old_cluster_id"`
+	}
+	if a.Home.RecoveryState(&st) == nil && st.OldClusterID != "" {
+		info.Recovery = &RecoveryInfo{OldClusterID: st.OldClusterID, Unrecovered: []string{}}
+		for _, id := range unmanagedNodes(v, servers) {
+			info.Recovery.Unrecovered = append(info.Recovery.Unrecovered, v.Nodes[id].Name)
+		}
+	}
+	return info, nil
 }
 
 // LoginRequest is how to log in to a server over SSH for the first time.

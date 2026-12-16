@@ -2,14 +2,17 @@ package kvncore
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"strings"
 	"testing"
 	"time"
 
 	"kvn/core/internal/fakenode"
+	"kvn/internal/admin"
 	"kvn/internal/model"
 	"kvn/internal/provision"
+	"kvn/internal/state"
 )
 
 // The admin's server operations through the core (docs/M3.md 7.2-7.5):
@@ -112,4 +115,68 @@ func TestServerOps(t *testing.T) {
 	}
 	// Recovery into a home with a cluster and no earlier recovery.
 	a.fails("cluster.recover", map[string]any{"hosts": []map[string]any{{"host": "a"}, {"host": "b"}}}, "already_initialized")
+}
+
+// cluster.state tells whether the home came from a root recovery and
+// names the nodes of the records it cannot log in to (docs/M3.md 7.8:
+// the servers still to recover), from the local state only.
+func TestClusterStateRecovery(t *testing.T) {
+	node := fakenode.New(t)
+	a := openCore(t, t.TempDir(), newKey(), node, agentDir(t))
+	a.must("cluster.create", map[string]any{"name": "fam"}, nil)
+	if _, end := a.runOp("server.add", map[string]any{"host": "vps.example", "name": "vps1"}, 30*time.Second); end.Type != "operation.done" {
+		t.Fatalf("server.add: %s", end.Raw)
+	}
+	type recovery struct {
+		OldClusterID string   `json:"old_cluster_id"`
+		Unrecovered  []string `json:"unrecovered"`
+	}
+	var ci struct {
+		Servers  int       `json:"servers"`
+		Recovery *recovery `json:"recovery"`
+	}
+	a.must("cluster.state", nil, &ci)
+	if ci.Servers != 1 || ci.Recovery != nil {
+		t.Fatalf("cluster.state of a created cluster: %+v", ci)
+	}
+
+	// A recovered home: recovery.json, and a node of the old cluster that
+	// the recovery carried over but this home does not log in to.
+	home := a.admin.Home
+	if err := home.SaveRecoveryState(map[string]any{"old_cluster_id": "0123456789abcdef"}); err != nil {
+		t.Fatal(err)
+	}
+	priv, err := home.AdminKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := home.Replica()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, _, _ := ed25519.GenerateKey(nil)
+	lost := string(state.KeyIDOf(pub))
+	if _, err := admin.Sign(rep, priv, model.KindNode, lost, model.Node{Name: "vps3", Address: "198.51.100.7", NodeKey: pub, Status: model.NodeActive}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := home.SaveReplica(rep); err != nil {
+		t.Fatal(err)
+	}
+	ci.Recovery = nil
+	a.must("cluster.state", nil, &ci)
+	if ci.Recovery == nil || ci.Recovery.OldClusterID != "0123456789abcdef" || len(ci.Recovery.Unrecovered) != 1 || ci.Recovery.Unrecovered[0] != "vps3" {
+		t.Fatalf("cluster.state of a recovered home: %+v", ci.Recovery)
+	}
+	// Removing the lost node finishes it: nothing left to recover.
+	if _, err := admin.Sign(rep, priv, model.KindNode, lost, model.NodeTombstone{Name: "vps3", NodeKey: pub}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := home.SaveReplica(rep); err != nil {
+		t.Fatal(err)
+	}
+	ci.Recovery = nil
+	a.must("cluster.state", nil, &ci)
+	if ci.Recovery == nil || ci.Recovery.Unrecovered == nil || len(ci.Recovery.Unrecovered) != 0 {
+		t.Fatalf("cluster.state after removing the lost node: %+v", ci.Recovery)
+	}
 }

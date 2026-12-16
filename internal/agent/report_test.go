@@ -428,6 +428,9 @@ func TestPeerMixedVersions(t *testing.T) {
 	waitFor(t, 3*time.Second, "reports between the new agents", func() bool {
 		return n1.a.Usage().Total("d-1", period).Down >= 1000
 	})
+	waitFor(t, 3*time.Second, "the old agent counted its own traffic", func() bool {
+		return old.a.Usage().Total("d-1", period).Down == 5000
+	})
 	never(t, 500*time.Millisecond, "counters reached the old agent or came from it", func() bool {
 		return old.a.Usage().Total("d-1", period).Down != 5000 || n1.a.Usage().Total("d-1", period).Down > 1000
 	})

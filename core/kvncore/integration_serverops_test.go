@@ -431,6 +431,17 @@ func TestIntegrationCoreServerOps(t *testing.T) {
 		recovered.ClusterID == oldState.ClusterID {
 		t.Fatalf("recovery result: %s", o.Result)
 	}
+	// cluster.state names the server still to recover (docs/CORE-API.md).
+	var rs struct {
+		Recovery *struct {
+			OldClusterID string   `json:"old_cluster_id"`
+			Unrecovered  []string `json:"unrecovered"`
+		} `json:"recovery"`
+	}
+	a2.must("cluster.state", nil, &rs)
+	if rs.Recovery == nil || rs.Recovery.OldClusterID != oldState.ClusterID || len(rs.Recovery.Unrecovered) != 1 || rs.Recovery.Unrecovered[0] != "vps4" {
+		t.Fatalf("cluster.state after the recovery: %+v", rs.Recovery)
+	}
 	itEventually(t, 2*time.Minute, "the recovered servers exchange again", func() bool {
 		return inSyncWith(vps[0], "vps2") && inSyncWith(vps[1], "vps1")
 	})
@@ -465,6 +476,11 @@ func TestIntegrationCoreServerOps(t *testing.T) {
 		t.Fatalf("later recovery of vps4: %s", end.Raw)
 	}
 	itEventually(t, 2*time.Minute, "the three servers in sync on the new root", allInSync(2, live...))
+	rs.Recovery = nil
+	a2.must("cluster.state", nil, &rs)
+	if rs.Recovery == nil || len(rs.Recovery.Unrecovered) != 0 {
+		t.Fatalf("cluster.state after vps4 joined: %+v", rs.Recovery)
+	}
 
 	// 5. vps2 removed as compromised: first some traffic through it.
 	b.must("vpn.select", map[string]any{"server": sid("vps2")}, nil)

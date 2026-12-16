@@ -8,7 +8,7 @@ import '../state/app_controller.dart';
 import 'common.dart';
 import 'format.dart';
 import 'messages.dart';
-import 'ssh_key.dart';
+import 'ssh_login.dart';
 import 'theme.dart';
 
 enum _Phase { form, running, done, failed }
@@ -32,27 +32,13 @@ class AddServerScreen extends StatefulWidget {
 
 class _AddServerScreenState extends State<AddServerScreen> {
   final _form = GlobalKey<FormState>();
-  final _host = TextEditingController();
-  final _port = TextEditingController(text: '22');
-  final _user = TextEditingController(text: 'root');
-  final _password = TextEditingController();
-  final _key = TextEditingController();
-  final _passphrase = TextEditingController();
+  final _login = SshLogin();
   final _name = TextEditingController();
   final _address = TextEditingController();
   final _vlessPort = TextEditingController(text: '443');
   final _sni = TextEditingController();
   final _hostKey = TextEditingController();
-  bool _useKey = false;
   bool _skipUpgrade = false;
-  bool _showPassword = false;
-  bool _showPassphrase = false;
-
-  /// The core asked for a passphrase the form did not see the key needs.
-  bool _askPassphrase = false;
-
-  /// Why the core refused the passphrase (missing or wrong).
-  String? _passphraseError;
 
   _Phase _phase = _Phase.form;
   Operation? _op;
@@ -71,28 +57,20 @@ class _AddServerScreenState extends State<AddServerScreen> {
   void dispose() {
     _sub?.cancel();
     _scroll.dispose();
-    for (final c in [_host, _port, _user, _password, _key, _passphrase, _name, _address, _vlessPort, _sni, _hostKey]) {
+    _login.dispose();
+    for (final c in [_name, _address, _vlessPort, _sni, _hostKey]) {
       c.dispose();
     }
     super.dispose();
   }
 
-  bool get _keyEncrypted => sshKeyEncrypted(_key.text);
-
-  bool get _passphraseShown => _useKey && (_askPassphrase || _keyEncrypted);
-
   Future<void> _start() async {
     if (!_form.currentState!.validate()) return;
     final app = AppScope.read(context);
     final l = context.l;
-    final key = _useKey ? _key.text.trim() : '';
+    final key = _login.useKey ? _login.key.text.trim() : '';
     final req = <String, Object?>{
-      'host': _host.text.trim(),
-      'port': int.tryParse(_port.text.trim()) ?? 22,
-      'user': _user.text.trim().isEmpty ? 'root' : _user.text.trim(),
-      if (!_useKey && _password.text.isNotEmpty) 'password': _password.text,
-      if (key.isNotEmpty) 'identity_pem': '$key\n',
-      if (key.isNotEmpty && _passphraseShown && _passphrase.text.isNotEmpty) 'identity_passphrase': _passphrase.text,
+      ..._login.request(),
       if (_hostKey.text.trim().isNotEmpty) 'host_key': _hostKey.text.trim(),
       if (_name.text.trim().isNotEmpty) 'name': _name.text.trim(),
       if (_address.text.trim().isNotEmpty) 'address': _address.text.trim(),
@@ -101,11 +79,9 @@ class _AddServerScreenState extends State<AddServerScreen> {
       'skip_upgrade': _skipUpgrade,
     };
     // The secrets are in the request now; the form forgets them.
-    _password.clear();
-    _key.clear();
-    _passphrase.clear();
+    _login.clearSecrets();
     setState(() {
-      _passphraseError = null;
+      _login.passphraseError = null;
       _phase = _Phase.running;
       _steps.clear();
       _extraSteps.clear();
@@ -144,9 +120,9 @@ class _AddServerScreenState extends State<AddServerScreen> {
           // Refused before anything reached the server: back to the form
           // with the key, to type the passphrase again.
           _phase = _Phase.form;
-          _key.text = key;
-          _askPassphrase = true;
-          _passphraseError = errorText(l, e);
+          _login.key.text = key;
+          _login.askPassphrase = true;
+          _login.passphraseError = errorText(l, e);
         } else {
           _phase = _Phase.failed;
           _error = e;
@@ -237,7 +213,6 @@ class _AddServerScreenState extends State<AddServerScreen> {
   Widget _formView(BuildContext context) {
     final l = context.l;
     final theme = Theme.of(context);
-    String? required(String? v) => (v == null || v.trim().isEmpty) ? l.fieldRequired : null;
     String? port(String? v) {
       final n = int.tryParse((v ?? '').trim());
       return n == null || n < 1 || n > 65535 ? l.fieldPort : null;
@@ -250,131 +225,7 @@ class _AddServerScreenState extends State<AddServerScreen> {
         children: [
           Text(l.serverAddIntro, style: theme.textTheme.bodyLarge),
           const SizedBox(height: 24),
-          TextFormField(
-            key: const Key('server.host'),
-            controller: _host,
-            autocorrect: false,
-            enableSuggestions: false,
-            keyboardType: TextInputType.url,
-            decoration: InputDecoration(labelText: l.serverHost, hintText: '203.0.113.5'),
-            validator: required,
-          ),
-          const SizedBox(height: 16),
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(
-                flex: 2,
-                child: TextFormField(
-                  key: const Key('server.user'),
-                  controller: _user,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  decoration: InputDecoration(labelText: l.serverUser, helperText: l.serverUserHelp),
-                ),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: TextFormField(
-                  key: const Key('server.port'),
-                  controller: _port,
-                  keyboardType: TextInputType.number,
-                  inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                  decoration: InputDecoration(labelText: l.serverSshPort),
-                  validator: port,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          SegmentedButton<bool>(
-            segments: [
-              ButtonSegment(value: false, label: Text(l.serverAuthPassword), icon: const Icon(Icons.password)),
-              ButtonSegment(value: true, label: Text(l.serverAuthKey), icon: const Icon(Icons.key)),
-            ],
-            selected: {_useKey},
-            onSelectionChanged: (s) => setState(() => _useKey = s.first),
-          ),
-          const SizedBox(height: 16),
-          if (!_useKey)
-            TextFormField(
-              key: const Key('server.password'),
-              controller: _password,
-              obscureText: !_showPassword,
-              autocorrect: false,
-              enableSuggestions: false,
-              enableIMEPersonalizedLearning: false,
-              autofillHints: const <String>[],
-              decoration: InputDecoration(
-                labelText: l.serverPassword,
-                helperText: l.serverPasswordHelp,
-                helperMaxLines: 3,
-                suffixIcon: IconButton(
-                  tooltip: _showPassword ? l.hidePassword : l.showPassword,
-                  icon: Icon(_showPassword ? Icons.visibility_off : Icons.visibility),
-                  onPressed: () => setState(() => _showPassword = !_showPassword),
-                ),
-              ),
-            )
-          else ...[
-            TextFormField(
-              key: const Key('server.key'),
-              controller: _key,
-              minLines: 3,
-              maxLines: 6,
-              autocorrect: false,
-              enableSuggestions: false,
-              enableIMEPersonalizedLearning: false,
-              style: theme.textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
-              decoration: InputDecoration(
-                labelText: l.serverKey,
-                helperText: l.serverKeyHelp,
-                helperMaxLines: 3,
-                hintText: '-----BEGIN OPENSSH PRIVATE KEY-----',
-              ),
-              // Shows or hides the passphrase field.
-              onChanged: (_) => setState(() {}),
-            ),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                onPressed: () async {
-                  final picked = await AppScope.read(context).platform.pickFile();
-                  if (mounted && picked?.kind == 'text' && picked!.text != null) {
-                    setState(() => _key.text = picked.text!.trim());
-                  }
-                },
-                icon: const Icon(Icons.file_open_outlined),
-                label: Text(l.serverKeyFromFile),
-              ),
-            ),
-            if (_passphraseShown)
-              TextFormField(
-                key: const Key('server.passphrase'),
-                controller: _passphrase,
-                obscureText: !_showPassphrase,
-                autocorrect: false,
-                enableSuggestions: false,
-                enableIMEPersonalizedLearning: false,
-                autofillHints: const <String>[],
-                decoration: InputDecoration(
-                  labelText: l.serverKeyPassphrase,
-                  helperText: l.serverKeyPassphraseHelp,
-                  helperMaxLines: 3,
-                  errorText: _passphraseError,
-                  errorMaxLines: 3,
-                  suffixIcon: IconButton(
-                    tooltip: _showPassphrase ? l.hidePassphrase : l.showPassphrase,
-                    icon: Icon(_showPassphrase ? Icons.visibility_off : Icons.visibility),
-                    onPressed: () => setState(() => _showPassphrase = !_showPassphrase),
-                  ),
-                ),
-                validator: (v) => _keyEncrypted && (v == null || v.isEmpty) ? l.fieldRequired : null,
-                onChanged: (_) {
-                  if (_passphraseError != null) setState(() => _passphraseError = null);
-                },
-              ),
-          ],
+          SshLoginFields(login: _login),
           const SizedBox(height: 8),
           Theme(
             data: theme.copyWith(dividerColor: Colors.transparent),

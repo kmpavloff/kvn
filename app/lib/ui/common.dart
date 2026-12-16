@@ -360,11 +360,13 @@ class SectionTitle extends StatelessWidget {
   );
 }
 
-/// An error inside a form or flow.
+/// An error inside a form or flow; [text] replaces the general sentence
+/// for the error's code where the screen can say more.
 class InlineError extends StatelessWidget {
-  const InlineError({super.key, required this.error});
+  const InlineError({super.key, required this.error, this.text});
 
   final Object error;
+  final String? text;
 
   @override
   Widget build(BuildContext context) {
@@ -382,7 +384,7 @@ class InlineError extends StatelessWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(errorText(context.l, error), style: TextStyle(color: scheme.onErrorContainer)),
+                  Text(text ?? errorText(context.l, error), style: TextStyle(color: scheme.onErrorContainer)),
                   ErrorDetails(error: error),
                 ],
               ),

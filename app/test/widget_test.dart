@@ -479,6 +479,8 @@ void main() {
     transport = t;
     await tester.tap(find.text('Settings'));
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('I have an invite'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('I have an invite'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byKey(const Key('invite.link')), testInvite);
