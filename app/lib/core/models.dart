@@ -85,6 +85,9 @@ class ServerHealth {
       diskUsed = _int((j['health'] as Map?)?['disk_used']),
       diskTotal = _int((j['health'] as Map?)?['disk_total']),
       uptimeSec = _int((j['health'] as Map?)?['uptime_sec']),
+      viaName = _str(((j['health'] as Map?)?['via'] as Map?)?['name']),
+      viaAgeSec = _int(((j['health'] as Map?)?['via'] as Map?)?['age_sec']),
+      hasVia = (j['health'] as Map?)?['via'] is Map,
       hasHealth = j['health'] is Map;
 
   final String name;
@@ -103,6 +106,12 @@ class ServerHealth {
   final int diskUsed;
   final int diskTotal;
   final int uptimeSec;
+
+  /// The server was not reached: the health is from its latest report held
+  /// by the neighbour [viaName], made [viaAgeSec] seconds ago.
+  final bool hasVia;
+  final String viaName;
+  final int viaAgeSec;
 
   static List<ServerHealth> listFrom(Map<String, dynamic> r) => _list(r['servers']).map(ServerHealth.fromJson).toList();
 }

@@ -246,6 +246,13 @@ class _ServerDetailScreenState extends State<ServerDetailScreen> with Loading<Se
                 ),
               ],
             ),
+            if (h.hasVia) ...[
+              const SizedBox(height: 4),
+              Text(
+                l.serverVia(h.viaName, formatAge(l, h.viaAgeSec)),
+                style: theme.textTheme.bodySmall?.copyWith(color: fg),
+              ),
+            ],
             if (h.hasHealth) ...[
               const SizedBox(height: 8),
               DefaultTextStyle.merge(

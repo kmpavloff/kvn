@@ -1,5 +1,6 @@
 // Package store persists a node's state in SQLite: the replica's records,
-// the traffic counters, the xray stats baselines and local secrets.
+// the traffic counters, the xray stats baselines, the latest node reports
+// and local secrets.
 package store
 
 import (
@@ -47,7 +48,7 @@ CREATE TABLE IF NOT EXISTS baselines (
 
 // schemaVersion is stored in PRAGMA user_version. Version 0 is the M1
 // schema above; each migration below brings the database one version up.
-const schemaVersion = 2
+const schemaVersion = 3
 
 var migrations = []string{
 	// 0 -> 1 (M2): devices enrolled through an invite. A node's
@@ -66,6 +67,15 @@ var migrations = []string{
 		device_key  BLOB NOT NULL,
 		replaced_at INTEGER NOT NULL,
 		PRIMARY KEY (device_id, device_key)
+	);`,
+	// 2 -> 3 (M3.2): the latest signed report of every node, this node's
+	// own included (docs/M3.md, 4.2); the counters they carry go to usage.
+	// M3.3 adds enrollment observations as the next version.
+	`CREATE TABLE IF NOT EXISTS node_reports (
+		node_id TEXT PRIMARY KEY,
+		seq     INTEGER NOT NULL,
+		payload BLOB NOT NULL,
+		sig     BLOB NOT NULL
 	);`,
 }
 
@@ -290,6 +300,50 @@ func (s *Store) SavePoll(usage map[state.UsageKey]state.Usage, baselines map[str
 	for k, v := range meta {
 		if _, err := tx.Exec(`INSERT INTO meta (key, value) VALUES (?, ?)
 			ON CONFLICT (key) DO UPDATE SET value = excluded.value`, k, v); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// LoadReports returns every stored node report. The caller re-verifies
+// them before passing them on.
+func (s *Store) LoadReports() ([]state.NodeReport, error) {
+	rows, err := s.db.Query(`SELECT node_id, seq, payload, sig FROM node_reports ORDER BY node_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []state.NodeReport
+	for rows.Next() {
+		var r state.NodeReport
+		if err := rows.Scan(&r.NodeID, &r.Seq, &r.Payload, &r.Sig); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SaveReports stores node reports (each replacing its node's stored one)
+// and updated counters, in one transaction.
+func (s *Store) SaveReports(reports []state.NodeReport, usage map[state.UsageKey]state.Usage) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, r := range reports {
+		if _, err := tx.Exec(`INSERT INTO node_reports (node_id, seq, payload, sig) VALUES (?, ?, ?, ?)
+			ON CONFLICT (node_id) DO UPDATE SET seq = excluded.seq, payload = excluded.payload, sig = excluded.sig`,
+			r.NodeID, r.Seq, r.Payload, r.Sig); err != nil {
+			return err
+		}
+	}
+	for k, u := range usage {
+		if _, err := tx.Exec(`INSERT INTO usage (node, device, period, up, down) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT (node, device, period) DO UPDATE SET up = excluded.up, down = excluded.down`,
+			k.Node, k.Device, k.Period, int64(u.Up), int64(u.Down)); err != nil {
 			return err
 		}
 	}

@@ -37,6 +37,8 @@ type memNet struct {
 	agents map[string]*Agent
 	down   map[[2]string]bool // from, to
 	delay  time.Duration
+	// inspect, if set, sees every call that got an answer.
+	inspect func(from, to, path string, req, resp []byte)
 }
 
 func newMemNet() *memNet { return &memNet{agents: map[string]*Agent{}, down: map[[2]string]bool{}} }
@@ -93,6 +95,12 @@ func (n *memNet) transport(from string) http.RoundTripper {
 		// answer is lost (the neighbour did the work).
 		if n.isDown(to, from) {
 			return nil, errors.New("connection reset")
+		}
+		n.mu.Lock()
+		inspect := n.inspect
+		n.mu.Unlock()
+		if inspect != nil {
+			inspect(from, to, req.URL.Path, body, rec.Body.Bytes())
 		}
 		return rec.Result(), nil
 	})

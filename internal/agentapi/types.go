@@ -65,7 +65,60 @@ type Health struct {
 	// Peers is the node's exchange with each neighbour (absent from older
 	// agents and while the cluster has no peering record).
 	Peers []PeerStatus `json:"peers,omitempty"`
+	// Via is set by the admin, never by an agent: the server could not be
+	// reached and this is its latest report, held by a reachable neighbour
+	// (docs/M3.md, 7.4).
+	Via *Via `json:"via,omitempty"`
 	Info
+}
+
+// Via says where the health of a server the admin cannot reach comes from:
+// the node report held by the reachable neighbour NodeID.
+type Via struct {
+	NodeID string `json:"node_id"`
+	Name   string `json:"name"`
+	// ReportTime is when the server made the report (its clock); AgeSec
+	// how long before the admin read it.
+	ReportTime time.Time `json:"report_time"`
+	AgeSec     int64     `json:"age_sec"`
+}
+
+// ReportPayload is the content of a node report (state.NodeReport,
+// docs/M3.md 4.2): the node's own counters for the current and the
+// previous month, its health, versions and features, and its exchange with
+// its neighbours. Decoded leniently: later versions may add fields.
+type ReportPayload struct {
+	// Time is the node's clock when it made the report.
+	Time         time.Time           `json:"time"`
+	Usage        []state.ReportUsage `json:"usage"`
+	Health       ReportHealth        `json:"health"`
+	AgentVersion string              `json:"agent_version"`
+	XrayVersion  string              `json:"xray_version"`
+	Features     []string            `json:"features,omitempty"`
+	Peers        []PeerStatus        `json:"peers,omitempty"`
+}
+
+// ReportHealth is the health part of a node report (the fields of Health
+// a node measures itself).
+type ReportHealth struct {
+	CPUPercent  float64   `json:"cpu_percent"`
+	MemTotal    uint64    `json:"mem_total"`
+	MemUsed     uint64    `json:"mem_used"`
+	DiskTotal   uint64    `json:"disk_total"`
+	DiskUsed    uint64    `json:"disk_used"`
+	UptimeSec   uint64    `json:"uptime_sec"`
+	Load1       float64   `json:"load1"`
+	XrayRunning bool      `json:"xray_running"`
+	XrayUsers   int       `json:"xray_users"`
+	LastPoll    time.Time `json:"last_poll,omitzero"`
+	LastError   string    `json:"last_error,omitempty"`
+}
+
+// ReportsResponse lists the node reports an agent holds and passes on (of
+// its own node and of every live node of its replica), unverified: the
+// reader checks each with the node key from the node's record.
+type ReportsResponse struct {
+	Reports []state.NodeReport `json:"reports"`
 }
 
 // PeerStatus is a node's view of its exchange with one neighbour: rounds

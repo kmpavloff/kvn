@@ -189,6 +189,24 @@ func TestMigrateFromM1Schema(t *testing.T) {
 	if err != nil || len(got) != 1 || !reflect.DeepEqual(got[0], next) || len(rk["d-1"]) != 1 || string(rk["d-1"][0]) != "k" {
 		t.Fatalf("after replace: %+v %q %v", got, rk, err)
 	}
+	// Node reports (schema 3): one per node, replaced, stored with the
+	// counters they brought in one transaction.
+	r1 := state.NodeReport{NodeID: "0123456789abcdef", Seq: 5, Payload: []byte(`{}`), Sig: []byte("s1")}
+	r2 := state.NodeReport{NodeID: "0123456789abcdef", Seq: 6, Payload: []byte(`{"a":1}`), Sig: []byte("s2")}
+	k := state.UsageKey{Node: "0123456789abcdef", Device: "d-1", Period: "2026-12"}
+	if err := s.SaveReports([]state.NodeReport{r1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveReports([]state.NodeReport{r2}, map[state.UsageKey]state.Usage{k: {Up: 3, Down: 4}}); err != nil {
+		t.Fatal(err)
+	}
+	reps, err := s.LoadReports()
+	if err != nil || len(reps) != 1 || !reflect.DeepEqual(reps[0], r2) {
+		t.Fatalf("reports: %+v %v", reps, err)
+	}
+	if u, _ := s.LoadUsage(); u[k] != (state.Usage{Up: 3, Down: 4}) {
+		t.Fatalf("usage from a report: %v", u)
+	}
 	// A database from a newer agent is refused, not silently used.
 	if _, err := s.db.Exec(`PRAGMA user_version = 99`); err != nil {
 		t.Fatal(err)

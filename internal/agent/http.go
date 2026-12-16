@@ -72,6 +72,13 @@ func (a *Agent) Handler() http.Handler {
 		})
 		writeJSON(w, resp)
 	})
+	mux.HandleFunc("GET /v1/reports", func(w http.ResponseWriter, r *http.Request) {
+		resp := agentapi.ReportsResponse{Reports: a.reports.Missing(nil, a.exchangeable)}
+		if resp.Reports == nil {
+			resp.Reports = []state.NodeReport{}
+		}
+		writeJSON(w, resp)
+	})
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, a.Status())
 	})

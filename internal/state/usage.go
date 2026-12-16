@@ -34,14 +34,15 @@ func (s *UsageSet) Add(k UsageKey, up, down uint64) {
 	s.m[k] = u
 }
 
-// Merge folds in a counter value received from a peer.
-func (s *UsageSet) Merge(k UsageKey, u Usage) {
+// Merge folds in a counter value received from a peer. It returns the
+// merged value and whether it changed.
+func (s *UsageSet) Merge(k UsageKey, u Usage) (Usage, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cur := s.m[k]
-	cur.Up = max(cur.Up, u.Up)
-	cur.Down = max(cur.Down, u.Down)
+	old, ok := s.m[k]
+	cur := Usage{Up: max(old.Up, u.Up), Down: max(old.Down, u.Down)}
 	s.m[k] = cur
+	return cur, !ok || cur != old
 }
 
 // Total sums a device's usage across all nodes for a period.

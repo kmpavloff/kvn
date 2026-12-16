@@ -326,7 +326,7 @@ interface EventListener { OnEvent(eventJSON string) }
 
 ### `server.status`
 
-`{"name": "vps1"}` (`name` необязательно — все) → `{"servers": [{"name": "vps1", "problem": "", "error": "", "health": {...}}]}`. `problem` — пусто, `unreachable` или `agent_error` (с `error`). `health`: `node_id`, `agent_version`, `xray_version`, `xray_running`, `xray_users`, `cpu_percent`, `load1`, `mem_used`, `mem_total`, `disk_used`, `disk_total`, `uptime_sec`, `last_poll`, `last_error`, `cluster_id`, `features` (например, `["reenroll", "peers"]`) и `peers` — обмен записями этого сервера с каждым соседом (`docs/M3.md`, п. 3.6): `[{"node_id", "name", "last_sync", "in_sync", "error"}]`; `last_sync` — конец последнего удачного раунда (RFC 3339, нет поля — не было с запуска агента), `in_sync` — последний раунд удался и записи у обоих совпали, `error` — почему не удался последний раунд (`unreachable: ...`, `wrong_cluster: ...` — сосед на другом корневом ключе, `unauthorized: ...` — например, расходятся часы). `peers` нет у агентов M2 и пока у кластера нет записи `peering`. Подключается к серверам (до 30 с на сервер).
+`{"name": "vps1"}` (`name` необязательно — все) → `{"servers": [{"name": "vps1", "problem": "", "error": "", "health": {...}}]}`. `problem` — пусто, `unreachable` или `agent_error` (с `error`). `health`: `node_id`, `agent_version`, `xray_version`, `xray_running`, `xray_users`, `cpu_percent`, `load1`, `mem_used`, `mem_total`, `disk_used`, `disk_total`, `uptime_sec`, `last_poll`, `last_error`, `cluster_id`, `features` (например, `["reenroll", "peers"]`) и `peers` — обмен записями этого сервера с каждым соседом (`docs/M3.md`, п. 3.6): `[{"node_id", "name", "last_sync", "in_sync", "error"}]`; `last_sync` — конец последнего удачного раунда (RFC 3339, нет поля — не было с запуска агента), `in_sync` — последний раунд удался и записи у обоих совпали, `error` — почему не удался последний раунд (`unreachable: ...`, `wrong_cluster: ...` — сосед на другом корневом ключе, `unauthorized: ...` — например, расходятся часы). `peers` нет у агентов M2 и пока у кластера нет записи `peering`. Если сервер прочитать не удалось (`problem` не пусто), `health` берётся из его последнего отчёта (`docs/M3.md`, п. 4.2 и 7.4), который хранит доступный сосед; тогда в `health` есть `via`: `{"node_id", "name", "report_time", "age_sec"}` — сосед, у которого взят отчёт, время отчёта по часам сервера (RFC 3339) и его возраст в секундах. Поля такого `health` — те же, `peers` — на момент отчёта, `cluster_id` — из записей админа. Отчёт проверяется подписью узла по записи `node` у админа; нет отчёта (соседи до M3.2 или недоступны) — `health` нет, как раньше. Подключается к серверам (до 30 с на сервер); если запрошен один сервер и он недоступен — и к остальным, за его отчётом.
 
 ### `server.remove`
 
@@ -344,7 +344,7 @@ interface EventListener { OnEvent(eventJSON string) }
 
 ### `client.list`
 
-`{}` → `{"clients": [{"id", "name", "status", "devices", "max_devices", "quota_bytes", "expires_at", "policy_missing", "used_bytes", "period"}]}`. `used_bytes` — трафик всех устройств за `period` (`YYYY-MM`) по доступным серверам.
+`{}` → `{"clients": [{"id", "name", "status", "devices", "max_devices", "quota_bytes", "expires_at", "policy_missing", "used_bytes", "period"}]}`. `used_bytes` — трафик всех устройств за `period` (`YYYY-MM`) на всех узлах, по счётчикам доступных серверов (с агентами M3.2 у каждого — счётчики всех узлов).
 
 ### `client.pause`
 
@@ -391,7 +391,7 @@ interface EventListener { OnEvent(eventJSON string) }
 
 ### `usage.list`
 
-`{"period": "2026-12"}` (по умолчанию текущий месяц UTC) → `{"period": "2026-12", "rows": [{"period", "client_id", "client_name", "device_id", "device_name", "node", "up", "down"}]}`. По строке на устройство и узел; сортировка — клиент, устройство, узел. Ошибки: `server_unreachable` (ни один сервер не ответил), `bad_request`.
+`{"period": "2026-12"}` (по умолчанию текущий месяц UTC) → `{"period": "2026-12", "rows": [{"period", "client_id", "client_name", "device_id", "device_name", "node", "up", "down"}]}`. По строке на устройство и узел; сортировка — клиент, устройство, узел. С агентами M3.2 и новее каждый сервер хранит счётчики всех узлов (из их отчётов, `docs/M3.md`, п. 4.2), так что строки всех узлов есть, даже если доступен один сервер; со всех доступных сливается по максимуму. Ошибки: `server_unreachable` (ни один сервер не ответил), `bad_request`.
 
 ### Ключи админов
 

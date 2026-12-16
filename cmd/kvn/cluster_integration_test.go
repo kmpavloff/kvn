@@ -10,7 +10,11 @@
 //     node 1 and cuts a download open through node 2;
 //   - a node cut off from the others (the admin still reaching node 1)
 //     misses the change, the status shows it, and gets it within 40 s
-//     after the partition ends.
+//     after the partition ends;
+//   - node reports (M3.2): with a 10 MB quota, ~6 MB through node 1 and
+//     ~6 MB through node 2 close access on both within 40 s; "kvn usage"
+//     is the same from either node alone; a node the admin cannot reach is
+//     shown in "kvn server status" from its report held by a neighbour.
 //
 // The nodes' records name 127.0.0.1 and the published VLESS port (as for
 // the admin and the clients on this machine), so in each container the
@@ -395,6 +399,149 @@ func TestIntegrationCluster(t *testing.T) {
 		out, _ := sh(t, "", "docker", "exec", v.container, "sh", "-c", "journalctl -u kvn-agent --no-pager | grep -i neighbour | tail -n 8")
 		t.Logf("%s agent log (neighbours):\n%s", v.container, indent(out))
 	}
+
+	clusterQuota(t, nodes, cli, mustCLI, xrayClient)
+}
+
+// nodeUsage is the node's counter set (GET /v1/usage inside the
+// container), as "node/device/period" -> up+down.
+func nodeUsage(t *testing.T, v *vps) map[string]uint64 {
+	t.Helper()
+	var resp agentapi.UsageResponse
+	if err := agentCall(t, v, "GET", "/v1/usage", "", &resp); err != nil {
+		t.Logf("%s: %v", v.container, err)
+		return nil
+	}
+	out := map[string]uint64{}
+	for _, e := range resp.Entries {
+		out[e.Node+"/"+e.Device+"/"+e.Period] = e.Up + e.Down
+	}
+	return out
+}
+
+// clusterQuota: step 4 of TestIntegrationCluster (node reports).
+func clusterQuota(t *testing.T, nodes []*vps, cli func(string, ...string) (string, string, int), mustCLI func(string, ...string) string, xrayClient string) {
+	const chunk = "https://speed.cloudflare.com/__down?bytes=6000000"
+	mustCLI("", "client", "add", "dora", "--quota", "10MB")
+	links := map[int]*vless.Link{}
+	for _, line := range strings.Split(strings.TrimSpace(mustCLI("", "device", "add", "dora", "--name", "phone")), "\n") {
+		if l, err := vless.Parse(strings.TrimSpace(line)); err == nil {
+			links[l.Port] = l
+		}
+	}
+	if links[nodes[0].vlessPort] == nil || links[nodes[1].vlessPort] == nil {
+		t.Fatal("no static links for vps1 and vps2")
+	}
+	s1, log1 := startXrayClient(t, xrayClient, links[nodes[0].vlessPort])
+	s2, log2 := startXrayClient(t, xrayClient, links[nodes[1].vlessPort])
+	waitAccess(t, s1, true, 60*time.Second, "dora through vps1")
+	waitAccess(t, s2, true, 60*time.Second, "dora through vps2")
+	n1 := nodeHealth(t, nodes[0])
+	if n1 == nil {
+		t.Fatal("no health of vps1")
+	}
+	if n, err := proxiedGet(s1, chunk); err != nil {
+		t.Fatalf("download through vps1 (%d bytes): %v\n%s", n, err, log1())
+	}
+	// vps2 gets vps1's counter of the phone from vps1's report (a poll and
+	// a round at most).
+	var dev string
+	eventually(t, 30*time.Second, "vps1 counted the download", func() bool {
+		for _, r := range usageRows(t, mustCLI) {
+			if r.DeviceName == "phone" && r.Node == "vps1" && r.Up+r.Down >= 5_000_000 {
+				dev = r.DeviceID
+				return true
+			}
+		}
+		return false
+	})
+	key := n1.NodeID + "/" + dev + "/" + model.Period(time.Now())
+	eventually(t, 60*time.Second, "vps2 holds vps1's counter of the phone", func() bool {
+		return nodeUsage(t, nodes[1])[key] >= 5_000_000
+	})
+	n, err := proxiedGet(s2, chunk)
+	done := time.Now()
+	t.Logf("download through vps2: %d bytes (%v)", n, err)
+	d := eventually(t, 60*time.Second, "access of dora closed through both nodes", func() bool {
+		_, e1 := proxiedGet(s1, "https://www.google.com/generate_204")
+		_, e2 := proxiedGet(s2, "https://www.google.com/generate_204")
+		return e1 != nil && e2 != nil
+	})
+	if took := time.Since(done); took > 40*time.Second {
+		t.Fatalf("access closed %s after the traffic through vps2 (checked for %s)\n%s\n%s\n%s\n%s",
+			took.Round(time.Second), d.Round(time.Second), log1(), log2(), agentLog(t, nodes[0]), agentLog(t, nodes[1]))
+	}
+	t.Logf("quota of dora closed on both nodes %s after the traffic through vps2", time.Since(done).Round(100*time.Millisecond))
+
+	// Every node holds the same counters; then "kvn usage" from either node
+	// alone is the same and shows both nodes' rows.
+	eventually(t, 60*time.Second, "vps1 and vps2 hold the same counters", func() bool {
+		a, b := nodeUsage(t, nodes[0]), nodeUsage(t, nodes[1])
+		if len(a) == 0 || len(a) != len(b) {
+			return false
+		}
+		for k, v := range a {
+			if b[k] != v {
+				return false
+			}
+		}
+		return true
+	})
+	usageVia := func(only int) string {
+		for i, v := range nodes {
+			if i != only {
+				blockSSH(t, v)
+			}
+		}
+		defer func() {
+			for i, v := range nodes {
+				if i != only {
+					unblockSSH(t, v)
+				}
+			}
+		}()
+		return mustCLI("", "usage", "--json")
+	}
+	u1, u2 := usageVia(0), usageVia(1)
+	if u1 != u2 {
+		t.Fatalf("usage from vps1 alone:\n%s\nfrom vps2 alone:\n%s", u1, u2)
+	}
+	var rows []usageRow
+	if err := json.Unmarshal([]byte(u1), &rows); err != nil {
+		t.Fatal(err)
+	}
+	var total uint64
+	perNode := map[string]bool{}
+	for _, r := range rows {
+		if r.DeviceID == dev {
+			total += r.Up + r.Down
+			perNode[r.Node] = true
+		}
+	}
+	if !perNode["vps1"] || !perNode["vps2"] || total < 10_000_000 {
+		t.Fatalf("usage of the phone from one node: %d bytes on %v\n%s", total, perNode, u1)
+	}
+	t.Logf("usage of the phone, the same from either node alone: %d bytes on %v", total, perNode)
+
+	// The admin cannot reach vps1: its status comes from its report.
+	blockSSH(t, nodes[0])
+	out, _, code := cli("", "server", "status")
+	unblockSSH(t, nodes[0])
+	t.Logf("server status with vps1 unreachable (code %d):\n%s", code, indent(out))
+	if code == 0 || !strings.Contains(out, "vps1: unreachable") || !strings.Contains(out, "as of its report via vps") ||
+		!strings.Contains(out, "(node "+n1.NodeID+"):\n  agent ") {
+		t.Fatal("server status does not show vps1 from a neighbour's report")
+	}
+}
+
+func usageRows(t *testing.T, mustCLI func(string, ...string) string) []usageRow {
+	t.Helper()
+	var rows []usageRow
+	out := mustCLI("", "usage", "--json")
+	if err := json.Unmarshal([]byte(out), &rows); err != nil {
+		t.Fatalf("usage json: %v\n%s", err, out)
+	}
+	return rows
 }
 
 // agentLog is the tail of a node's agent journal (for failures).

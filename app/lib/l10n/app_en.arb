@@ -247,6 +247,49 @@
   "serverXrayDown": "The VPN service on the server is not running",
   "serverUnreachable": "The server does not answer",
   "serverAgentError": "The server answered with an error",
+  "serverVia": "As reported by {name} {age} ago",
+  "@serverVia": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "age": {
+        "type": "String"
+      }
+    }
+  },
+  "ageSeconds": "{count} s",
+  "@ageSeconds": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "ageMinutes": "{count} min",
+  "@ageMinutes": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "ageHours": "{count} h",
+  "@ageHours": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "ageDays": "{count} d",
+  "@ageDays": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
   "serverUsers": "Devices on server",
   "serverCpu": "CPU",
   "serverMemory": "Memory",

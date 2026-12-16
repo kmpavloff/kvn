@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 
@@ -363,20 +365,31 @@ type ServerStatus struct {
 	Name string `json:"name"`
 	// Problem is "" (healthy), "unreachable" or "agent_error"; Error
 	// explains it.
-	Problem string           `json:"problem,omitempty"`
-	Error   string           `json:"error,omitempty"`
-	Health  *agentapi.Health `json:"health,omitempty"`
+	Problem string `json:"problem,omitempty"`
+	Error   string `json:"error,omitempty"`
+	// Health is read from the server, or, if it could not be (Problem
+	// set), taken from its latest report held by a reachable neighbour
+	// (Health.Via says which, docs/M3.md 7.4); nil if there is none.
+	Health *agentapi.Health `json:"health,omitempty"`
 }
 
 // ServerStatus connects to each known server (or only the one named) and
 // reads its health. Unreachable servers are reported, not returned as
-// errors.
+// errors; their health comes from the latest node report a reachable
+// server holds, if any.
 func (a *Admin) ServerStatus(ctx context.Context, name string) ([]ServerStatus, error) {
 	list, err := a.Home.Servers()
 	if err != nil {
 		return nil, err
 	}
 	out := []ServerStatus{}
+	var sessions []*Session // servers that answered, for their reports
+	defer func() {
+		for _, s := range sessions {
+			s.Close()
+		}
+	}()
+	blind := false
 	for _, srv := range list {
 		if name != "" && srv.Name != name {
 			continue
@@ -385,19 +398,102 @@ func (a *Admin) ServerStatus(ctx context.Context, name string) ([]ServerStatus, 
 		s, err := a.connect(ctx, srv)
 		if err != nil {
 			st.Problem, st.Error = "unreachable", err.Error()
+			blind = true
 			out = append(out, st)
 			continue
 		}
 		h, err := s.API.Health(ctx)
-		s.Close()
 		if err != nil {
 			st.Problem, st.Error = "agent_error", err.Error()
+			blind = true
+			s.Close()
 		} else {
 			st.Health = h
+			sessions = append(sessions, s)
 		}
 		out = append(out, st)
 	}
+	if !blind {
+		return out, nil
+	}
+	if name != "" {
+		// One server asked for and not reached: ask the others.
+		for _, srv := range list {
+			if srv.Name == name {
+				continue
+			}
+			if s, err := a.connect(ctx, srv); err == nil {
+				sessions = append(sessions, s)
+			}
+		}
+	}
+	a.healthFromReports(ctx, list, out, sessions)
 	return out, nil
+}
+
+// healthFromReports fills in the health of the servers in out that could
+// not be read, from the latest verified report about each that one of the
+// sessions holds. Reports are checked here with the node keys of the local
+// records: the neighbour passing a report on is not trusted with it.
+func (a *Admin) healthFromReports(ctx context.Context, list []admin.Server, out []ServerStatus, sessions []*Session) {
+	rep, err := a.Home.Replica()
+	if err != nil {
+		return
+	}
+	view, _ := model.NewView(rep)
+	type held struct {
+		r   state.NodeReport
+		via *Session
+	}
+	best := map[string]held{}
+	for _, s := range sessions {
+		resp, err := s.API.Reports(ctx)
+		if err != nil {
+			continue // an agent before M3.2
+		}
+		for _, r := range resp.Reports {
+			n := view.Nodes[r.NodeID]
+			if n == nil || r.NodeID == s.Server.NodeID || state.CheckReport(r, n.NodeKey) != nil {
+				continue
+			}
+			if b, ok := best[r.NodeID]; !ok || r.Seq > b.r.Seq {
+				best[r.NodeID] = held{r, s}
+			}
+		}
+	}
+	nodeOf := map[string]string{}
+	for _, srv := range list {
+		nodeOf[srv.Name] = srv.NodeID
+	}
+	now := time.Now()
+	for i := range out {
+		if out[i].Health != nil {
+			continue
+		}
+		b, ok := best[nodeOf[out[i].Name]]
+		if !ok {
+			continue
+		}
+		var p agentapi.ReportPayload
+		if json.Unmarshal(b.r.Payload, &p) != nil {
+			continue
+		}
+		viaName := b.via.Server.Name
+		if n := view.Nodes[b.via.Server.NodeID]; n != nil {
+			viaName = n.Name
+		}
+		h := p.Health
+		out[i].Health = &agentapi.Health{
+			Time: p.Time, CPUPercent: h.CPUPercent, MemTotal: h.MemTotal, MemUsed: h.MemUsed,
+			DiskTotal: h.DiskTotal, DiskUsed: h.DiskUsed, UptimeSec: h.UptimeSec, Load1: h.Load1,
+			XrayRunning: h.XrayRunning, XrayUsers: h.XrayUsers, LastPoll: h.LastPoll, LastError: h.LastError,
+			Peers: p.Peers,
+			Via: &agentapi.Via{NodeID: b.via.Server.NodeID, Name: viaName, ReportTime: p.Time,
+				AgeSec: max(0, int64(now.Sub(p.Time)/time.Second))},
+			Info: agentapi.Info{NodeID: b.r.NodeID, ClusterID: rep.ClusterID(), AgentVersion: p.AgentVersion,
+				XrayVersion: p.XrayVersion, Features: p.Features},
+		}
+	}
 }
 
 // ServerRemove removes a server from the cluster: a node tombstone is

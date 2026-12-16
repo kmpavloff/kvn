@@ -18,10 +18,10 @@
 // checked on its own (records by their admin signatures).
 //
 // Message bodies are decoded leniently: unknown fields are ignored, so a
-// later version can add optional sections (node reports, enrollment
-// observations) to these messages without breaking older agents. Each side
-// announces in Features what it understands, and a newer agent sends a new
-// section only to a neighbour that announced it.
+// later version can add optional sections (node reports in M3.2, later
+// enrollment observations) to these messages without breaking older
+// agents. Each side announces in Features what it understands, and a newer
+// agent sends a new section only to a neighbour that announced it.
 package peerapi
 
 import (
@@ -81,7 +81,20 @@ const (
 const (
 	// FeatureRecords: admin-signed records (M3.1).
 	FeatureRecords = "records"
+	// FeatureReports: node reports (M3.2, docs/M3.md 4.2): the report
+	// sections of the messages below.
+	FeatureReports = "reports"
 )
+
+// HasFeature reports whether features announces f.
+func HasFeature(features []string, f string) bool {
+	for _, x := range features {
+		if x == f {
+			return true
+		}
+	}
+	return false
+}
 
 // Auth is a node-signed request header.
 type Auth struct {
@@ -193,11 +206,15 @@ func isKeyID(s string) bool {
 	return true
 }
 
-// SyncRequest carries the caller's digests. Later steps add optional
-// digests of node reports and enrollment observations (docs/M3.md, 3.3).
+// SyncRequest carries the caller's digests. Optional sections (M3.2 node
+// reports, later enrollment observations, docs/M3.md 3.7) are sent only to
+// a neighbour that announced the feature.
 type SyncRequest struct {
 	Features []string     `json:"features,omitempty"`
 	Digest   state.Digest `json:"digest"`
+	// ReportDigest: the node reports the caller holds (feature reports).
+	// Absent from a caller that announces reports: it holds none.
+	ReportDigest state.ReportDigest `json:"report_digest,omitempty"`
 	// Introduce is the caller's own node record and, if an admin other
 	// than the root signed it, that admin's grant: a neighbour that does
 	// not know the caller yet (a node just added) applies them, by their
@@ -210,14 +227,22 @@ type SyncRequest struct {
 type SyncResponse struct {
 	Features []string       `json:"features,omitempty"`
 	Missing  []state.Record `json:"missing"`
-	// More: Missing was cut to fit the message; the rest comes next round.
+	// More: Missing (or Reports) was cut to fit the message; the rest
+	// comes next round.
 	More   bool         `json:"more,omitempty"`
 	Digest state.Digest `json:"digest"`
+	// Reports the caller lacks or holds an older one of, and the reports
+	// the addressee holds (feature reports, only to a caller that
+	// announced it).
+	Reports      []state.NodeReport `json:"reports,omitempty"`
+	ReportDigest state.ReportDigest `json:"report_digest,omitempty"`
 }
 
 // PushRequest carries what the addressee lacks.
 type PushRequest struct {
 	Records []state.Record `json:"records"`
+	// Reports: feature reports, only to a neighbour that announced it.
+	Reports []state.NodeReport `json:"reports,omitempty"`
 }
 
 // Rejection explains why one record was not applied.
@@ -231,6 +256,11 @@ type Rejection struct {
 type PushResponse struct {
 	Applied  int         `json:"applied"`
 	Rejected []Rejection `json:"rejected,omitempty"`
+	// The outcome for the pushed reports (feature reports): how many
+	// superseded what the addressee held, and those it refused (Kind
+	// "report", ID the report's node).
+	ReportsApplied  int         `json:"reports_applied,omitempty"`
+	ReportsRejected []Rejection `json:"reports_rejected,omitempty"`
 }
 
 // Error codes of failed calls.

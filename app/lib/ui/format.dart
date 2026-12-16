@@ -30,6 +30,15 @@ String formatPeriod(AppLocalizations l, String period) {
   return DateFormat.yMMMM(l.localeName).format(t);
 }
 
+/// "40 с", "12 мин" — a short age, for "… назад".
+String formatAge(AppLocalizations l, int seconds) {
+  final d = Duration(seconds: seconds < 0 ? 0 : seconds);
+  if (d.inDays > 0) return l.ageDays(d.inDays);
+  if (d.inHours > 0) return l.ageHours(d.inHours);
+  if (d.inMinutes > 0) return l.ageMinutes(d.inMinutes);
+  return l.ageSeconds(d.inSeconds);
+}
+
 String formatDuration(AppLocalizations l, int seconds) {
   final d = Duration(seconds: seconds);
   if (d.inDays > 0) return l.durationDays(d.inDays);

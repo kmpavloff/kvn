@@ -14,10 +14,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kvn/internal/agentapi"
 	"kvn/internal/model"
+	"kvn/internal/peerapi"
 	"kvn/internal/policy"
 	"kvn/internal/state"
 	"kvn/internal/store"
@@ -80,6 +82,12 @@ type Agent struct {
 	cs clientState // client API (client.go)
 	ps peerState   // node-to-node exchange (peer.go)
 
+	reports *state.ReportSet // latest report of every node (report.go)
+	rs      reportState
+	// peerFeat is announced to neighbours (tests drop "reports" to play an
+	// M3.1 agent).
+	peerFeat []string
+
 	mu            sync.Mutex // serializes poll/reconcile and guards the fields below
 	meter         *meter
 	runningStatic []byte            // static config part xray was last (re)started with
@@ -95,6 +103,19 @@ type Agent struct {
 	// needCut is set when a user that lost access may still have an open
 	// connection; only an xray restart closes it (see reconcile).
 	needCut bool
+
+	// runtime is a copy of the fields above as of the last reconcile, for
+	// readers that must not wait for one (node reports, made while
+	// answering a neighbour).
+	runtime atomic.Pointer[runtimeSnap]
+}
+
+type runtimeSnap struct {
+	xrayUp      bool
+	users       int
+	lastPoll    time.Time
+	lastErr     string
+	xrayVersion string
 }
 
 // New loads the node's identity and persisted state.
@@ -132,6 +153,9 @@ func New(opt Options) (*Agent, error) {
 		kick:  make(chan struct{}, 1),
 		ps:    newPeerState(),
 
+		reports:  state.NewReportSet(),
+		peerFeat: []string{peerapi.FeatureRecords, peerapi.FeatureReports},
+
 		lastActive: map[string]time.Time{},
 	}
 	recs, err := opt.Store.LoadRecords()
@@ -168,6 +192,9 @@ func New(opt Options) (*Agent, error) {
 	a.meter = newMeter(baselines, startWall)
 	if err := a.loadEnrollments(); err != nil {
 		return nil, fmt.Errorf("agent: load enrollments: %w", err)
+	}
+	if err := a.loadReports(); err != nil {
+		return nil, fmt.Errorf("agent: load node reports: %w", err)
 	}
 	return a, nil
 }
@@ -210,14 +237,23 @@ func (a *Agent) Run(ctx context.Context) error {
 }
 
 // Tick polls traffic and reconciles once. Run calls it periodically; tests
-// call it directly.
+// call it directly. When by this node's counters a client has just crossed
+// its quota, a new report goes to every neighbour at once (docs/M3.md,
+// 4.2).
 func (a *Agent) Tick(ctx context.Context) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	prev := a.decisions
 	if err := a.poll(ctx); err != nil {
 		a.opt.Log.Debug("poll failed", "err", err)
 	}
 	a.reconcile(ctx)
+	crossed := quotaCrossed(prev, a.decisions)
+	a.mu.Unlock()
+	if crossed && a.reportsEnabled() {
+		a.opt.Log.Info("a client crossed its quota on this node; sending a report to the neighbours")
+		a.rs.force.Store(true)
+		a.kickPeers()
+	}
 }
 
 // reconcileNow reconciles without polling first, as after Apply.
@@ -356,6 +392,10 @@ func (a *Agent) desired() (xray.ServerConfig, map[string]policy.Decision) {
 // removal. A restart drops every connection on the node; clients reconnect
 // within seconds. Nobody active means no restart.
 func (a *Agent) reconcile(ctx context.Context) {
+	defer func() {
+		a.runtime.Store(&runtimeSnap{xrayUp: a.xrayUp, users: len(a.loaded), lastPoll: a.lastPoll,
+			lastErr: a.lastErr, xrayVersion: a.xrayVersion})
+	}()
 	cfg, decisions := a.desired()
 	a.decisions = decisions
 	if err := a.reconcileXray(ctx, cfg); err != nil {
@@ -684,9 +724,12 @@ func (a *Agent) Info() (agentapi.Info, error) {
 		RootKey:          pub.RootKey,
 		AgentVersion:     a.opt.AgentVersion,
 		XrayVersion:      xv,
-		Features:         []string{agentapi.FeatureReenroll, agentapi.FeaturePeers},
+		Features:         agentFeatures(),
 	}, nil
 }
+
+// agentFeatures are announced in /v1/info and in node reports.
+func agentFeatures() []string { return []string{agentapi.FeatureReenroll, agentapi.FeaturePeers} }
 
 // runtimeStatus returns fields for the health report.
 func (a *Agent) runtimeStatus() (up bool, users int, lastPoll time.Time, lastErr string) {

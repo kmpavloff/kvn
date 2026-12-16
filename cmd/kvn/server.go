@@ -200,19 +200,25 @@ func cmdServerStatus(ctx context.Context, e *env, args []string) error {
 		return err
 	}
 	failed := 0
+	now := time.Now()
 	for _, st := range list {
+		h := st.Health
 		switch st.Problem {
 		case "unreachable":
 			fmt.Fprintf(e.out, "%s: unreachable: %s\n", st.Name, st.Error)
 			failed++
-			continue
 		case "agent_error":
 			fmt.Fprintf(e.out, "%s: agent error: %s\n", st.Name, st.Error)
 			failed++
+		default:
+			fmt.Fprintf(e.out, "%s (node %s)\n", st.Name, h.NodeID)
+		}
+		if h == nil {
 			continue
 		}
-		h := st.Health
-		fmt.Fprintf(e.out, "%s (node %s)\n", st.Name, h.NodeID)
+		if v := h.Via; v != nil {
+			fmt.Fprintf(e.out, "  as of its report via %s, made %s (node %s):\n", v.Name, ago(time.Duration(v.AgeSec)*time.Second), h.NodeID)
+		}
 		fmt.Fprintf(e.out, "  agent %s, xray %s, xray running: %v, users loaded: %d\n", h.AgentVersion, h.XrayVersion, h.XrayRunning, h.XrayUsers)
 		fmt.Fprintf(e.out, "  cpu %.1f%%, load %.2f, mem %s / %s, disk %s / %s, uptime %s\n",
 			h.CPUPercent, h.Load1, bytesHuman(h.MemUsed), bytesHuman(h.MemTotal),
@@ -223,8 +229,14 @@ func cmdServerStatus(ctx context.Context, e *env, args []string) error {
 		if h.LastError != "" {
 			fmt.Fprintf(e.out, "  last error: %s\n", h.LastError)
 		}
+		// A report's sync times are on the node's clock when it made the
+		// report: show them as of then.
+		at := now
+		if h.Via != nil {
+			at = h.Via.ReportTime
+		}
 		for _, p := range h.Peers {
-			fmt.Fprintf(e.out, "  sync with %s (node %s): %s\n", p.Name, p.NodeID, peerSyncText(p, time.Now()))
+			fmt.Fprintf(e.out, "  sync with %s (node %s): %s\n", p.Name, p.NodeID, peerSyncText(p, at))
 		}
 	}
 	if failed > 0 {

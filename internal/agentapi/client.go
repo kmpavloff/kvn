@@ -104,6 +104,13 @@ func (c *Client) Usage(ctx context.Context) (*UsageResponse, error) {
 	return &v, c.do(ctx, http.MethodGet, "/v1/usage", nil, &v)
 }
 
+// Reports returns the node reports the agent holds (agents before M3.2
+// answer 404).
+func (c *Client) Reports(ctx context.Context) (*ReportsResponse, error) {
+	var v ReportsResponse
+	return &v, c.do(ctx, http.MethodGet, "/v1/reports", nil, &v)
+}
+
 func (c *Client) Status(ctx context.Context) (*StatusResponse, error) {
 	var v StatusResponse
 	return &v, c.do(ctx, http.MethodGet, "/v1/status", nil, &v)
