@@ -74,6 +74,12 @@ const (
 	CodeNodeRefused = "node_refused"
 	// CodeStorage: base_dir cannot be used.
 	CodeStorage = "storage"
+	// The login key of server.add or cluster.recover (identity_pem) is
+	// encrypted and identity_passphrase is missing, or does not open it, or
+	// the key's format or encryption cannot be read.
+	CodeIdentityPassphraseNeeded = "identity_passphrase_needed"
+	CodeIdentityPassphraseWrong  = "identity_passphrase_wrong"
+	CodeIdentityUnsupported      = "identity_unsupported"
 )
 
 // config is the JSON passed to Open (docs/CORE-API.md).

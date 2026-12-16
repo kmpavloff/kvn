@@ -16,6 +16,7 @@ import (
 	"kvn/internal/adminops"
 	"kvn/internal/model"
 	"kvn/internal/provision"
+	"kvn/internal/sshx"
 	"kvn/internal/version"
 )
 
@@ -82,10 +83,15 @@ type loginReq struct {
 	User string `json:"user,omitempty"`
 	// Password for SSH and sudo; used once, never stored or reported.
 	Password string `json:"password,omitempty"`
-	// IdentityPEM is an unencrypted OpenSSH/PEM private key for the login.
+	// IdentityPEM is an OpenSSH/PEM private key for the login.
 	IdentityPEM string `json:"identity_pem,omitempty"`
+	// IdentityPassphrase opens IdentityPEM if it is encrypted; like the
+	// password, used once, never stored or reported.
+	IdentityPassphrase string `json:"identity_passphrase,omitempty"`
 	// HostKey is the expected host key fingerprint (SHA256:...).
 	HostKey string `json:"host_key,omitempty"`
+
+	key ssh.Signer // IdentityPEM, opened by validate
 }
 
 func (l *loginReq) validate() error {
@@ -95,43 +101,59 @@ func (l *loginReq) validate() error {
 	if l.Port < 0 || l.Port > 65535 {
 		return badRequest("port out of range")
 	}
-	if l.Password == "" && l.IdentityPEM == "" {
-		// A re-run after the password was disabled works with the cluster
-		// key alone; that is allowed.
-		return nil
+	if l.IdentityPassphrase != "" && l.IdentityPEM == "" {
+		l.IdentityPassphrase = ""
+		return badRequest("identity_passphrase needs identity_pem")
 	}
-	if l.IdentityPEM != "" {
-		if _, err := l.signer(); err != nil {
+	// Without a password and a key, a re-run after the password was
+	// disabled works with the cluster key alone; that is allowed.
+	if l.IdentityPEM != "" && l.key == nil {
+		k, err := l.signer()
+		if err != nil {
 			return err
 		}
+		l.key = k
 	}
 	return nil
 }
 
+// signer opens the key and forgets the passphrase. Errors name the host
+// (recovery takes several) but never repeat the key or the passphrase.
 func (l *loginReq) signer() (ssh.Signer, error) {
-	k, err := ssh.ParsePrivateKey([]byte(l.IdentityPEM))
-	if err != nil {
-		// The parser's message is not echoed: it is about secret input.
-		var pm *ssh.PassphraseMissingError
-		if errors.As(err, &pm) {
-			return nil, badRequest("identity_pem is encrypted; pass an unencrypted key")
-		}
-		return nil, badRequest("identity_pem is not a valid SSH private key")
+	pass := []byte(l.IdentityPassphrase)
+	l.IdentityPassphrase = ""
+	k, err := sshx.ParseLoginKey([]byte(l.IdentityPEM), pass)
+	clear(pass)
+	if err == nil {
+		return k, nil
 	}
-	return k, nil
+	switch {
+	case errors.Is(err, sshx.ErrPassphraseNeeded):
+		return nil, callapi.Errorf(CodeIdentityPassphraseNeeded, "the identity_pem key of %s is protected by a passphrase: pass identity_passphrase", l.Host)
+	case errors.Is(err, sshx.ErrWrongPassphrase):
+		return nil, callapi.Errorf(CodeIdentityPassphraseWrong, "identity_passphrase does not open the identity_pem key of %s", l.Host)
+	case errors.Is(err, sshx.ErrKeyUnsupported):
+		// The text names the format or cipher, never key material.
+		return nil, callapi.Errorf(CodeIdentityUnsupported, "the identity_pem key of %s: %v", l.Host, err)
+	}
+	// The parser's message is not echoed: it is about secret input.
+	return nil, badRequest("identity_pem of %s is not a valid SSH private key", l.Host)
 }
 
 // login converts and forgets the secrets of the request.
 func (l *loginReq) login() (adminops.LoginRequest, error) {
 	out := adminops.LoginRequest{Host: l.Host, Port: l.Port, User: l.User, Password: l.Password, HostKeyFingerprint: l.HostKey}
-	if l.IdentityPEM != "" {
+	if l.IdentityPEM != "" && l.key == nil {
 		k, err := l.signer()
 		if err != nil {
 			return out, err
 		}
-		out.LoginKeys = []ssh.Signer{k}
+		l.key = k
 	}
-	l.Password, l.IdentityPEM = "", ""
+	if l.key != nil {
+		out.LoginKeys = []ssh.Signer{l.key}
+	}
+	l.Password, l.IdentityPEM, l.IdentityPassphrase, l.key = "", "", "", nil
 	return out, nil
 }
 

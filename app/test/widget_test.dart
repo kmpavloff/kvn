@@ -573,6 +573,113 @@ void main() {
       );
     });
 
+    testWidgets('encrypted key: passphrase field, wrong passphrase, retry keeps the key', (tester) async {
+      final methods = adminMethods()
+        ..['server.add'] = (r) {
+          if (r['identity_passphrase'] == null) {
+            throw FakeError(
+              'identity_passphrase_needed',
+              'the identity_pem key of 203.0.113.5 is protected by a passphrase',
+            );
+          }
+          if (r['identity_passphrase'] != 'right-phrase') {
+            throw FakeError(
+              'identity_passphrase_wrong',
+              'identity_passphrase does not open the identity_pem key of 203.0.113.5',
+            );
+          }
+          return {'operation_id': r['operation_id']};
+        };
+      final (t, _, _) = await pumpApp(tester, methods);
+      await tester.tap(find.text('Servers'));
+      await tester.pumpAndSettle();
+      await tapKey(tester, 'servers.addFirst');
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('server.host')), '203.0.113.5');
+      await tester.tap(find.text('SSH key'));
+      await tester.pumpAndSettle();
+      final passphrase = find.byKey(const Key('server.passphrase'));
+      String text(String key) => tester
+          .widget<TextField>(find.descendant(of: find.byKey(Key(key)), matching: find.byType(TextField)))
+          .controller!
+          .text;
+
+      // A plain key needs no passphrase; an encrypted one shows the field.
+      expect(passphrase, findsNothing);
+      await tester.enterText(find.byKey(const Key('server.key')), testOpenSshKey('none'));
+      await tester.pump();
+      expect(passphrase, findsNothing);
+      final key = testOpenSshKey('aes256-ctr');
+      await tester.enterText(find.byKey(const Key('server.key')), key);
+      await tester.pump();
+      expect(passphrase, findsOneWidget);
+
+      // Required before anything is sent.
+      await tapKey(tester, 'server.start');
+      await tester.pump();
+      expect(find.text('Required'), findsOneWidget);
+      expect(t.requestsOf('server.add'), isEmpty);
+
+      // A wrong one: back to the form with the key, the passphrase empty.
+      await tester.enterText(passphrase, 'wrong-phrase');
+      await tapKey(tester, 'server.start');
+      await tester.pumpAndSettle();
+      final first = t.requestsOf('server.add').single;
+      expect(first['identity_pem'], '$key\n');
+      expect(first['identity_passphrase'], 'wrong-phrase');
+      expect(first.containsKey('password'), isFalse);
+      expect(find.text('Wrong passphrase. Check it and try again.'), findsOneWidget);
+      expect(text('server.key'), key);
+      expect(text('server.passphrase'), isEmpty);
+      expect(find.text('wrong-phrase'), findsNothing);
+      expect(find.text('Setting up the server'), findsNothing);
+
+      // Typing clears the error; the right one starts the setup.
+      await tester.enterText(passphrase, 'right-phrase');
+      await tester.pumpAndSettle();
+      expect(find.text('Wrong passphrase. Check it and try again.'), findsNothing);
+      await tapKey(tester, 'server.start');
+      await tester.pump();
+      await tester.pump();
+      final second = t.requestsOf('server.add').last;
+      expect(t.requestsOf('server.add'), hasLength(2));
+      expect(second['identity_pem'], '$key\n');
+      expect(second['identity_passphrase'], 'right-phrase');
+      expect(find.text('Setting up the server'), findsOneWidget);
+      expect(find.text('right-phrase'), findsNothing);
+    });
+
+    testWidgets('the core asks for a passphrase the form did not expect', (tester) async {
+      final methods = adminMethods()
+        ..['server.add'] = (r) => r['identity_passphrase'] == null
+            ? throw FakeError('identity_passphrase_needed', 'the identity_pem key is protected by a passphrase')
+            : {'operation_id': r['operation_id']};
+      final (t, _, _) = await pumpApp(tester, methods);
+      await tester.tap(find.text('Servers'));
+      await tester.pumpAndSettle();
+      await tapKey(tester, 'servers.addFirst');
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byKey(const Key('server.host')), '203.0.113.5');
+      await tester.tap(find.text('SSH key'));
+      await tester.pumpAndSettle();
+      // A key the form cannot look into.
+      const odd = '-----BEGIN OPENSSH PRIVATE KEY-----\nb2RkCg==\n-----END OPENSSH PRIVATE KEY-----';
+      await tester.enterText(find.byKey(const Key('server.key')), odd);
+      await tester.pump();
+      expect(find.byKey(const Key('server.passphrase')), findsNothing);
+      await tapKey(tester, 'server.start');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('server.passphrase')), findsOneWidget);
+      expect(find.text('The key is protected by a passphrase. Enter it.'), findsOneWidget);
+      await tester.enterText(find.byKey(const Key('server.passphrase')), 'phrase');
+      await tapKey(tester, 'server.start');
+      await tester.pump();
+      await tester.pump();
+      expect(t.requestsOf('server.add').last['identity_passphrase'], 'phrase');
+      expect(t.requestsOf('server.add').last['identity_pem'], '$odd\n');
+      expect(find.text('Setting up the server'), findsOneWidget);
+    });
+
     testWidgets('success', (tester) async {
       var servers = 0;
       final methods = adminMethods()..['cluster.state'] = (_) => clusterJson(initialized: true, servers: servers);

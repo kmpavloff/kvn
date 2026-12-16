@@ -37,9 +37,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
@@ -685,7 +687,9 @@ func redactLink(s string) string {
 // TestIntegrationSudo: the initial login is a normal user with sudo; root
 // has no password. Checks that the server ends up provisioned and managed
 // as root with the cluster key, that a re-run (now key-only) is idempotent,
-// and that failures are explained without leaking the password.
+// and that failures are explained without leaking the password. With
+// NOPASSWD sudo the login is the user's own passphrase-protected key
+// (--identity with --identity-passphrase-file), no password.
 func TestIntegrationSudo(t *testing.T) {
 	needDocker(t)
 	agentDir := buildAgent(t)
@@ -694,9 +698,10 @@ func TestIntegrationSudo(t *testing.T) {
 		rootLogin string // sshd PermitRootLogin
 		nopasswd  bool   // sudo without password
 		negative  bool   // also check the failure messages
+		encKey    bool   // log in with a passphrase-protected key (issue #9), not the password
 	}{
 		{name: "prohibit-password", rootLogin: "prohibit-password", negative: true},
-		{name: "no-nopasswd", rootLogin: "no", nopasswd: true},
+		{name: "no-nopasswd", rootLogin: "no", nopasswd: true, encKey: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			v := startVPS(t, "VARIANT=sudo", "ROOT_LOGIN="+c.rootLogin)
@@ -744,8 +749,58 @@ func TestIntegrationSudo(t *testing.T) {
 
 			// First run as the sudo user.
 			addArgs := v.addArgs(agentDir, "--user", "kvnadmin")
+			stdin := password + "\n"
+			passphrase := ""
+			if c.encKey {
+				// The user's own key, encrypted, authorized for kvnadmin;
+				// sudo needs no password, so none is given.
+				passphrase = "pp-" + randHex(12)
+				pub, priv, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				blk, err := ssh.MarshalPrivateKeyWithPassphrase(priv, "", []byte(passphrase))
+				if err != nil {
+					t.Fatal(err)
+				}
+				sshPub, _ := ssh.NewPublicKey(pub)
+				mustSh(t, string(ssh.MarshalAuthorizedKey(sshPub)), "docker", "exec", "-i", v.container, "sh", "-c",
+					"install -d -m 700 -o kvnadmin -g kvnadmin /home/kvnadmin/.ssh && cat > /home/kvnadmin/.ssh/authorized_keys && "+
+						"chown kvnadmin:kvnadmin /home/kvnadmin/.ssh/authorized_keys && chmod 600 /home/kvnadmin/.ssh/authorized_keys")
+				keyDir := t.TempDir()
+				keyFile := filepath.Join(keyDir, "id_ed25519")
+				rightFile := filepath.Join(keyDir, "passphrase")
+				wrongFile := filepath.Join(keyDir, "wrong")
+				for f, b := range map[string][]byte{keyFile: pem.EncodeToMemory(blk), rightFile: []byte(passphrase + "\n"), wrongFile: []byte("x" + passphrase + "\n")} {
+					if err := os.WriteFile(f, b, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				prev := noSecret
+				noSecret = func(s string) {
+					t.Helper()
+					prev(s)
+					if strings.Contains(s, passphrase) {
+						t.Fatal("key passphrase leaked into CLI output")
+					}
+				}
+				// Without the passphrase and with a wrong one: refused
+				// before connecting.
+				out, errOut, code := cli("\n", append(addArgs, "--identity", keyFile)...)
+				noSecret(out + errOut)
+				if code == 0 || !strings.Contains(errOut, "protected by a passphrase") || strings.Contains(errOut, "Connect over SSH") {
+					t.Fatalf("missing passphrase not explained (code %d)", code)
+				}
+				out, errOut, code = cli("\n", append(addArgs, "--identity", keyFile, "--identity-passphrase-file", wrongFile)...)
+				noSecret(out + errOut)
+				if code == 0 || !strings.Contains(errOut, "wrong passphrase") || strings.Contains(errOut, "Connect over SSH") {
+					t.Fatalf("wrong passphrase not explained (code %d)", code)
+				}
+				addArgs = append(addArgs, "--identity", keyFile, "--identity-passphrase-file", rightFile)
+				stdin = "\n" // no password at all
+			}
 			start := time.Now()
-			out, errOut, code := cli(password+"\n", addArgs...)
+			out, errOut, code := cli(stdin, addArgs...)
 			noSecret(out + errOut)
 			if code != 0 {
 				t.Fatal("provisioning as the sudo user failed")
@@ -794,6 +849,11 @@ func TestIntegrationSudo(t *testing.T) {
 			}
 			if raw, _ := sh(t, "", "grep", "-rl", "kvnadmin", home); strings.TrimSpace(raw) != "" {
 				t.Fatalf("bootstrap user recorded in %s", raw)
+			}
+			if passphrase != "" {
+				if raw, _ := sh(t, "", "grep", "-rl", passphrase, home); strings.TrimSpace(raw) != "" {
+					t.Fatalf("key passphrase recorded in %s", raw)
+				}
 			}
 			if out := mustCLI("", "server", "status"); !strings.Contains(out, "xray running: true") {
 				t.Fatalf("server status:\n%s", out)

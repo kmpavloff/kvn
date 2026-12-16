@@ -8,16 +8,21 @@ import '../state/app_controller.dart';
 import 'common.dart';
 import 'format.dart';
 import 'messages.dart';
+import 'ssh_key.dart';
 import 'theme.dart';
 
 enum _Phase { form, running, done, failed }
 
 final _fingerprint = RegExp(r'SHA256:[A-Za-z0-9+/=]+');
 
-/// The add-server wizard: SSH login (password or key), optional
-/// settings, then the setup steps live from the operation's events, with
-/// cancel. The password goes into the request only and is cleared from
-/// the form as soon as the request is built; nothing stores it.
+/// The add-server wizard: SSH login (password or key, with a passphrase
+/// field when the key is encrypted), optional settings, then the setup
+/// steps live from the operation's events, with cancel. The password and
+/// the passphrase go into the request only and are cleared from the form
+/// as soon as the request is built; nothing stores them. The key is
+/// cleared too, and put back only if the core refuses the passphrase
+/// (missing or wrong: nothing reached the server), so only the passphrase
+/// is typed again.
 class AddServerScreen extends StatefulWidget {
   const AddServerScreen({super.key});
 
@@ -32,6 +37,7 @@ class _AddServerScreenState extends State<AddServerScreen> {
   final _user = TextEditingController(text: 'root');
   final _password = TextEditingController();
   final _key = TextEditingController();
+  final _passphrase = TextEditingController();
   final _name = TextEditingController();
   final _address = TextEditingController();
   final _vlessPort = TextEditingController(text: '443');
@@ -40,6 +46,13 @@ class _AddServerScreenState extends State<AddServerScreen> {
   bool _useKey = false;
   bool _skipUpgrade = false;
   bool _showPassword = false;
+  bool _showPassphrase = false;
+
+  /// The core asked for a passphrase the form did not see the key needs.
+  bool _askPassphrase = false;
+
+  /// Why the core refused the passphrase (missing or wrong).
+  String? _passphraseError;
 
   _Phase _phase = _Phase.form;
   Operation? _op;
@@ -58,21 +71,28 @@ class _AddServerScreenState extends State<AddServerScreen> {
   void dispose() {
     _sub?.cancel();
     _scroll.dispose();
-    for (final c in [_host, _port, _user, _password, _key, _name, _address, _vlessPort, _sni, _hostKey]) {
+    for (final c in [_host, _port, _user, _password, _key, _passphrase, _name, _address, _vlessPort, _sni, _hostKey]) {
       c.dispose();
     }
     super.dispose();
   }
 
+  bool get _keyEncrypted => sshKeyEncrypted(_key.text);
+
+  bool get _passphraseShown => _useKey && (_askPassphrase || _keyEncrypted);
+
   Future<void> _start() async {
     if (!_form.currentState!.validate()) return;
     final app = AppScope.read(context);
+    final l = context.l;
+    final key = _useKey ? _key.text.trim() : '';
     final req = <String, Object?>{
       'host': _host.text.trim(),
       'port': int.tryParse(_port.text.trim()) ?? 22,
       'user': _user.text.trim().isEmpty ? 'root' : _user.text.trim(),
       if (!_useKey && _password.text.isNotEmpty) 'password': _password.text,
-      if (_useKey && _key.text.trim().isNotEmpty) 'identity_pem': '${_key.text.trim()}\n',
+      if (key.isNotEmpty) 'identity_pem': '$key\n',
+      if (key.isNotEmpty && _passphraseShown && _passphrase.text.isNotEmpty) 'identity_passphrase': _passphrase.text,
       if (_hostKey.text.trim().isNotEmpty) 'host_key': _hostKey.text.trim(),
       if (_name.text.trim().isNotEmpty) 'name': _name.text.trim(),
       if (_address.text.trim().isNotEmpty) 'address': _address.text.trim(),
@@ -80,10 +100,12 @@ class _AddServerScreenState extends State<AddServerScreen> {
       if (_sni.text.trim().isNotEmpty) 'sni': _sni.text.trim(),
       'skip_upgrade': _skipUpgrade,
     };
-    // The secret is in the request now; the form forgets it.
+    // The secrets are in the request now; the form forgets them.
     _password.clear();
     _key.clear();
+    _passphrase.clear();
     setState(() {
+      _passphraseError = null;
       _phase = _Phase.running;
       _steps.clear();
       _extraSteps.clear();
@@ -117,8 +139,18 @@ class _AddServerScreenState extends State<AddServerScreen> {
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _phase = _Phase.failed;
-        _error = e;
+        if (e is CoreException &&
+            (e.code == ErrorCode.identityPassphraseNeeded || e.code == ErrorCode.identityPassphraseWrong)) {
+          // Refused before anything reached the server: back to the form
+          // with the key, to type the passphrase again.
+          _phase = _Phase.form;
+          _key.text = key;
+          _askPassphrase = true;
+          _passphraseError = errorText(l, e);
+        } else {
+          _phase = _Phase.failed;
+          _error = e;
+        }
       });
     } finally {
       // The outcome is at the top.
@@ -300,18 +332,48 @@ class _AddServerScreenState extends State<AddServerScreen> {
                 helperMaxLines: 3,
                 hintText: '-----BEGIN OPENSSH PRIVATE KEY-----',
               ),
+              // Shows or hides the passphrase field.
+              onChanged: (_) => setState(() {}),
             ),
             Align(
               alignment: Alignment.centerLeft,
               child: TextButton.icon(
                 onPressed: () async {
                   final picked = await AppScope.read(context).platform.pickFile();
-                  if (picked?.kind == 'text' && picked!.text != null) _key.text = picked.text!.trim();
+                  if (mounted && picked?.kind == 'text' && picked!.text != null) {
+                    setState(() => _key.text = picked.text!.trim());
+                  }
                 },
                 icon: const Icon(Icons.file_open_outlined),
                 label: Text(l.serverKeyFromFile),
               ),
             ),
+            if (_passphraseShown)
+              TextFormField(
+                key: const Key('server.passphrase'),
+                controller: _passphrase,
+                obscureText: !_showPassphrase,
+                autocorrect: false,
+                enableSuggestions: false,
+                enableIMEPersonalizedLearning: false,
+                autofillHints: const <String>[],
+                decoration: InputDecoration(
+                  labelText: l.serverKeyPassphrase,
+                  helperText: l.serverKeyPassphraseHelp,
+                  helperMaxLines: 3,
+                  errorText: _passphraseError,
+                  errorMaxLines: 3,
+                  suffixIcon: IconButton(
+                    tooltip: _showPassphrase ? l.hidePassphrase : l.showPassphrase,
+                    icon: Icon(_showPassphrase ? Icons.visibility_off : Icons.visibility),
+                    onPressed: () => setState(() => _showPassphrase = !_showPassphrase),
+                  ),
+                ),
+                validator: (v) => _keyEncrypted && (v == null || v.isEmpty) ? l.fieldRequired : null,
+                onChanged: (_) {
+                  if (_passphraseError != null) setState(() => _passphraseError = null);
+                },
+              ),
           ],
           const SizedBox(height: 8),
           Theme(

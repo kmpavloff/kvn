@@ -71,9 +71,9 @@ interface EventListener { OnEvent(eventJSON string) }
 
 ### 1.4 Что не сохраняется и не попадает наружу
 
-- Пароль SSH (`password`) и ключ входа (`identity_pem`) используются только для входа: не пишутся на диск, в события, журналы, ответы и тексты ошибок (`TestPasswordNeverLeaks`). Ошибки разбора запроса не повторяют значения полей.
+- Пароль SSH (`password`), ключ входа (`identity_pem`) и его парольная фраза (`identity_passphrase`) используются только для входа: не пишутся на диск, в события, журналы, ответы и тексты ошибок (`TestPasswordNeverLeaks`, `TestIdentityPassphrase`); после установки сервер входит ключом кластера, ключ входа в приложении не хранится. Ошибки разбора запроса не повторяют значения полей.
 - Ядро не журналирует адреса назначения; журнал движка по умолчанию выключен, адреса в нём маскируются.
-- Ограничение: строки Go неизменяемы, поэтому пароль остаётся в памяти процесса до сборки мусора.
+- Ограничение: строки Go неизменяемы, поэтому пароль и парольная фраза остаются в памяти процесса до сборки мусора (копия фразы, по которой расшифровывается ключ, обнуляется сразу).
 
 ## 2. Ответ и ошибки
 
@@ -116,6 +116,9 @@ interface EventListener { OnEvent(eventJSON string) }
 | `ssh_auth_failed` | сервер отверг вход по SSH (пароль, ключ, пользователь) |
 | `no_sudo` | пользователь не может выполнять команды через sudo |
 | `host_key_mismatch` | ключ хоста не совпал с закреплённым или с `host_key` |
+| `identity_passphrase_needed` | ключ входа (`identity_pem`) зашифрован, а `identity_passphrase` нет |
+| `identity_passphrase_wrong` | `identity_passphrase` не расшифровывает ключ входа |
+| `identity_unsupported` | формат или шифрование ключа входа не поддерживаются (зашифрованный PKCS#8, шифр не `aes256-ctr`/`aes256-cbc`, EC с явными параметрами кривой); в `message` — что именно и как пересохранить ключ |
 | `agent_binary_missing` | нет бинарника агента в `agent_dir` |
 | `agent_too_old` | агент на сервере не умеет восстановление или перерегистрацию устройства (`device.invite` с `reset`) |
 | `agent_newer` | на сервере агент новее, чем в этом приложении (`server.upgrade`, `server.add`): старый не ставится поверх нового — обновите приложение |
@@ -298,12 +301,12 @@ interface EventListener { OnEvent(eventJSON string) }
 
 ```json
 {"operation_id": "rec-1", "host": "203.0.113.5", "port": 22, "user": "root",
- "password": "...", "identity_pem": "-----BEGIN OPENSSH PRIVATE KEY-----...", "host_key": "SHA256:...",
+ "password": "...", "identity_pem": "-----BEGIN OPENSSH PRIVATE KEY-----...", "identity_passphrase": "...", "host_key": "SHA256:...",
  "name": "vps1", "keep_old_ssh_keys": false,
- "hosts": [{"host": "198.51.100.7", "port": 22, "user": "root", "password": "...", "identity_pem": "", "host_key": "", "name": ""}]}
+ "hosts": [{"host": "198.51.100.7", "port": 22, "user": "root", "password": "...", "identity_pem": "", "identity_passphrase": "", "host_key": "", "name": ""}]}
 ```
 
-Серверы — `host` (с полями входа рядом) и/или `hosts` (у каждого свои поля входа); хотя бы один. `port` — 22, `user` — `root` (или пользователь с sudo); пароль или ключ (`identity_pem`, без пароля) — как удобнее; `host_key` — ожидаемый отпечаток (без него — доверие при первом подключении, отпечаток приходит в `log`). Сначала вход на все серверы (если хоть один не удался — ничего не меняется, новый ключ SSH снимается с тех, куда уже вошли), затем записи всех сливаются, переподписываются один раз и все серверы переводятся одним набором. В пустом приложении создаётся новый кластер; в приложении, которое само восстановило кластер раньше, — переводится сервер того же старого кластера, недоступный тогда (на тот же корень). Результат в `operation.done`:
+Серверы — `host` (с полями входа рядом) и/или `hosts` (у каждого свои поля входа); хотя бы один. `port` — 22, `user` — `root` (или пользователь с sudo); пароль или ключ (`identity_pem`, с `identity_passphrase`, если ключ зашифрован; форматы — у `server.add`) — как удобнее; у каждого сервера из `hosts` свои поля входа, в том числе фраза; `host_key` — ожидаемый отпечаток (без него — доверие при первом подключении, отпечаток приходит в `log`). Сначала вход на все серверы (если хоть один не удался — ничего не меняется, новый ключ SSH снимается с тех, куда уже вошли), затем записи всех сливаются, переподписываются один раз и все серверы переводятся одним набором. В пустом приложении создаётся новый кластер; в приложении, которое само восстановило кластер раньше, — переводится сервер того же старого кластера, недоступный тогда (на тот же корень). Результат в `operation.done`:
 
 ```json
 {"cluster_id": "...", "old_cluster_id": "...", "cluster_name": "fam", "server": "vps1", "node_id": "...",
@@ -311,7 +314,7 @@ interface EventListener { OnEvent(eventJSON string) }
  "removed_ssh_keys": 1, "other_servers": 1, "others": ["vps3"]}
 ```
 
-`server`/`node_id` — первый сервер; `already` — сервер перевёл прерванный запуск раньше; `others` — узлы кластера, на которые это приложение не входит (не восстановлены): их можно восстановить так же позже или удалить (`server.remove`). События: `operation.*` с шагами (поле `server`) и строками `log` (какие ключи теряют доступ). Ошибки: синхронно `bad_request`, `already_initialized` (в приложении есть кластер, и это не восстановление), `busy`; в операции — `ssh_auth_failed`, `no_sudo`, `host_key_mismatch`, `agent_too_old`, `foreign_cluster` (серверы из разных кластеров), `cancelled`, `failed`.
+`server`/`node_id` — первый сервер; `already` — сервер перевёл прерванный запуск раньше; `others` — узлы кластера, на которые это приложение не входит (не восстановлены): их можно восстановить так же позже или удалить (`server.remove`). События: `operation.*` с шагами (поле `server`) и строками `log` (какие ключи теряют доступ). Ошибки: синхронно `bad_request`, `identity_passphrase_needed`, `identity_passphrase_wrong`, `identity_unsupported` (в `message` — адрес сервера), `already_initialized` (в приложении есть кластер, и это не восстановление), `busy`; в операции — `ssh_auth_failed`, `no_sudo`, `host_key_mismatch`, `agent_too_old`, `foreign_cluster` (серверы из разных кластеров), `cancelled`, `failed`.
 
 ### Серверы
 
@@ -323,18 +326,18 @@ interface EventListener { OnEvent(eventJSON string) }
 
 ```json
 {"operation_id": "add-1", "host": "203.0.113.5", "port": 22, "user": "root", "password": "...",
- "identity_pem": "", "host_key": "", "name": "vps1", "address": "", "vless_port": 443,
+ "identity_pem": "", "identity_passphrase": "", "host_key": "", "name": "vps1", "address": "", "vless_port": 443,
  "sni": "www.samsung.com", "dest": "", "skip_upgrade": false}
 ```
 
-Обязателен только `host`. `name` — по умолчанию `host`; `address` — адрес для клиентов, по умолчанию `host`; `dest` — по умолчанию `sni:443`. Пустой пароль допустим, если ключ кластера уже работает (повторный запуск). Результат в `operation.done`:
+Обязателен только `host`. `name` — по умолчанию `host`; `address` — адрес для клиентов, по умолчанию `host`; `dest` — по умолчанию `sni:443`. Пустой пароль допустим, если ключ кластера уже работает (повторный запуск). Ключ входа `identity_pem` — закрытый ключ в любом формате, который читает `golang.org/x/crypto/ssh`: OpenSSH (новый формат; зашифрованный — `aes256-ctr` или `aes256-cbc` с bcrypt, как пишет `ssh-keygen`), PEM PKCS#1, PKCS#8 и SEC 1 (EC), в том числе со старым шифрованием OpenSSL (`Proc-Type: 4,ENCRYPTED`, DES/3DES/AES-CBC). Зашифрованный ключ открывается фразой `identity_passphrase`; без неё — `identity_passphrase_needed`, с неверной — `identity_passphrase_wrong`, обе синхронно: на сервер ничего не уходит, запрос можно повторить с фразой. Фраза для незашифрованного ключа не нужна и не мешает; без `identity_pem` — `bad_request`. Результат в `operation.done`:
 
 ```json
 {"name": "vps1", "node_id": "...", "os": "Debian GNU/Linux 12 (bookworm)", "arch": "amd64",
  "existing": false, "warnings": [], "host_key": "SHA256:..."}
 ```
 
-`existing` — найдена установка этого кластера, состояние сохранено. События: `operation.progress` со `step` (раздел 4), `log` (доверие ключу хоста), `download` (загрузка xray). Ошибки: синхронно `bad_request`, `not_initialized`, `busy` (тот же `host:port` уже ставится); в операции — `ssh_auth_failed`, `no_sudo`, `host_key_mismatch`, `foreign_cluster`, `agent_binary_missing`, `xray_unavailable`, `cancelled`, `failed`.
+`existing` — найдена установка этого кластера, состояние сохранено. События: `operation.progress` со `step` (раздел 4), `log` (доверие ключу хоста), `download` (загрузка xray). Ошибки: синхронно `bad_request`, `identity_passphrase_needed`, `identity_passphrase_wrong`, `identity_unsupported`, `not_initialized`, `busy` (тот же `host:port` уже ставится); в операции — `ssh_auth_failed`, `no_sudo`, `host_key_mismatch`, `foreign_cluster`, `agent_binary_missing`, `xray_unavailable`, `cancelled`, `failed`.
 
 ### `server.list`
 

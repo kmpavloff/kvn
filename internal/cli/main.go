@@ -87,7 +87,7 @@ commands:
   device link DEVICE [--qr]
   device revoke DEVICE
   usage [--period YYYY-MM] [--json]
-  admin recover --host HOST [--host HOST2 ...] [--user USER] [--identity FILE] [--password-stdin]
+  admin recover --host HOST [--host HOST2 ...] [--user USER] [--identity FILE [--identity-passphrase-file F]] [--password-stdin]
                                            lost every admin key: move servers to a new root key made
                                            in this (empty) home, through root access to them; they
                                            become a new cluster, devices keep working; run again in

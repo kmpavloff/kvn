@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:kvn_app/core/transport.dart';
 import 'package:kvn_app/platform.dart';
@@ -217,3 +218,25 @@ Map<String, Object?> clusterJson({bool initialized = false, int servers = 0}) =>
   'clients': 0,
   'devices': 0,
 };
+
+/// An OpenSSH private key with the given cipher in its header (the rest
+/// is filler: the form looks only at the header).
+String testOpenSshKey(String cipher) {
+  final b = BytesBuilder()..add(utf8.encode('openssh-key-v1\x00'));
+  void str(String s) {
+    final d = utf8.encode(s);
+    b
+      ..add((ByteData(4)..setUint32(0, d.length)).buffer.asUint8List())
+      ..add(d);
+  }
+
+  str(cipher);
+  str(cipher == 'none' ? 'none' : 'bcrypt');
+  str('');
+  b.add(List.filled(64, 7));
+  final body = base64.encode(b.toBytes());
+  final lines = [
+    for (var i = 0; i < body.length; i += 70) body.substring(i, i + 70 > body.length ? body.length : i + 70),
+  ];
+  return '-----BEGIN OPENSSH PRIVATE KEY-----\n${lines.join('\n')}\n-----END OPENSSH PRIVATE KEY-----';
+}

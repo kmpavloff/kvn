@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,10 +13,12 @@ import (
 	"text/tabwriter"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/term"
 
 	"kvn/internal/adminops"
 	"kvn/internal/model"
 	"kvn/internal/provision"
+	"kvn/internal/sshx"
 )
 
 // Admin keys and root recovery (docs/ARCHITECTURE.md, 4.2 and 5.5).
@@ -37,7 +40,8 @@ func cmdAdminRecover(ctx context.Context, e *env, args []string) error {
 	fs.Var(&hosts, "host", "server IP or hostname, or HOST:PORT (required; repeat for several servers)")
 	port := fs.Int("port", 22, "SSH port (for hosts given without one)")
 	user := fs.String("user", "root", "SSH login user: root, or a user with sudo rights")
-	identity := fs.String("identity", "", "SSH private key file for the login (e.g. a key the hoster installed)")
+	identity := fs.String("identity", "", "SSH private key file for the login (e.g. a key the hoster installed);\nif it is encrypted, kvn asks for its passphrase once")
+	passFile := fs.String("identity-passphrase-file", "", "read the passphrase of the --identity key from the first line of this file\n(default: ask at the terminal)")
 	pwStdin := fs.Bool("password-stdin", false, "read the SSH passwords (also used for sudo) from stdin, one line per host in order")
 	hostKeyFP := fs.String("host-key", "", "expected SSH host key fingerprint (SHA256:...; one server only); default: trust on first use")
 	name := fs.String("name", "", "name for the server in this home (one server only; default: its name in the cluster)")
@@ -47,6 +51,9 @@ func cmdAdminRecover(ctx context.Context, e *env, args []string) error {
 	}
 	if len(hosts) == 0 {
 		return usageError("admin recover: --host is required")
+	}
+	if *passFile != "" && *identity == "" {
+		return usageError("admin recover: --identity-passphrase-file needs --identity")
 	}
 	if (*name != "" || *hostKeyFP != "") && len(hosts) > 1 {
 		return usageError("admin recover: --name and --host-key need a single --host")
@@ -64,7 +71,7 @@ func cmdAdminRecover(ctx context.Context, e *env, args []string) error {
 	}
 	var loginKeys []ssh.Signer
 	if *identity != "" {
-		k, err := loadLoginKey(*identity)
+		k, err := loadLoginKey(e, *identity, *passFile)
 		if err != nil {
 			return err
 		}
@@ -128,21 +135,81 @@ func cmdAdminRecover(ctx context.Context, e *env, args []string) error {
 	return nil
 }
 
-// loadLoginKey reads an unencrypted SSH private key.
-func loadLoginKey(path string) (ssh.Signer, error) {
+// loadLoginKey reads the SSH private key for the first login. An
+// encrypted key is opened with the first line of passFile or, without
+// one, with a passphrase typed at the terminal (no echo; three tries, as
+// ssh does). The passphrase is cleared as soon as the key is open; the key
+// is only in memory, for this command.
+func loadLoginKey(e *env, path, passFile string) (ssh.Signer, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	k, err := ssh.ParsePrivateKey(b)
-	var pm *ssh.PassphraseMissingError
-	if errors.As(err, &pm) {
-		return nil, fmt.Errorf("%s is encrypted; use an unencrypted copy of the key", path)
+	defer clear(b)
+	encrypted, err := sshx.KeyEncrypted(b)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if !encrypted {
+		k, err := sshx.ParseLoginKey(b, nil)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		return k, nil
+	}
+	if passFile != "" {
+		pass, err := readPassphraseFile(passFile)
+		if err != nil {
+			return nil, err
+		}
+		defer clear(pass)
+		return openLoginKey(path, b, pass)
+	}
+	f, ok := e.in.(*os.File)
+	if !ok || !term.IsTerminal(int(f.Fd())) {
+		return nil, fmt.Errorf("%s: %w; type it in a terminal or pass --identity-passphrase-file FILE", path, sshx.ErrPassphraseNeeded)
+	}
+	for try := 1; ; try++ {
+		fmt.Fprintf(e.log, "Passphrase for key %s: ", path)
+		pass, err := term.ReadPassword(int(f.Fd()))
+		fmt.Fprintln(e.log)
+		if err != nil {
+			clear(pass)
+			return nil, fmt.Errorf("read the passphrase: %w", err)
+		}
+		k, err := openLoginKey(path, b, pass)
+		clear(pass)
+		if errors.Is(err, sshx.ErrWrongPassphrase) && try < 3 {
+			e.logf("wrong passphrase, try again")
+			continue
+		}
+		return k, err
+	}
+}
+
+func openLoginKey(path string, key, pass []byte) (ssh.Signer, error) {
+	k, err := sshx.ParseLoginKey(key, pass)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	return k, nil
+}
+
+// readPassphraseFile reads the first line of a file (like --password-stdin
+// reads stdin); the caller clears the result.
+func readPassphraseFile(path string) ([]byte, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read the key passphrase: %w", err)
+	}
+	line := b
+	if i := bytes.IndexByte(b, '\n'); i >= 0 {
+		line = b[:i]
+	}
+	line = bytes.TrimSuffix(line, []byte("\r"))
+	pass := append([]byte(nil), line...)
+	clear(b)
+	return pass, nil
 }
 
 func cmdAdminList(ctx context.Context, e *env, args []string) error {

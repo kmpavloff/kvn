@@ -28,7 +28,8 @@ func cmdServerAdd(ctx context.Context, e *env, args []string) error {
 	name := fs.String("name", "", "server name (default: host)")
 	address := fs.String("address", "", "address clients connect to (default: host)")
 	pwStdin := fs.Bool("password-stdin", false, "read the SSH password (also used for sudo) from the first line of stdin")
-	identity := fs.String("identity", "", "SSH private key file for the initial login (e.g. a key the hoster installed)")
+	identity := fs.String("identity", "", "SSH private key file for the initial login (e.g. a key the hoster installed);\nif it is encrypted, kvn asks for its passphrase")
+	passFile := fs.String("identity-passphrase-file", "", "read the passphrase of the --identity key from the first line of this file\n(default: ask at the terminal)")
 	vlessPort := fs.Int("vless-port", 443, "VLESS+Reality port")
 	sni := fs.String("sni", adminops.DefaultSNI, "Reality camouflage server name (a TLS 1.3 site reachable from the server)")
 	dest := fs.String("dest", "", "Reality target host:port (default: SNI:443)")
@@ -40,6 +41,9 @@ func cmdServerAdd(ctx context.Context, e *env, args []string) error {
 	}
 	if *host == "" {
 		return usageError("server add: --host is required")
+	}
+	if *passFile != "" && *identity == "" {
+		return usageError("server add: --identity-passphrase-file needs --identity")
 	}
 	if *name == "" {
 		*name = *host
@@ -62,7 +66,7 @@ func cmdServerAdd(ctx context.Context, e *env, args []string) error {
 	}
 	var loginKeys []ssh.Signer
 	if *identity != "" {
-		k, err := loadLoginKey(*identity)
+		k, err := loadLoginKey(e, *identity, *passFile)
 		if err != nil {
 			return err
 		}
