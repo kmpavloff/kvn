@@ -4,6 +4,7 @@ import '../core/kvn_core.dart';
 import '../core/models.dart';
 import '../l10n/app_localizations.dart';
 import '../state/app_controller.dart';
+import 'admin_common.dart';
 import 'clients.dart';
 import 'common.dart';
 import 'format.dart';
@@ -202,6 +203,12 @@ class _ClientDetailScreenState extends State<ClientDetailScreen> with Loading<Cl
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                OverwriteNotes(
+                  padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+                  test: (n) =>
+                      (n.kind == 'client' && n.id == c.id) ||
+                      (n.kind == 'device' && d.devices.any((x) => x.id == n.id)),
+                ),
                 Card(
                   child: Padding(
                     padding: const EdgeInsets.all(20),

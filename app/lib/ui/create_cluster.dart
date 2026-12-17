@@ -27,6 +27,11 @@ class _CreateClusterScreenState extends State<CreateClusterScreen> {
   Future<void> _create() async {
     final name = _name.text.trim().isEmpty ? context.l.clusterNameDefault : _name.text.trim();
     final app = AppScope.read(context);
+    if (app.setupUnfinished) {
+      // Started before and left without a server: go on with the server.
+      await Navigator.of(context).pushReplacement(MaterialPageRoute<void>(builder: (_) => const AddServerScreen()));
+      return;
+    }
     setState(() {
       _busy = true;
       _error = null;

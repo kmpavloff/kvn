@@ -78,6 +78,104 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   bool get isAdmin => cluster?.initialized == true;
   bool get isClient => profile != null;
 
+  /// "Set up my own server" was started but no server exists yet: a
+  /// network of this app's own with nothing in it. The app does not show
+  /// the admin role for it (issue #16): the start choice stays, and
+  /// setting up continues with the server.
+  bool get setupUnfinished {
+    final c = cluster;
+    return c != null &&
+        c.initialized &&
+        c.root &&
+        c.servers == 0 &&
+        c.clients == 0 &&
+        c.devices == 0 &&
+        c.recovery == null;
+  }
+
+  /// The app manages a network (with at least a server or a person).
+  bool get adminReady => isAdmin && !setupUnfinished;
+
+  /// This app waits to become a second admin device (admin.join).
+  bool get joinPending => !isAdmin && cluster?.join != null;
+
+  /// The device's own access goes through the network this app manages.
+  bool get hasOwnAccess {
+    final p = profile;
+    return isAdmin && p != null && p.clusterId == cluster!.id && p.state != 'revoked';
+  }
+
+  /// The device has access that still works (whatever its network): an
+  /// invite replaces it only after the user confirmed that
+  /// ([acceptInvite] with `replace`).
+  bool get hasLiveAccess => profile != null && profile!.state != 'revoked' && !profileDamaged;
+
+  /// The device connects through another network than the one it
+  /// manages.
+  bool get foreignAccess => adminReady && profile != null && profile!.clusterId != cluster!.id;
+
+  /// Offer "Connect this device": a network with a server, and this
+  /// device does not use it (also when it connects through another
+  /// network: that access is replaced after a question).
+  bool get canConnectSelf => adminReady && (cluster?.servers ?? 0) > 0 && !hasOwnAccess;
+
+  /// Accepts an invitation (profile.accept). [replace]: the user confirmed
+  /// replacing access that still works. The core refuses that while its
+  /// VPN runs the device profile, so a VPN that is on is stopped first and
+  /// started again afterwards, through the new access, or through the old
+  /// one if the accept failed (the core then keeps the old access as it
+  /// was).
+  Future<ProfileState> acceptInvite(String link, {bool replace = false}) async {
+    final wasOn = replace && (vpn.state == 'running' || vpn.state == 'starting');
+    if (wasOn) await disconnectVpn();
+    try {
+      final p = ProfileState.fromJson(await core.call('profile.accept', {'link': link, if (replace) 'replace': true}));
+      setProfile(p);
+      return p;
+    } finally {
+      if (wasOn) await _reconnect();
+    }
+  }
+
+  /// Turns the VPN on again after [acceptInvite]; a failure leaves it off
+  /// (the connect button is there), the accept's own result stands.
+  Future<void> _reconnect() async {
+    try {
+      await connectVpn();
+    } catch (_) {
+      notifyListeners();
+    }
+  }
+
+  /// Every server refused this app's admin key (`admin_key_refused`):
+  /// revoked, the network moved to another key, or the clock is off. The
+  /// admin screens offer to forget the role (admin.leave).
+  bool adminAccessLost = false;
+
+  /// Notes of `record.overwritten` (another admin replaced a recent
+  /// change of this app), newest last.
+  final List<OverwriteNote> overwrites = [];
+  static const _maxOverwrites = 20;
+
+  /// The notes matching [test], newest first.
+  List<OverwriteNote> overwritesWhere(bool Function(OverwriteNote n) test) => overwrites.reversed.where(test).toList();
+
+  /// The wait of a pending join (admin.join_wait): one per app, kept here
+  /// so that the screen may close and open again.
+  Operation? joinOp;
+
+  /// The last `join` progress: `waiting`, `unreachable`, `granted`,
+  /// `syncing`; empty before the first.
+  String joinState = '';
+
+  /// Why the wait ended without the role (not `cancelled`).
+  CoreException? joinError;
+
+  /// The network this app joined (set when the wait succeeds).
+  ClusterState? joined;
+
+  StreamSubscription<CoreException>? _failureSub;
+
   /// The core's data directory (from the platform; for tests).
   String baseDir = '';
 
@@ -85,6 +183,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   /// [CoreTransport.open] (integration tests).
   Future<void> start({String? dataDir}) async {
     _events ??= core.events.listen(_onEvent);
+    _failureSub ??= core.failures.listen(_onFailure);
     _notices ??= platform.vpnNotices.listen((n) {
       vpnNotice = n;
       notifyListeners();
@@ -117,6 +216,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       phase = BootPhase.ready;
       bootError = null;
       await _loadServers();
+      if (joinPending) startJoinWait();
     } on CoreException catch (e) {
       phase = BootPhase.failed;
       bootError = e;
@@ -172,6 +272,89 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> reloadCluster() async {
     await _loadCluster();
     notifyListeners();
+  }
+
+  void _onFailure(CoreException e) {
+    if (e.code == ErrorCode.adminKeyRefused && isAdmin && !adminAccessLost) {
+      adminAccessLost = true;
+      notifyListeners();
+    }
+  }
+
+  /// Forgets the admin role of this device (admin.leave: the core sets the
+  /// admin data aside, nothing is deleted). [force]: also for the main
+  /// device (an unfinished setup).
+  Future<void> forgetAdminRole({bool force = false}) async {
+    await core.call('admin.leave', {if (force) 'force': true});
+    adminAccessLost = false;
+    overwrites.clear();
+    await reloadCluster();
+  }
+
+  /// Drops an unfinished "set up my own server" (no server, no person)
+  /// before another way in that needs an app without a network (joining
+  /// as an admin device, recovery).
+  Future<void> discardUnfinishedSetup() async {
+    if (!setupUnfinished) return;
+    await forgetAdminRole(force: true);
+  }
+
+  /// Starts (or restarts after a failure) the wait of a pending join;
+  /// nothing if it runs.
+  void startJoinWait() {
+    if (joinOp != null && !joinOp!.isFinished) return;
+    joinError = null;
+    joinState = '';
+    joined = null;
+    final op = core.start('admin.join_wait', {});
+    joinOp = op;
+    op.progress.listen((p) {
+      if (p is JoinProgress && p.state != joinState) {
+        joinState = p.state;
+        notifyListeners();
+      }
+    });
+    op.result.then(
+      (r) async {
+        if (joinOp != op) return;
+        await _loadCluster();
+        joined = cluster;
+        joinState = 'done';
+        notifyListeners();
+      },
+      onError: (Object e) async {
+        if (joinOp != op) return;
+        final err = e is CoreException ? e : CoreException('failed', '$e');
+        // `busy`: a wait started earlier still runs in the core (the app
+        // restarted its UI); its end comes as the cluster changes.
+        if (err.code != ErrorCode.cancelled) joinError = err;
+        await _loadCluster();
+        notifyListeners();
+      },
+    );
+    notifyListeners();
+  }
+
+  /// Cancels the pending join: its keys and state are deleted.
+  Future<void> cancelJoin() async {
+    final op = joinOp;
+    joinOp = null;
+    joinState = '';
+    joinError = null;
+    try {
+      await core.call('admin.join_cancel');
+    } on CoreException catch (e) {
+      if (e.code != ErrorCode.notFound) rethrow;
+    }
+    // admin.join_cancel ends the wait too; this only hurries it.
+    if (op != null && !op.isFinished) {
+      try {
+        await op.cancel();
+      } on CoreException {
+        // Ended meanwhile.
+      }
+    }
+    await reloadCluster();
   }
 
   /// Damaged admin data does not stop the app (the client side, the
@@ -279,6 +462,10 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       recentEvents.add(e);
     }
     switch (e.type) {
+      case 'record.overwritten':
+        if (overwrites.length == _maxOverwrites) overwrites.removeAt(0);
+        overwrites.add(OverwriteNote.fromJson(e.data, e.time?.toLocal() ?? DateTime.now()));
+        notifyListeners();
       case 'profile.changed':
         final st = e.data['state'];
         if (st is Map) {
@@ -416,6 +603,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   void dispose() {
     if (_observing) WidgetsBinding.instance.removeObserver(this);
     _events?.cancel();
+    _failureSub?.cancel();
     _links?.cancel();
     _notices?.cancel();
     _vpnStatus?.cancel();

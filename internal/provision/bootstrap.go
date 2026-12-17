@@ -43,13 +43,23 @@ const sshdReloadCmd = "systemctl reload ssh.service 2>/dev/null || systemctl rel
 // authorizeKeyCmd appends the authorized_keys line to root's
 // authorized_keys unless it is already there.
 func authorizeKeyCmd(authorizedKey []byte) (string, error) {
+	return authorizeKeyCmdAt(rootAuthorizedKeys, authorizedKey)
+}
+
+// authorizeKeyCmdAt is authorizeKeyCmd for the file at path. A file whose
+// last line has no final newline (some hosters write it so) gets one
+// first: else the line would be glued to the hoster's last key, breaking
+// both.
+func authorizeKeyCmdAt(path string, authorizedKey []byte) (string, error) {
 	line := strings.TrimSpace(string(authorizedKey))
 	if line == "" || strings.ContainsAny(line, "\n'") {
 		return "", errors.New("bad authorized key line")
 	}
-	return `set -e; umask 077; mkdir -p /root/.ssh; touch /root/.ssh/authorized_keys; ` +
-		`chmod 700 /root/.ssh; chmod 600 /root/.ssh/authorized_keys; ` +
-		`grep -qxF ` + sshx.Quote(line) + ` /root/.ssh/authorized_keys || echo ` + sshx.Quote(line) + ` >> /root/.ssh/authorized_keys`, nil
+	f := sshx.Quote(path)
+	return `set -e; umask 077; f=` + f + `; d=$(dirname "$f"); mkdir -p "$d"; touch "$f"; ` +
+		`chmod 700 "$d"; chmod 600 "$f"; ` +
+		`grep -qxF ` + sshx.Quote(line) + ` "$f" || { if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then echo >> "$f"; fi; ` +
+		`echo ` + sshx.Quote(line) + ` >> "$f"; }`, nil
 }
 
 // rootKeyLoginAllowed reports whether an effective PermitRootLogin value

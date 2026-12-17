@@ -28,16 +28,25 @@ class ClusterState {
       name = _str(j['name']),
       id = _str(j['id']),
       root = j['root'] == true,
+      ssh = j['ssh'] == true,
       servers = _int(j['servers']),
       clients = _int(j['clients']),
       devices = _int(j['devices']),
       adminKey = _str(j['admin_key']),
-      recovery = j['recovery'] is Map ? RecoveryState.fromJson((j['recovery'] as Map).cast<String, dynamic>()) : null;
+      recovery = j['recovery'] is Map ? RecoveryState.fromJson((j['recovery'] as Map).cast<String, dynamic>()) : null,
+      join = j['join'] is Map ? JoinState.fromJson((j['join'] as Map).cast<String, dynamic>()) : null;
 
   final bool initialized;
   final String name;
   final String id;
   final bool root;
+
+  /// This app can log in to servers over SSH: the main device, a
+  /// co-owner; not a helper (server.add, server.upgrade, cluster.takeover
+  /// answer `no_ssh_key`).
+  final bool ssh;
+
+  /// Servers of this app plus the other live nodes of the records.
   final int servers;
   final int clients;
   final int devices;
@@ -48,6 +57,38 @@ class ClusterState {
   /// Set when this app made the cluster by a root recovery: it can move
   /// more servers of the old cluster to the same root.
   final RecoveryState? recovery;
+
+  /// Set while this app joins a network as a second admin device
+  /// (admin.join; no cluster yet).
+  final JoinState? join;
+}
+
+/// `cluster.state` `join` and the answer of `admin.join`: a pending join
+/// as a second admin device. [request] is the `kvn://r/` link for the
+/// main device: shown as a QR and shared, never logged.
+class JoinState {
+  JoinState.fromJson(Map<String, dynamic> j)
+    : clusterId = _str(j['cluster_id']),
+      clusterName = _str(j['cluster_name']),
+      name = _str(j['name']),
+      platform = _str(j['platform']),
+      request = _str(j['request']),
+      keyId = _str(j['key_id']),
+      fingerprint = _str(j['fingerprint']),
+      expiresAt = _time(j['expires_at']),
+      ssh = j['ssh'] == true;
+
+  final String clusterId;
+  final String clusterName;
+  final String name;
+  final String platform;
+  final String request;
+  final String keyId;
+  final String fingerprint;
+  final DateTime? expiresAt;
+
+  /// The request asks for the server login (a co-owner).
+  final bool ssh;
 }
 
 /// `cluster.state` `recovery`: what is left of a root recovery.
@@ -63,26 +104,239 @@ class RecoveryState {
   final List<String> unrecovered;
 }
 
+/// The role of an admin key (docs/CORE-API.md, `admin.list`).
+enum AdminRole { main, coOwner, helper }
+
 /// An entry of `admin.list`.
 class AdminKeyInfo {
   AdminKeyInfo.fromJson(Map<String, dynamic> j)
     : id = _str(j['id']),
       root = j['root'] == true,
       revoked = j['revoked'] == true,
-      self = j['self'] == true;
+      self = j['self'] == true,
+      name = _str(j['name']),
+      platform = _str(j['platform']),
+      grantedAt = _time(j['granted_at']),
+      fingerprint = _str(j['fingerprint']),
+      ssh = j['ssh'] == true;
 
   final String id;
 
-  /// The cluster's root key ("main administrator"): it revokes the others.
+  /// The cluster's root key ("main device"): it grants and revokes the
+  /// others.
   final bool root;
   final bool revoked;
 
   /// This app's key.
   final bool self;
 
+  /// From the root's `admin_info` record; empty if there is none.
+  final String name;
+
+  /// `android`, `macos`, `cli` or empty.
+  final String platform;
+  final DateTime? grantedAt;
+
+  /// The key ID in groups (`a1b2 c3d4 e5f6 0718`), as people compare it.
+  final String fingerprint;
+
+  /// The key may log in to servers (the root; a co-owner).
+  final bool ssh;
+
+  AdminRole get role => root
+      ? AdminRole.main
+      : ssh
+      ? AdminRole.coOwner
+      : AdminRole.helper;
+
+  /// [fingerprint], or the ID grouped the same way (an older core).
+  String get printable => fingerprint.isNotEmpty ? fingerprint : groupHex(id);
+
   static List<AdminKeyInfo> listFromJson(Map<String, dynamic> j) => [
     for (final m in _list(j['admins'])) AdminKeyInfo.fromJson(m),
   ];
+}
+
+/// A hex ID in groups of four (`088f ac5a 9ab9 87f7`), as the core shows
+/// fingerprints: easier to compare by eye or read aloud.
+String groupHex(String hex) {
+  final b = StringBuffer();
+  for (var i = 0; i < hex.length; i += 4) {
+    if (i > 0) b.write(' ');
+    b.write(hex.substring(i, i + 4 > hex.length ? hex.length : i + 4));
+  }
+  return b.toString();
+}
+
+/// An admin invitation of the main device (`admin.pair`, `admin.pairings`).
+class Pairing {
+  Pairing.fromJson(Map<String, dynamic> j)
+    : pairingId = _str(j['pairing_id']),
+      link = _str(j['link']),
+      expiresAt = _time(j['expires_at']),
+      ssh = j['ssh'] == true,
+      name = _str(j['name']),
+      nodes = [for (final n in (j['nodes'] as List?) ?? const []) '$n'];
+
+  final String pairingId;
+
+  /// `kvn://a/...` (only in the answer of admin.pair): the QR payload; it
+  /// holds the pairing secret, so it is never logged.
+  final String link;
+  final DateTime? expiresAt;
+
+  /// Offers the server login (a co-owner).
+  final bool ssh;
+  final String name;
+  final List<String> nodes;
+
+  static List<Pairing> listFrom(Map<String, dynamic> r) => _list(r['pairings']).map(Pairing.fromJson).toList();
+}
+
+/// `admin.inspect_request`: what a `kvn://r/` answer says, for the
+/// confirmation on the main device.
+class AdminRequestInfo {
+  AdminRequestInfo.fromJson(Map<String, dynamic> j)
+    : name = _str(j['name']),
+      platform = _str(j['platform']),
+      keyId = _str(j['key_id']),
+      fingerprint = _str(j['fingerprint']),
+      ssh = j['ssh'] == true,
+      pairingId = _str(j['pairing_id']),
+      valid = j['valid'] != false,
+      error = _str(j['error']),
+      message = _str(j['message']);
+
+  final String name;
+  final String platform;
+  final String keyId;
+  final String fingerprint;
+
+  /// The device gets the server login (a co-owner).
+  final bool ssh;
+  final String pairingId;
+
+  /// False: admin.grant would refuse with [error].
+  final bool valid;
+  final String error;
+  final String message;
+}
+
+/// `admin.inspect_link`: what a `kvn://a/` invitation says, before
+/// joining.
+class AdminLinkInfo {
+  AdminLinkInfo.fromJson(Map<String, dynamic> j)
+    : clusterId = _str(j['cluster_id']),
+      clusterName = _str(j['cluster_name']),
+      name = _str(j['name']),
+      expiresAt = _time(j['expires_at']),
+      expired = j['expired'] == true,
+      ssh = j['ssh'] == true,
+      nodes = _list(j['nodes']).map((n) => _str(n['address'])).toList();
+
+  final String clusterId;
+  final String clusterName;
+
+  /// The suggested name of this device.
+  final String name;
+  final DateTime? expiresAt;
+  final bool expired;
+
+  /// The invitation offers the server login (a co-owner).
+  final bool ssh;
+  final List<String> nodes;
+}
+
+/// `admin.revoke_plan`: what revoking a key does.
+class RevokePlan {
+  RevokePlan.fromJson(Map<String, dynamic> j)
+    : key = _str(j['key']),
+      name = _str(j['name']),
+      fingerprint = _str(j['fingerprint']),
+      discard = j['discard'] == true,
+      ssh = j['ssh'] == true,
+      items = _list(j['items']).map(RevokeItem.fromJson).toList();
+
+  final String key;
+  final String name;
+  final String fingerprint;
+  final bool discard;
+  final bool ssh;
+  final List<RevokeItem> items;
+}
+
+/// A record of the revoked key in [RevokePlan].
+class RevokeItem {
+  RevokeItem.fromJson(Map<String, dynamic> j)
+    : ref = _str(j['ref']),
+      group = _str(j['group']),
+      kind = _str(j['kind']),
+      id = _str(j['id']),
+      name = _str(j['name']),
+      client = _str(j['client']),
+      deleted = j['deleted'] == true,
+      keep = j['keep'] == true,
+      choice = j['choice'] == true,
+      needs = [for (final n in (j['needs'] as List?) ?? const []) '$n'];
+
+  /// `kind/id`, as `admin.revoke` `keep` takes it.
+  final String ref;
+
+  /// `servers`, `people`, `devices`, `service`, `admins`, `other`.
+  final String group;
+  final String kind;
+  final String id;
+  final String name;
+
+  /// A device's person.
+  final String client;
+
+  /// The key's version is a deletion.
+  final bool deleted;
+
+  /// Kept (signed again by the root) by default.
+  final bool keep;
+
+  /// The owner may change [keep].
+  final bool choice;
+
+  /// Refs of other items kept together with this one.
+  final List<String> needs;
+}
+
+/// One server of the SSH login change in `admin.grant` / `admin.revoke`.
+class SshServerResult {
+  SshServerResult.fromJson(Map<String, dynamic> j)
+    : server = _str(j['server']),
+      ok = j['ok'] == true,
+      error = _str(j['error']);
+
+  final String server;
+  final bool ok;
+  final String error;
+
+  static List<SshServerResult> listFrom(Object? v) => _list(v).map(SshServerResult.fromJson).toList();
+}
+
+/// Event `record.overwritten`: another admin replaced a change this app
+/// made in the last minutes.
+class OverwriteNote {
+  OverwriteNote.fromJson(Map<String, dynamic> j, this.time)
+    : kind = _str(j['kind']),
+      id = _str(j['id']),
+      name = _str(j['name']),
+      deleted = j['deleted'] == true,
+      by = _str(j['by']),
+      byName = _str(j['by_name']);
+
+  /// `client`, `policy`, `device`, `node`, `cluster`.
+  final String kind;
+  final String id;
+  final String name;
+  final bool deleted;
+  final String by;
+  final String byName;
+  final DateTime time;
 }
 
 /// An entry of `server.list`.
@@ -358,7 +612,8 @@ class InviteInfo {
 /// `profile.refresh`, event `profile.changed`); no credentials.
 class ProfileState {
   ProfileState.fromJson(Map<String, dynamic> j)
-    : clusterName = _str(j['cluster_name']),
+    : clusterId = _str(j['cluster_id']),
+      clusterName = _str(j['cluster_name']),
       deviceName = _str(j['device_name']),
       clientName = _str(j['client_name']),
       state = _str((j['status'] as Map?)?['state']),
@@ -373,6 +628,9 @@ class ProfileState {
       updatedAt = _time(j['updated_at']),
       lastError = _str(j['last_error']);
 
+  /// The network this device connects through (its root key ID; the same
+  /// value as [ClusterState.id] of the network's admin apps).
+  final String clusterId;
   final String clusterName;
   final String deviceName;
   final String clientName;

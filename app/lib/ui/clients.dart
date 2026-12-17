@@ -3,14 +3,20 @@ import 'package:material_ui/material_ui.dart';
 
 import '../core/models.dart';
 import '../state/app_controller.dart';
+import 'accept_invite.dart';
 import 'add_server.dart';
+import 'admin_common.dart';
 import 'client_detail.dart';
+import 'connect_self.dart';
 import 'common.dart';
 import 'format.dart';
 import 'messages.dart';
 import 'theme.dart';
 
-/// People of the cluster (client.list) with traffic and status.
+/// People of the cluster (client.list) with traffic and status; the
+/// network's name under the title, "Connect this device" while this
+/// device does not use the network, and an invitation reachable from here
+/// (issue #16).
 class ClientsScreen extends StatefulWidget {
   const ClientsScreen({super.key});
 
@@ -48,8 +54,17 @@ class _ClientsScreenState extends State<ClientsScreen> with Loading<ClientsScree
     final noServers = (app.cluster?.servers ?? 0) == 0;
     return Scaffold(
       appBar: AppBar(
-        title: Text(l.navClients),
-        actions: [IconButton(tooltip: l.refresh, onPressed: loading ? null : reload, icon: const Icon(Icons.refresh))],
+        title: NetworkTitle(title: l.navClients),
+        actions: [
+          IconButton(
+            key: const Key('clients.invite'),
+            tooltip: l.welcomeHaveInvite,
+            onPressed: () =>
+                Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AcceptInviteScreen())),
+            icon: const Icon(Icons.qr_code_scanner),
+          ),
+          IconButton(tooltip: l.refresh, onPressed: loading ? null : reload, icon: const Icon(Icons.refresh)),
+        ],
       ),
       floatingActionButton: (data?.isNotEmpty ?? false)
           ? FloatingActionButton.extended(
@@ -63,6 +78,22 @@ class _ClientsScreenState extends State<ClientsScreen> with Loading<ClientsScree
       body: SafeArea(
         child: Column(
           children: [
+            if (app.adminAccessLost)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: Constrained(child: LostAccessCard()),
+              ),
+            if (app.canConnectSelf)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: Constrained(child: ConnectSelfCard()),
+              ),
+            Constrained(
+              child: OverwriteNotes(
+                padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+                test: (n) => n.kind == 'client' || n.kind == 'policy' || n.kind == 'device',
+              ),
+            ),
             if (noServers)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -248,7 +279,12 @@ class _PolicyFieldsState extends State<PolicyFields> {
           controller: _quota,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
           inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]'))],
-          decoration: InputDecoration(labelText: l.policyQuota, suffixText: l.unitGB, helperText: l.policyQuotaHelp),
+          decoration: InputDecoration(
+            labelText: l.policyQuota,
+            suffixText: l.unitGB,
+            helperText: l.policyQuotaHelp,
+            helperMaxLines: 2,
+          ),
           onChanged: (_) => _emit(),
         ),
         const SizedBox(height: 16),
@@ -257,7 +293,12 @@ class _PolicyFieldsState extends State<PolicyFields> {
           controller: _devices,
           keyboardType: TextInputType.number,
           inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-          decoration: InputDecoration(labelText: l.policyDevices, helperText: l.policyDevicesHelp),
+          decoration: InputDecoration(
+            labelText: l.policyDevices,
+            hintText: l.policyDevicesHint,
+            helperText: l.policyDevicesHelp,
+            helperMaxLines: 2,
+          ),
           onChanged: (_) => _emit(),
         ),
         const SizedBox(height: 16),

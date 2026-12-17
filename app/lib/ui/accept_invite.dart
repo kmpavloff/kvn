@@ -4,6 +4,9 @@ import 'package:material_ui/material_ui.dart';
 import '../core/kvn_core.dart';
 import '../core/models.dart';
 import '../state/app_controller.dart';
+import 'admin_common.dart';
+import 'admin_join.dart';
+import 'admin_pair.dart';
 import 'common.dart';
 import 'format.dart';
 
@@ -14,7 +17,13 @@ String? extractInviteLink(String? text) => text == null ? null : _linkPattern.fi
 
 /// Accepting an invite: paste, open a file (text or QR image), scan a QR
 /// (Android) or a link opened by the system; then a confirmation with
-/// what the link says; then registration on the node.
+/// what the link says; then registration on the node. An admin invitation
+/// (`kvn://a/`) goes to the joining of this device as an admin device, a
+/// new admin device's answer (`kvn://r/`) to its confirmation on the main
+/// device. Reachable in every state: a device that already connects is
+/// told which access the invite would replace, and asked first; access
+/// that still works is replaced only after that yes (profile.accept with
+/// `replace`).
 class AcceptInviteScreen extends StatefulWidget {
   const AcceptInviteScreen({super.key, this.initialLink});
 
@@ -29,6 +38,7 @@ class _AcceptInviteScreenState extends State<AcceptInviteScreen> {
   String? _link;
   InviteInfo? _info;
   Object? _error;
+  String? _errorText;
   bool _busy = false;
 
   @override
@@ -52,7 +62,31 @@ class _AcceptInviteScreenState extends State<AcceptInviteScreen> {
       setState(() => _error = CoreException('invite_invalid', ''));
       return;
     }
+    final app = AppScope.read(context);
+    if (isAdminInvite(link)) {
+      await Navigator.pushReplacement(
+        context,
+        MaterialPageRoute<void>(builder: (_) => AdminJoinScreen(initialLink: link)),
+      );
+      return;
+    }
+    if (isAdminRequest(link)) {
+      if (app.cluster?.root == true) {
+        await Navigator.pushReplacement(
+          context,
+          MaterialPageRoute<void>(builder: (_) => AdminGrantScreen(request: link)),
+        );
+      } else {
+        final text = context.l.inviteIsAnswer;
+        setState(() {
+          _error = CoreException('pairing_invalid', '');
+          _errorText = text;
+        });
+      }
+      return;
+    }
     setState(() {
+      _errorText = null;
       _busy = true;
       _error = null;
     });
@@ -71,13 +105,24 @@ class _AcceptInviteScreenState extends State<AcceptInviteScreen> {
 
   Future<void> _accept() async {
     final app = AppScope.read(context);
+    final l = context.l;
+    final current = app.profile;
+    final replace = app.hasLiveAccess;
+    if (current != null && !app.profileDamaged) {
+      final ok = await confirm(
+        context,
+        title: l.inviteReplaceTitle,
+        text: replace ? l.inviteReplaceLiveText(current.clusterName) : l.inviteReplaceText(current.clusterName),
+        action: l.inviteReplaceAction,
+      );
+      if (!ok || !mounted) return;
+    }
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      final r = await app.core.call('profile.accept', {'link': _link});
-      app.setProfile(ProfileState.fromJson(r));
+      await app.acceptInvite(_link!, replace: replace);
       if (!mounted) return;
       showMessage(context, context.l.inviteAccepted);
       Navigator.of(context).popUntil((route) => route.isFirst);
@@ -160,7 +205,7 @@ class _AcceptInviteScreenState extends State<AcceptInviteScreen> {
           autocorrect: false,
           enableSuggestions: false,
           keyboardType: TextInputType.url,
-          decoration: InputDecoration(labelText: l.inviteLinkLabel, hintText: 'kvn://i/…'),
+          decoration: InputDecoration(labelText: l.inviteLinkLabel, hintText: 'kvn://…'),
           onSubmitted: (_) => _inspect(),
         ),
         const SizedBox(height: 12),
@@ -186,7 +231,7 @@ class _AcceptInviteScreenState extends State<AcceptInviteScreen> {
               ),
           ],
         ),
-        if (_error != null) ...[const SizedBox(height: 16), InlineError(error: _error!)],
+        if (_error != null) ...[const SizedBox(height: 16), InlineError(error: _error!, text: _errorText)],
         const SizedBox(height: 24),
         FilledButton(
           key: const Key('invite.continue'),
@@ -200,6 +245,8 @@ class _AcceptInviteScreenState extends State<AcceptInviteScreen> {
   Widget _confirmView(BuildContext context, InviteInfo info) {
     final l = context.l;
     final theme = Theme.of(context);
+    final app = AppScope.of(context);
+    final current = app.profileDamaged ? null : app.profile;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -225,6 +272,17 @@ class _AcceptInviteScreenState extends State<AcceptInviteScreen> {
           ),
         ),
         if (info.expired) ...[const SizedBox(height: 16), InlineError(error: CoreException('invite_expired', ''))],
+        if (current != null) ...[
+          const SizedBox(height: 16),
+          NoteCard(
+            key: const Key('invite.replaces'),
+            icon: Icons.swap_horiz,
+            tone: Tone.warn,
+            text: app.hasLiveAccess
+                ? l.inviteReplaceLiveNote(current.clusterName)
+                : l.inviteReplaceNote(current.clusterName),
+          ),
+        ],
         if (_error != null) ...[const SizedBox(height: 16), InlineError(error: _error!)],
         const SizedBox(height: 24),
         if (_busy) ...[

@@ -2,6 +2,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../state/app_controller.dart';
 import 'accept_invite.dart';
+import 'admin_common.dart';
+import 'admin_join.dart';
+import 'admin_pair.dart';
 import 'clients.dart';
 import 'common.dart';
 import 'connection.dart';
@@ -13,7 +16,9 @@ final rootNavigatorKey = GlobalKey<NavigatorState>();
 
 /// Chooses the top screen from what this app is: nothing yet (welcome),
 /// a client (connection screen only), an admin (clients, servers) or
-/// both. A family member with an invite never sees admin screens.
+/// both. A family member with an invite never sees admin screens; nor does
+/// an unfinished "set up my own server" (no server yet, issue #16): the
+/// start choice stays until a server exists.
 class Root extends StatefulWidget {
   const Root({super.key});
 
@@ -22,17 +27,26 @@ class Root extends StatefulWidget {
 }
 
 class _RootState extends State<Root> {
+  bool _joinShown = false;
+
   @override
   Widget build(BuildContext context) {
     final app = AppScope.of(context);
     if (app.pendingLink != null && app.phase == BootPhase.ready) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _openLink(app));
     }
+    // A join that waited when the app closed: its screen once at start.
+    if (app.phase == BootPhase.ready && app.joinPending && !_joinShown) {
+      _joinShown = true;
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => rootNavigatorKey.currentState?.push(MaterialPageRoute<void>(builder: (_) => const AdminJoinScreen())),
+      );
+    }
     return switch (app.phase) {
       BootPhase.starting => const _Splash(),
       BootPhase.failed => _BootError(app: app),
-      BootPhase.ready when !app.isAdmin && !app.isClient => const WelcomeScreen(),
-      BootPhase.ready when !app.isAdmin => const ConnectionScreen(standalone: true),
+      BootPhase.ready when !app.adminReady && !app.isClient => const WelcomeScreen(),
+      BootPhase.ready when !app.adminReady => const ConnectionScreen(standalone: true),
       BootPhase.ready => const HomeShell(),
     };
   }
@@ -40,8 +54,18 @@ class _RootState extends State<Root> {
   void _openLink(AppController app) {
     final link = app.consumeLink();
     if (link == null) return;
-    rootNavigatorKey.currentState?.push(MaterialPageRoute<void>(builder: (_) => AcceptInviteScreen(initialLink: link)));
+    rootNavigatorKey.currentState?.push(MaterialPageRoute<void>(builder: (_) => screenForLink(app, link)));
   }
+}
+
+/// The screen for a kvn:// link from the system, a QR or a paste: an
+/// invite of a device (`kvn://i/`), an admin invitation (`kvn://a/`, the
+/// joining of this device) or a new admin device's answer (`kvn://r/`, for
+/// the main device).
+Widget screenForLink(AppController app, String link) {
+  if (isAdminInvite(link)) return AdminJoinScreen(initialLink: link);
+  if (isAdminRequest(link) && app.cluster?.root == true) return AdminGrantScreen(request: link);
+  return AcceptInviteScreen(initialLink: link);
 }
 
 class _Splash extends StatelessWidget {

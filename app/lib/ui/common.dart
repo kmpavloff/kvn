@@ -49,7 +49,7 @@ mixin Loading<W extends StatefulWidget, T> on State<W> {
     if (d == null) {
       if (error != null) {
         return Center(
-          child: ErrorPanel(error: error!, onRetry: reload),
+          child: SingleChildScrollView(child: ErrorPanel(error: error!, onRetry: reload)),
         );
       }
       return const Center(child: CircularProgressIndicator());

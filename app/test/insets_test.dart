@@ -145,6 +145,8 @@ void main() {
       testWidgets('welcome and invite', (tester) async {
         await _pump(tester, device, {'cluster.state': (_) => clusterJson(), 'profile.state': notEnrolledFake});
         await _check(tester, device, 'welcome');
+        await tester.ensureVisible(find.byKey(const Key('welcome.invite')));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const Key('welcome.invite')));
         await tester.pumpAndSettle();
         await _check(tester, device, 'invite');

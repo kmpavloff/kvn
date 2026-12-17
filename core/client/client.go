@@ -303,11 +303,30 @@ func (c *Client) useDeviceKey(seed []byte) (ed25519.PrivateKey, error) {
 // A damaged state (ErrCorruptState) is replaced the same way: what it
 // held cannot be used any more. A damaged device key is replaced by a new
 // one then (the old enrollment needed it; a new one does not).
-func (c *Client) AcceptInvite(link string) (string, error) {
+//
+// Access that still works is refused (ErrAlreadyEnrolled); ReplaceWithInvite
+// replaces it.
+func (c *Client) AcceptInvite(link string) (string, error) { return c.accept(link, false) }
+
+// ReplaceWithInvite is AcceptInvite that also replaces access that still
+// works (the user confirmed it): the new invite is enrolled first, and only
+// then its profile replaces the stored one in a single write of the state
+// file, so a failed enrollment leaves the old access as it was. The device
+// key stays, as for revoked access: it is this installation's key, and a
+// retry after a lost answer proves the same key. The device record on the
+// old network is not touched (it is that network's admin's); the app only
+// forgets it, with the old network's servers, pinned server and root.
+func (c *Client) ReplaceWithInvite(link string) (string, error) { return c.accept(link, true) }
+
+func (c *Client) accept(link string, replace bool) (string, error) {
+	// A refresh that started on the old state must not save it over the
+	// new one: refreshes wait (refreshMu is taken before mu).
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if s, err := c.load(); err == nil {
-		if s.Status.State != clientapi.StateRevoked {
+		if s.Status.State != clientapi.StateRevoked && !replace {
 			return "", ErrAlreadyEnrolled
 		}
 	} else if !errors.Is(err, ErrNotEnrolled) && !errors.Is(err, ErrCorruptState) {

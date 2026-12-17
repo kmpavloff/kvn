@@ -95,6 +95,25 @@ class _RecoverScreenState extends State<RecoverScreen> {
     }
     final app = AppScope.read(context);
     final l = context.l;
+    if (app.setupUnfinished) {
+      // An unfinished "set up my own server" is a network of this app
+      // already (already_initialized); recovery needs an app without one.
+      final ok = await confirm(
+        context,
+        title: l.unfinishedDropTitle,
+        text: l.unfinishedDropText(app.cluster?.name ?? ''),
+        action: l.unfinishedDropAction,
+        destructive: true,
+      );
+      if (!ok || !mounted) return;
+      try {
+        await app.discardUnfinishedSetup();
+      } catch (e) {
+        if (mounted) showError(context, e);
+        return;
+      }
+      if (!mounted) return;
+    }
     final hosts = [for (final x in _logins) x.request()];
     setState(() {
       for (final x in _logins) {
@@ -179,7 +198,7 @@ class _RecoverScreenState extends State<RecoverScreen> {
           // steps came last.
           final fp = p.text.contains('trusting host key') ? _fingerprint.firstMatch(p.text)?.group(0) : null;
           if (fp != null && _current.isNotEmpty) _hostKeys[_current] = fp;
-        case DownloadProgress():
+        case DownloadProgress() || JoinProgress():
           break;
       }
     });

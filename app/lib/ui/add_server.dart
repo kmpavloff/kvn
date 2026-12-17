@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../core/kvn_core.dart';
 import '../state/app_controller.dart';
 import 'common.dart';
+import 'connect_self.dart';
 import 'format.dart';
 import 'messages.dart';
 import 'ssh_login.dart';
@@ -160,6 +161,8 @@ class _AddServerScreenState extends State<AddServerScreen> {
           if (p.text.contains('trusting host key')) _trustedKey = _fingerprint.firstMatch(p.text)?.group(0);
         case DownloadProgress():
           _download = p;
+        case JoinProgress():
+          break;
       }
     });
   }
@@ -310,6 +313,31 @@ class _AddServerScreenState extends State<AddServerScreen> {
         key: const Key('server.cancel'),
         onPressed: _cancelling ? null : _cancel,
         child: Text(_cancelling ? l.cancelling : l.cancel),
+      ),
+      // The first server: use it on this device too, in one step
+      // (issue #16).
+      _Phase.done when AppScope.of(context).canConnectSelf => Row(
+        children: [
+          Expanded(
+            child: OutlinedButton(
+              key: const Key('server.done'),
+              onPressed: () => Navigator.pop(context),
+              child: Text(l.later),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            flex: 2,
+            child: FilledButton(
+              key: const Key('server.connectSelf'),
+              onPressed: () => Navigator.pushReplacement(
+                context,
+                MaterialPageRoute<void>(builder: (_) => const ConnectSelfScreen()),
+              ),
+              child: Text(l.connectSelfAction),
+            ),
+          ),
+        ],
       ),
       _Phase.done => FilledButton(
         key: const Key('server.done'),
@@ -492,7 +520,7 @@ class _ResultCard extends StatelessWidget {
               InfoRow(label: l.serverHostKey, value: '${result['host_key']}', mono: true),
             for (final w in warnings) Text('⚠ $w', style: theme.textTheme.bodySmall),
             const SizedBox(height: 8),
-            Text(l.serverAddDoneNext),
+            Text(AppScope.of(context).canConnectSelf ? l.serverAddDoneConnectSelf : l.serverAddDoneNext),
           ],
         ),
       ),

@@ -82,7 +82,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(t.requestsOf('profile.accept').single['link'], testInvite);
       expect(find.text('Access is on'), findsOneWidget);
-      expect(find.text('Family'), findsOneWidget);
+      // The network in the title and as the row of the details (issue #16).
+      expect(find.text('Family'), findsNWidgets(2));
+      expect(find.text('Network'), findsOneWidget);
       expect(find.text('1.5 GB of 50 GB'), findsOneWidget);
       expect(find.text('Servers'), findsOneWidget); // the label of the servers row, not a tab
       expect(find.byType(NavigationRail), findsNothing);
@@ -537,11 +539,12 @@ void main() {
       'server.add': (r) => {'operation_id': r['operation_id']},
     };
 
+    // A network without a server is an unfinished setup: the start screen
+    // stays, and setting up continues with the server (issue #16).
     Future<String> startSetup(WidgetTester tester, FakeTransport t) async {
-      await tester.tap(find.text('Servers'));
-      await tester.pumpAndSettle();
-      expect(find.text('No servers yet'), findsOneWidget);
-      await tapKey(tester, 'servers.addFirst');
+      expect(find.text('Servers'), findsNothing);
+      expect(find.text('Continue setting up my server'), findsOneWidget);
+      await tapKey(tester, 'welcome.setup');
       await tester.pumpAndSettle();
       await tester.enterText(find.byKey(const Key('server.host')), '203.0.113.5');
       await tester.enterText(find.byKey(const Key('server.password')), 'hunter2-secret');
@@ -629,9 +632,7 @@ void main() {
           return {'operation_id': r['operation_id']};
         };
       final (t, _, _) = await pumpApp(tester, methods);
-      await tester.tap(find.text('Servers'));
-      await tester.pumpAndSettle();
-      await tapKey(tester, 'servers.addFirst');
+      await tapKey(tester, 'welcome.setup');
       await tester.pumpAndSettle();
       await tester.enterText(find.byKey(const Key('server.host')), '203.0.113.5');
       await tester.tap(find.text('SSH key'));
@@ -693,9 +694,7 @@ void main() {
             ? throw FakeError('identity_passphrase_needed', 'the identity_pem key is protected by a passphrase')
             : {'operation_id': r['operation_id']};
       final (t, _, _) = await pumpApp(tester, methods);
-      await tester.tap(find.text('Servers'));
-      await tester.pumpAndSettle();
-      await tapKey(tester, 'servers.addFirst');
+      await tapKey(tester, 'welcome.setup');
       await tester.pumpAndSettle();
       await tester.enterText(find.byKey(const Key('server.host')), '203.0.113.5');
       await tester.tap(find.text('SSH key'));
@@ -740,6 +739,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('The server is ready'), findsOneWidget);
       expect(c.cluster!.servers, 1);
+      // The first server: this device may use it at once.
+      expect(find.byKey(const Key('server.connectSelf')), findsOneWidget);
+      await tapKey(tester, 'server.done');
+      await tester.pumpAndSettle();
+      // A network with a server: the admin role shows now.
+      expect(find.text('Servers'), findsOneWidget);
+      expect(find.byKey(const Key('connectSelf.card')), findsOneWidget);
     });
 
     testWidgets('cancel', (tester) async {

@@ -5,7 +5,10 @@ import 'package:material_ui/material_ui.dart';
 import '../core/models.dart';
 import '../platform.dart';
 import '../state/app_controller.dart';
+import 'accept_invite.dart';
+import 'admin_join.dart';
 import 'common.dart';
+import 'connect_self.dart';
 import 'format.dart';
 import 'messages.dart';
 import 'server_sheet.dart';
@@ -77,6 +80,13 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
             onPressed: _refreshing ? null : _refresh,
             icon: _refreshing ? const ButtonSpinner() : const Icon(Icons.refresh),
           ),
+          IconButton(
+            key: const Key('connection.invite'),
+            tooltip: l.welcomeHaveInvite,
+            onPressed: () =>
+                Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AcceptInviteScreen())),
+            icon: const Icon(Icons.qr_code_scanner),
+          ),
           if (widget.standalone)
             IconButton(
               tooltip: l.navSettings,
@@ -98,6 +108,8 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
+                          const JoinPendingCard(),
+                          const ForeignAccessCard(),
                           _StatusCard(profile: p),
                           const SizedBox(height: 16),
                           _ConnectCard(
@@ -646,6 +658,7 @@ class _DetailsCard extends StatelessWidget {
               LinearProgressIndicator(value: (p.clientUsed / quota).clamp(0, 1).toDouble(), minHeight: 6),
             ],
             const SizedBox(height: 16),
+            if (p.clusterName.isNotEmpty) InfoRow(label: l.labelNetwork, value: p.clusterName),
             InfoRow(label: l.labelServers, value: p.servers.isEmpty ? '—' : p.servers.join(', ')),
             InfoRow(label: l.labelPerson, value: p.clientName),
             InfoRow(label: l.labelDevice, value: p.deviceName),

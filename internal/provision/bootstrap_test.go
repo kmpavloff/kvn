@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -235,12 +237,52 @@ func TestRootAuthError(t *testing.T) {
 
 func TestAuthorizeKeyCmd(t *testing.T) {
 	cmd, err := authorizeKeyCmd([]byte("ssh-ed25519 AAAA kvn\n"))
-	if err != nil || !strings.Contains(cmd, `grep -qxF 'ssh-ed25519 AAAA kvn' /root/.ssh/authorized_keys`) {
+	if err != nil || !strings.Contains(cmd, `f='/root/.ssh/authorized_keys'`) || !strings.Contains(cmd, `grep -qxF 'ssh-ed25519 AAAA kvn' "$f"`) {
 		t.Fatalf("%v %q", err, cmd)
 	}
 	for _, bad := range []string{"", "a'b", "a\nb"} {
 		if _, err := authorizeKeyCmd([]byte(bad)); err == nil {
 			t.Errorf("%q accepted", bad)
 		}
+	}
+}
+
+// The line is appended as a line of its own, also to a file whose last
+// line has no final newline (the hoster's key stays intact), and only
+// once.
+func TestAuthorizeKeyCmdFile(t *testing.T) {
+	_, hoster, _ := sshx.GenerateKey("hoster@console")
+	_, kvn, _ := sshx.GenerateKey("kvn-cluster-0123456789abcdef")
+	hl, kl := strings.TrimSpace(string(hoster)), strings.TrimSpace(string(kvn))
+	for name, content := range map[string]string{
+		"no final newline": `from="10.0.0.0/8" ` + hl,
+		"final newline":    `from="10.0.0.0/8" ` + hl + "\n",
+		"empty":            "",
+		"missing":          "-",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "ssh", "authorized_keys")
+			if content != "-" {
+				os.MkdirAll(filepath.Dir(path), 0o700)
+				os.WriteFile(path, []byte(content), 0o600)
+			}
+			cmd, err := authorizeKeyCmdAt(path, kvn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if out, err := (localShell{}).Run(context.Background(), cmd, nil); err != nil {
+					t.Fatalf("%v: %s", err, out)
+				}
+			}
+			got, _ := os.ReadFile(path)
+			want := kl + "\n"
+			if content != "" && content != "-" {
+				want = `from="10.0.0.0/8" ` + hl + "\n" + want
+			}
+			if string(got) != want {
+				t.Fatalf("authorized_keys:\n%q\nwant\n%q", got, want)
+			}
+		})
 	}
 }

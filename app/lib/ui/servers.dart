@@ -7,6 +7,7 @@ import '../core/models.dart';
 import '../l10n/app_localizations.dart';
 import '../state/app_controller.dart';
 import 'add_server.dart';
+import 'admin_common.dart';
 import 'common.dart';
 import 'format.dart';
 import 'messages.dart';
@@ -118,12 +119,23 @@ class _ServersScreenState extends State<ServersScreen> with Loading<ServersScree
     final l = context.l;
     final theme = Theme.of(context);
     final p = KvnTokens.of(context).palette;
+    final app = AppScope.of(context);
+    // A helper cannot log in to servers: no setup, no upgrade (no_ssh_key).
+    final helper = app.cluster?.ssh == false;
+    // A device that is not the main one, and no server answers it: maybe
+    // the network moved to a new key (docs/ADMINS.md, 12.4).
+    final h = _health;
+    final noneAnswers =
+        app.cluster?.root == false &&
+        h != null &&
+        h.isNotEmpty &&
+        h.values.every((x) => x.problem == 'unreachable' || x.problem == 'not_managed');
     return Scaffold(
       appBar: AppBar(
-        title: Text(l.navServers),
+        title: NetworkTitle(title: l.navServers),
         actions: [IconButton(tooltip: l.refresh, onPressed: loading ? null : reload, icon: const Icon(Icons.refresh))],
       ),
-      floatingActionButton: (data?.isNotEmpty ?? false)
+      floatingActionButton: (data?.isNotEmpty ?? false) && !helper
           ? FloatingActionButton.extended(
               heroTag: 'fab.servers',
               key: const Key('servers.add'),
@@ -139,19 +151,35 @@ class _ServersScreenState extends State<ServersScreen> with Loading<ServersScree
               ? EmptyState(
                   icon: Icons.dns_outlined,
                   title: l.serversEmptyTitle,
-                  text: l.serversEmptyText,
-                  action: FilledButton.icon(
-                    key: const Key('servers.addFirst'),
-                    onPressed: _add,
-                    icon: const Icon(Icons.add),
-                    label: Text(l.serverAddTitle),
-                  ),
+                  text: helper ? l.serversHelperNote : l.serversEmptyText,
+                  action: helper
+                      ? null
+                      : FilledButton.icon(
+                          key: const Key('servers.addFirst'),
+                          onPressed: _add,
+                          icon: const Icon(Icons.add),
+                          label: Text(l.serverAddTitle),
+                        ),
                 )
               : RefreshIndicator(
                   onRefresh: reload,
                   child: ListView(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 96),
                     children: [
+                      if (app.adminAccessLost)
+                        const Constrained(
+                          child: Padding(padding: EdgeInsets.only(bottom: 8), child: LostAccessCard()),
+                        )
+                      else if (noneAnswers)
+                        const Constrained(
+                          child: Padding(padding: EdgeInsets.only(bottom: 8), child: LostAccessCard(maybe: true)),
+                        ),
+                      Constrained(
+                        child: OverwriteNotes(
+                          padding: const EdgeInsets.fromLTRB(4, 0, 4, 8),
+                          test: (n) => n.kind == 'node',
+                        ),
+                      ),
                       for (final s in servers) Constrained(child: _card(context, s)),
                       if (servers.length == 1)
                         Constrained(
@@ -166,6 +194,26 @@ class _ServersScreenState extends State<ServersScreen> with Loading<ServersScree
                                 Expanded(
                                   child: Text(
                                     l.serversOneHint,
+                                    style: theme.textTheme.bodySmall?.copyWith(color: p.muted),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      if (helper)
+                        Constrained(
+                          child: Padding(
+                            key: const Key('servers.helperNote'),
+                            padding: const EdgeInsets.fromLTRB(4, 12, 4, 0),
+                            child: Row(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Icon(Icons.info_outline, size: 18, color: p.muted),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(
+                                    l.serversHelperNote,
                                     style: theme.textTheme.bodySmall?.copyWith(color: p.muted),
                                   ),
                                 ),
@@ -407,6 +455,10 @@ class _ServerDetailScreenState extends State<ServerDetailScreen> with Loading<Se
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  OverwriteNotes(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    test: (n) => n.kind == 'node' && n.id == s.nodeId,
+                  ),
                   _healthCard(context),
                   if (data?.peers.isNotEmpty ?? false) ...[const SizedBox(height: 16), _syncCard(context, data!)],
                   if (!s.managed) ...[

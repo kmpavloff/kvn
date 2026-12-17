@@ -7,13 +7,20 @@ import '../core/kvn_core.dart';
 import '../core/models.dart';
 import '../state/app_controller.dart';
 import 'accept_invite.dart';
+import 'add_server.dart';
+import 'admin_common.dart';
+import 'admin_join.dart';
 import 'admins.dart';
 import 'common.dart';
+import 'connect_self.dart';
 import 'create_cluster.dart';
 import 'recover.dart';
 
-/// Language, diagnostics, versions; the "other role" entries (accept an
-/// invite on an admin device, set up a server on a client device).
+/// Language, diagnostics, versions; the network this device manages (its
+/// name, ID and this device's role) and its admin devices; the "other
+/// role" entries: apply an invitation (in every state), connect this
+/// device to its own network, set up a server, join a network as an admin
+/// device, restore control.
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
 
@@ -59,16 +66,17 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                       ],
                     ),
                   ),
-                  if (app.isAdmin && cluster != null) ...[
+                  if (app.adminReady && cluster != null) ...[
                     SectionTitle(l.settingsNetwork),
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 16),
                       child: Column(
                         children: [
                           InfoRow(label: l.clusterNameLabel, value: cluster.name),
-                          InfoRow(label: l.clusterId, value: cluster.id, mono: true),
-                          InfoRow(label: l.clusterRole, value: cluster.root ? l.clusterRoleRoot : l.clusterRoleAdmin),
+                          InfoRow(label: l.networkId, value: groupHex(cluster.id), mono: true),
+                          InfoRow(label: l.clusterRole, value: roleName(l, myRole(app)!)),
                           InfoRow(label: l.xrayForServers, value: app.xrayBundled ? l.xrayBundled : l.xrayDownloaded),
+                          OverwriteNotes(test: (n) => n.kind == 'cluster'),
                         ],
                       ),
                     ),
@@ -80,6 +88,15 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                       onTap: () =>
                           Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AdminsScreen())),
                     ),
+                    if (app.canConnectSelf)
+                      ListTile(
+                        key: const Key('settings.connectSelf'),
+                        leading: const Icon(Icons.phone_android),
+                        title: Text(l.connectSelfTitle),
+                        subtitle: Text(l.connectSelfCardText),
+                        onTap: () =>
+                            Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const ConnectSelfScreen())),
+                      ),
                     if (cluster.recovery case final r? when r.unrecovered.isNotEmpty)
                       ListTile(
                         key: const Key('settings.recoverMore'),
@@ -91,23 +108,53 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                       ),
                   ],
                   SectionTitle(l.settingsMore),
-                  if (!app.isClient)
+                  // Always: a new invitation must be reachable also on a
+                  // device that connects already.
+                  ListTile(
+                    key: const Key('settings.invite'),
+                    leading: const Icon(Icons.mail_outline),
+                    title: Text(l.welcomeHaveInvite),
+                    subtitle: Text(app.isClient ? l.settingsInviteReplaceText : l.settingsInviteText),
+                    onTap: () =>
+                        Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AcceptInviteScreen())),
+                  ),
+                  if (!app.adminReady)
                     ListTile(
-                      leading: const Icon(Icons.mail_outline),
-                      title: Text(l.welcomeHaveInvite),
-                      subtitle: Text(l.settingsInviteText),
-                      onTap: () =>
-                          Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AcceptInviteScreen())),
-                    ),
-                  if (!app.isAdmin)
-                    ListTile(
+                      key: const Key('settings.setup'),
                       leading: const Icon(Icons.dns_outlined),
-                      title: Text(l.welcomeSetup),
-                      subtitle: Text(l.settingsSetupText),
-                      onTap: () =>
-                          Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const CreateClusterScreen())),
+                      title: Text(app.setupUnfinished ? l.welcomeSetupContinue : l.welcomeSetup),
+                      subtitle: Text(
+                        app.setupUnfinished
+                            ? l.welcomeSetupContinueText(cluster?.name ?? '')
+                            : l.settingsSetupText,
+                      ),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(
+                          builder: (_) =>
+                              app.setupUnfinished ? const AddServerScreen() : const CreateClusterScreen(),
+                        ),
+                      ),
                     ),
-                  if (!app.isAdmin)
+                  if (!app.adminReady && !app.joinPending)
+                    ListTile(
+                      key: const Key('settings.join'),
+                      leading: const Icon(Icons.add_moderator_outlined),
+                      title: Text(l.welcomeJoinAdmin),
+                      subtitle: Text(l.settingsJoinText),
+                      onTap: () =>
+                          Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AdminJoinScreen())),
+                    ),
+                  if (app.joinPending)
+                    ListTile(
+                      key: const Key('settings.joinPending'),
+                      leading: const Icon(Icons.hourglass_top),
+                      title: Text(l.joinPendingTitle(cluster?.join?.clusterName ?? '')),
+                      subtitle: Text(l.joinPendingText),
+                      onTap: () =>
+                          Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AdminJoinScreen())),
+                    ),
+                  if (!app.adminReady)
                     ListTile(
                       key: const Key('settings.recover'),
                       leading: const Icon(Icons.key_outlined),
@@ -180,7 +227,7 @@ Future<String> buildDiagnostics(AppController app) async {
       'locale': app.locale?.languageCode ?? 'system',
     },
     'core': await safe('core.version'),
-    'cluster': await safe('cluster.state'),
+    'cluster': _withoutLinks(await safe('cluster.state')),
     if (app.isAdmin) 'servers': await safe('server.list'),
     if (app.isAdmin) 'server_status': await safe('server.status'),
     'profile': app.isClient ? await safe('profile.state') : null,
@@ -192,6 +239,18 @@ Future<String> buildDiagnostics(AppController app) async {
     ],
   };
   return const JsonEncoder.withIndent('  ').convert(report);
+}
+
+/// cluster.state without the pending join's answer link (`kvn://r/`):
+/// links of the second admin device never leave in a report.
+Object? _withoutLinks(Object? state) {
+  if (state is! Map) return state;
+  final join = state['join'];
+  if (join is! Map) return state;
+  return {
+    ...state,
+    'join': {...join}..remove('request'),
+  };
 }
 
 /// Shows the diagnostics report before it leaves the device; save,

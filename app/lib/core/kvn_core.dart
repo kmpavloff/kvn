@@ -57,6 +57,10 @@ sealed class OperationProgress {
         total: (dl['total'] as num?)?.toInt() ?? -1,
       );
     }
+    final join = d['join'];
+    if (join is Map) {
+      return JoinProgress(state: join['state'] as String? ?? '', node: join['node'] as String? ?? '');
+    }
     final log = d['log'];
     if (log is String) return LogProgress(log);
     return null;
@@ -99,6 +103,17 @@ class LogProgress extends OperationProgress {
   const LogProgress(this.text);
 
   final String text;
+}
+
+/// The wait of `admin.join_wait` ([state]: `waiting` — the servers answer,
+/// no confirmation yet; `unreachable` — no server of the invitation
+/// answers; `granted` — the server [node] accepted this device's key;
+/// `syncing` — the records come from it).
+class JoinProgress extends OperationProgress {
+  const JoinProgress({required this.state, this.node = ''});
+
+  final String state;
+  final String node;
 }
 
 /// Download of an xray archive; [total] is -1 when unknown.
@@ -177,10 +192,15 @@ class KvnCore {
   final Random _random;
   late final StreamSubscription<String> _sub;
   final _events = StreamController<CoreEvent>.broadcast();
+  final _failures = StreamController<CoreException>.broadcast();
   final Map<String, Operation> _ops = {};
 
   /// All events of the core.
   Stream<CoreEvent> get events => _events.stream;
+
+  /// Every error of a call or an operation, as it happens: the app
+  /// watches for codes that concern it as a whole (`admin_key_refused`).
+  Stream<CoreException> get failures => _failures.stream;
 
   /// Opens the core; returns platform info (`platform`, `base_dir`,
   /// `xray_bundled`).
@@ -198,7 +218,12 @@ class KvnCore {
   /// Like [call], also returning the log lines of the call.
   Future<CallResult> callWithLog(String method, [Map<String, Object?>? params]) async {
     final raw = await _transport.call(method, jsonEncode(params ?? const {}));
-    return decodeEnvelope(raw);
+    try {
+      return decodeEnvelope(raw);
+    } on CoreException catch (e) {
+      if (!_failures.isClosed) _failures.add(e);
+      rethrow;
+    }
   }
 
   /// Starts a long operation. Errors of the request itself (e.g. `busy`,
@@ -224,6 +249,7 @@ class KvnCore {
   Future<void> dispose() async {
     await _sub.cancel();
     await _events.close();
+    await _failures.close();
   }
 
   void _onEvent(String raw) {
@@ -246,7 +272,9 @@ class KvnCore {
           case 'operation.failed':
             _ops.remove(op.id);
             final err = (ev.data['error'] as Map?) ?? const {};
-            op._finish(null, CoreException(err['code'] as String? ?? 'failed', err['message'] as String? ?? ''));
+            final e = CoreException(err['code'] as String? ?? 'failed', err['message'] as String? ?? '');
+            if (!_failures.isClosed) _failures.add(e);
+            op._finish(null, e);
         }
       }
     }

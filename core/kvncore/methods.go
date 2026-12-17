@@ -402,6 +402,13 @@ type linkReq struct {
 	Link string `json:"link"`
 }
 
+type acceptReq struct {
+	Link string `json:"link"`
+	// Replace: also replace access that still works (the user confirmed
+	// it); without it such access is refused with already_enrolled.
+	Replace bool `json:"replace,omitempty"`
+}
+
 type refreshReq struct {
 	// Server: ask this profile server first ("vless:<node ID>"): the one
 	// a VPN running outside this core (the Apple extension) goes through.
@@ -738,11 +745,21 @@ func (c *Core) register() {
 
 	// profile (client side)
 	d.Register("profile.inspect", method(c, func(ctx context.Context, r *linkReq) (any, error) { return inspectInvite(r.Link) }))
-	d.Register("profile.accept", method(c, func(ctx context.Context, r *linkReq) (any, error) {
-		if _, err := profile.ParseInviteLink(strings.TrimSpace(r.Link)); err != nil {
+	d.Register("profile.accept", method(c, func(ctx context.Context, r *acceptReq) (any, error) {
+		link := strings.TrimSpace(r.Link)
+		if _, err := profile.ParseInviteLink(link); err != nil {
 			return nil, callapi.Errorf(CodeInviteInvalid, "not a valid kvn invite link: %v", err)
 		}
-		return c.profileResult(c.client.AcceptInvite(strings.TrimSpace(r.Link)))
+		if !r.Replace {
+			return c.profileResult(c.client.AcceptInvite(link))
+		}
+		// The VPN of this core runs the device profile being replaced: the
+		// app stops it first (simplest and predictable; a VPN started
+		// meanwhile follows the new profile, as after any accept).
+		if st := c.vpn.Status(); st.Source == vpnhost.SourceEnrolled && st.State != "stopped" && st.State != "failed" {
+			return nil, callapi.Errorf(vpnhost.CodeRunning, "the VPN is %s with this device's access; stop it before replacing that access", st.State)
+		}
+		return c.profileResult(c.client.ReplaceWithInvite(link))
 	}))
 	d.Register("profile.refresh", method(c, func(ctx context.Context, r *refreshReq) (any, error) {
 		if e := c.vpn.RunningWith(vpnhost.SourceEnrolled); e != nil {

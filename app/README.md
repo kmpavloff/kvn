@@ -47,7 +47,12 @@ app/
                  errors.dart (коды ошибок), models.dart (типы ответов)
     state/       AppController (ChangeNotifier) и AppScope (InheritedNotifier)
     ui/          экраны: welcome, accept_invite, connection, create_cluster, add_server, servers,
-                 clients, client_detail, new_device, settings; theme (палитра и тема), common, format, messages
+                 clients, client_detail, new_device, settings, recover; connect_self («Подключить это
+                 устройство» без приглашения, issue #16); второе устройство админа (docs/ADMINS.md, п. 8):
+                 admins (список, приглашения, переименование), admin_pair (приглашение kvn://a/, ответ
+                 kvn://r/, подтверждение с отпечатком), admin_join (вступление и ожидание), admin_revoke
+                 (отзыв с планом), takeover («стать главным»), admin_common (ссылки, отпечаток, роли,
+                 потерянная роль, заметки о перезаписи); theme (палитра и тема), common, format, messages
     l10n/        app_en.arb, app_ru.arb
     platform.dart  каналы kvn/platform (информация, файлы, QR, «Поделиться», ссылки kvn://)
                    и kvn/vpn (системный VPN: подключить, отключить, почему выключился сам)

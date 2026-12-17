@@ -424,6 +424,11 @@ func TestAdminRevokeCoOwner(t *testing.T) {
 		t.Fatal("vps2 kept the revoked line")
 	}
 	c.set(c.vdown, "vps2", false)
+	// Its commands: refused inside VLESS, and over SSH after that: the
+	// key is refused (admin_key_refused), not "no answer" or the local
+	// copy without a word.
+	_, err = b.a.ClientList(b.ctx)
+	codeIs(t, err, CodeAdminKeyRefused)
 
 	// A helper had no login: nothing pending.
 	res, err = c.a.AdminRevoke(ctx, hg.Key, false, nil)
@@ -753,4 +758,51 @@ func TestAdminTakeoverRefused(t *testing.T) {
 	if !bytes.Equal([]byte(c.agent("vps1").Replica().ClusterID()), []byte(mustClusterID(t, c))) {
 		t.Fatal("vps1 moved")
 	}
+}
+
+// A server another admin installed, which this home has not seen yet, is
+// reached by the first command that syncs and brings its records (node,
+// server_ssh), not only by the next one: it counts in the delivery, and
+// the command may name it.
+func TestAdminServerLearnedInSync(t *testing.T) {
+	c := readyCluster(t, "vps1", "vps2", "vps3")
+	describeServers(t, c)
+	ctx := c.ctx
+	// The root home forgets vps3, as if another admin had installed it.
+	id3 := c.agents["vps3"].Identity().NodeID()
+	if err := c.h.RemoveServer("vps3"); err != nil {
+		t.Fatal(err)
+	}
+	rep, _ := c.h.Replica()
+	root, _ := c.h.RootKey()
+	fresh := state.NewReplica(root)
+	var keep []state.Record
+	for _, r := range rep.Records() {
+		if r.ID != id3 {
+			keep = append(keep, r)
+		}
+	}
+	if _, errs := fresh.ApplyAll(keep); len(errs) > 0 {
+		t.Fatal(errs[0])
+	}
+	if err := c.h.SaveReplica(fresh); err != nil {
+		t.Fatal(err)
+	}
+	c.a.AgentBinary = func(string) ([]byte, error) { return []byte("agent"), nil }
+	c.a.UpgradeSyncTimeout = 200 * time.Millisecond
+	c.a.Upgrade = func(ctx context.Context, cfg provision.Config) (*provision.Result, error) {
+		return &provision.Result{}, nil
+	}
+	inSync(c)
+	c.set(c.vdown, "vps3", true) // its health comes over SSH, from the test's agent API
+	c.log.text()
+	if _, err := c.a.ServerUpgrade(ctx, ServerUpgradeRequest{Names: []string{"vps3"}}); err != nil {
+		t.Fatalf("upgrade of a server learned in the sync: %v\n%s", err, c.log.text())
+	}
+	c.set(c.vdown, "vps3", false)
+	mustContain(t, c.log.text(), "vps3 over SSH")
+	if _, err := c.a.ClientAdd(ctx, "bob", Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, c.log.text(), "delivered to 3 of 3 servers")
 }

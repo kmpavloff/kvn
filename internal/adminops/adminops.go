@@ -348,7 +348,10 @@ func (a *Admin) connectWith(ctx context.Context, srv admin.Server, ch *channel) 
 	s, err := a.connectSSH(ctx, srv)
 	if err != nil {
 		if vErr != nil {
-			return nil, fmt.Errorf("%w (inside VLESS: %v)", err, vErr)
+			// Both wrapped: a node that refused this home's key inside
+			// VLESS still counts as refusing it (admin_key_refused) when
+			// the SSH login after it fails too (a revoked co-owner).
+			return nil, fmt.Errorf("%w (inside VLESS: %w)", err, vErr)
 		}
 		return nil, err
 	}
@@ -551,6 +554,13 @@ func (a *Admin) open(ctx context.Context, online bool) (*cluster, error) {
 			}
 		}
 	}
+	// The sync may have brought servers this home did not know: another
+	// admin installed one (its node and server_ssh records). They are
+	// reached now as well, not only from the next command on: delivery
+	// counts them, and an operation may name them.
+	if len(c.sessions) > 0 {
+		refused += c.connectLearned(ctx, ch != nil)
+	}
 	c.logPaths()
 	if len(c.sessions) == 0 && refused > 0 {
 		// Every node that answered inside VLESS refused this home's key
@@ -565,6 +575,64 @@ func (a *Admin) open(ctx context.Context, online bool) (*cluster, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// connectLearned adds to c the servers and remote nodes of the records
+// that were not there when open listed them (the sync brought them),
+// connects to them and syncs; vless tells whether the admin channel
+// inside VLESS is used. It returns how many of them refused this home's
+// key. The caller holds a.mu.
+func (c *cluster) connectLearned(ctx context.Context, vless bool) (refused int) {
+	known := map[string]bool{}
+	for _, s := range c.all() {
+		known[s.NodeID] = true
+	}
+	servers, err := c.a.serverList(c.rep)
+	if err != nil {
+		c.logf("warning: %v", err)
+		return 0
+	}
+	var learned []admin.Server
+	for _, s := range servers {
+		if !known[s.NodeID] {
+			known[s.NodeID] = true
+			c.servers = append(c.servers, s)
+			learned = append(learned, s)
+		}
+	}
+	view, _ := model.NewView(c.rep)
+	var ch *channel
+	if vless {
+		ch = &channel{priv: c.priv, clusterID: c.rep.ClusterID(), view: view}
+		for _, id := range unmanagedNodes(view, c.servers) {
+			if n := view.Nodes[id]; !known[id] && n.VLESS != nil {
+				known[id] = true
+				s := admin.Server{Name: n.Name, NodeID: id}
+				c.remote = append(c.remote, s)
+				learned = append(learned, s)
+			}
+		}
+	}
+	if len(learned) == 0 {
+		return 0
+	}
+	sessions, errs := c.a.connectAll(ctx, learned, ch)
+	for i, srv := range learned {
+		if errs[i] != nil {
+			c.logf("warning: %v", errs[i])
+			if keyRefused(errs[i]) {
+				refused++
+			}
+			continue
+		}
+		if err := c.sync(ctx, sessions[i]); err != nil {
+			c.logf("warning: %s: sync: %v", srv.Name, err)
+			sessions[i].Close()
+			continue
+		}
+		c.sessions = append(c.sessions, sessions[i])
+	}
+	return refused
 }
 
 // ensurePeering creates the peering record (the node-to-node credential,

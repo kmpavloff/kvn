@@ -184,8 +184,6 @@
   "clusterNameHelp": "People see it in the app; you can use any name",
   "clusterId": "Network ID",
   "clusterRole": "This device",
-  "clusterRoleRoot": "Main administrator",
-  "clusterRoleAdmin": "Administrator",
   "serversEmptyTitle": "No servers yet",
   "serversEmptyText": "The VPN runs on your own server. Add one: the app connects to it and installs everything.",
   "serverAddTitle": "Add server",
@@ -314,7 +312,7 @@
   },
   "serverRemoveText": "Devices stop using this server and move to the other servers. Its traffic this month still counts, and apps that joined through it keep working. If the server answers, kvn is removed from it.",
   "clientsEmptyTitle": "Nobody here yet",
-  "clientsEmptyText": "Add the first person — for example, yourself. Then add their devices and send the invites.",
+  "clientsEmptyText": "People are those who use your VPN. Add a person, then their devices: each device gets an invitation to open in kvn. To use the VPN on this device, “Connect this device” is enough.",
   "clientsNoServerTitle": "Add a server first",
   "clientsNoServerText": "Invites need at least one working server.",
   "clientAdd": "Add person",
@@ -351,9 +349,9 @@
   "policyTitle": "Limits",
   "policyEdit": "Change limits",
   "policyQuota": "Traffic per month",
-  "policyQuotaHelp": "Empty: no limit",
-  "policyDevices": "Devices",
-  "policyDevicesHelp": "Most devices at once; empty: no limit",
+  "policyQuotaHelp": "In gigabytes. Empty: no limit",
+  "policyDevices": "How many devices can connect",
+  "policyDevicesHelp": "A number. Empty: no limit. Devices are added on the person’s screen.",
   "policyExpiry": "Access until",
   "policyExpiryHelp": "After this date access stops",
   "policyPickDate": "Choose date",
@@ -465,7 +463,7 @@
   "settingsNetwork": "Your network",
   "settingsMore": "More",
   "settingsAbout": "About",
-  "settingsInviteText": "Use the VPN on this device too",
+  "settingsInviteText": "Use the VPN on this device with an invitation",
   "settingsSetupText": "Become the administrator of your own network",
   "xrayForServers": "Server software",
   "xrayBundled": "Included in the app",
@@ -1488,38 +1486,600 @@
   "settingsAdmins": "Administrators",
   "settingsAdminsText": "Who can change the network",
   "adminsTitle": "Administrators",
-  "adminsIntro": "Each administrator device has its own key. The main administrator’s key was made with the network (or when control was restored); it can revoke the others.",
+  "adminsIntro": "These devices can manage the network. Each has its own key; the main device adds and removes the others. Compare the code of a device with what its screen shows.",
   "adminThisDevice": "This device",
   "adminRevoked": "Revoked",
   "adminRevoke": "Revoke",
-  "adminRevokeTitle": "Revoke this administrator?",
-  "adminRevokeText": "The key {id} loses control of the network on every server at once and cannot be given it again. People and devices it added stay: this device takes them over.",
-  "@adminRevokeText": {
+  "recoverPasswordHelp": "The root password from the hoster, or the password of the user with sudo.",
+  "adminDeviceName": "Device name",
+  "adminFingerprint": "Device code",
+  "adminRename": "Rename",
+  "adminRenamed": "Name saved",
+  "adminRenameTitle": "Name of the administrator device",
+  "adminRoleMain": "Main device",
+  "adminRoleCoOwner": "Co-owner",
+  "adminRoleHelper": "Helper",
+  "adminUnnamed": "Device without a name",
+  "adminsAdd": "Add an administrator device",
+  "adminsAcceptAnswer": "Accept the new device’s code",
+  "adminsCoOwnerNote": "If the main device is lost, this device can become the main one without server passwords.",
+  "adminsMainLost": "Main device lost?",
+  "adminsHelperNote": "If the main device is lost, control can only be restored with the servers’ root passwords.",
+  "pairingsTitle": "Invitations waiting",
+  "pairingFor": "{name} · {role}",
+  "@pairingFor": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "role": {
+        "type": "String"
+      }
+    }
+  },
+  "pairingValidUntil": "Valid until {time}",
+  "@pairingValidUntil": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "pairingCancelTitle": "Cancel this invitation?",
+  "pairingCancelText": "Nobody will be able to use it to become an administrator.",
+  "pairingCancelAction": "Cancel the invitation",
+  "pairIntro": "Another device of yours (a phone, a Mac, a computer with the kvn command) will be able to manage this network with its own key. The key never leaves the device.",
+  "pairRoleTitle": "What the device may do",
+  "pairCoOwnerText": "Manages people, devices and servers, and sets up and updates servers. If this device is lost, it becomes the main one without passwords. Only for your own devices.",
+  "pairHelperText": "Manages people, devices and servers, but cannot set up servers. For someone who helps you.",
+  "pairNameLabel": "Name of the new device (optional)",
+  "pairNameHint": "e.g. Mac",
+  "pairNameHelp": "The new device can change it",
+  "pairCreate": "Create an invitation",
+  "pairShowText": "On the new device, open kvn, choose “Add this device to my network” and scan this code (or open the link).",
+  "pairValidUntil": "one-time, valid until {time}",
+  "@pairValidUntil": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "pairShareText": "Invitation to manage the kvn network. Open it in the kvn app on your other device:\n{link}",
+  "@pairShareText": {
+    "placeholders": {
+      "link": {
+        "type": "String"
+      }
+    }
+  },
+  "pairHowTo": "The new device then shows its own code. Bring it here: scan it, paste it or open it as a file. Whoever gets this invitation can ask for access, so you will compare a short code before giving it.",
+  "pairNext": "Next: the new device’s code",
+  "answerTitle": "Code of the new device",
+  "answerIntro": "The new device shows a QR code and a link after it opened your invitation. Scan it, paste the link or open it as a file.",
+  "answerLabel": "Code of the new device",
+  "answerScanPrompt": "Point the camera at the new device’s QR code",
+  "answerClipboardEmpty": "There is no kvn link in the clipboard",
+  "answerNotRequest": "This is not the code of a new administrator device. It starts with kvn://r/.",
+  "grantTitle": "New administrator device",
+  "grantNewDevice": "“{name}”, {platform}",
+  "@grantNewDevice": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      },
+      "platform": {
+        "type": "String"
+      }
+    }
+  },
+  "grantCompareText": "This code must be the same as on the new device’s screen.",
+  "grantCanCoOwner": "Will be able to manage people, devices and servers and log in to the servers as root.",
+  "grantCanHelper": "Will be able to manage people, devices and servers.",
+  "grantWarning": "Confirm only if this is your device and the codes match. If the code came by a messenger, compare it by voice or in person.",
+  "grantCompared": "I compared the code with the new device’s screen: it is the same",
+  "grantAction": "Give access",
+  "grantRunning": "Saving on the servers…",
+  "grantDone": "Access given to “{name}”",
+  "@grantDone": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "grantDelivered": "Saved on {done} of {total} servers.",
+  "@grantDelivered": {
+    "placeholders": {
+      "done": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "grantSshServers": "Server login: {servers}",
+  "@grantSshServers": {
+    "placeholders": {
+      "servers": {
+        "type": "String"
+      }
+    }
+  },
+  "grantSshPending": "Not reached for the login: {servers}. The login is added there at the next login of the main device or a co-owner.",
+  "@grantSshPending": {
+    "placeholders": {
+      "servers": {
+        "type": "String"
+      }
+    }
+  },
+  "grantNotDelivered": "No server could be reached right now. The access is saved here and goes to the servers with your next change; the new device waits for it.",
+  "grantNext": "The new device finishes by itself in a few seconds.",
+  "joinTitle": "Add this device to my network",
+  "joinIntro": "This device will manage your network together with the main device. On the main device: Settings → Administrators → “Add an administrator device”. Then scan the code it shows, paste the link or open it as a file.",
+  "joinLinkLabel": "Invitation link",
+  "joinScanPrompt": "Point the camera at the main device’s QR code",
+  "joinClipboardEmpty": "There is no kvn link in the clipboard",
+  "joinNotInvite": "This is not an administrator invitation. It starts with kvn://a/.",
+  "joinNetwork": "Network “{name}”",
+  "@joinNetwork": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "joinNetworkId": "Network ID {id}",
+  "@joinNetworkId": {
     "placeholders": {
       "id": {
         "type": "String"
       }
     }
   },
-  "adminRevokeDiscard": "The device may be in the wrong hands",
-  "adminRevokeDiscardText": "Also undo everything this key did: what it added or changed is removed from every server, and devices it added stop working.",
-  "adminRevokedKept": "Administrator revoked. Changes taken over by this device: {count}",
-  "@adminRevokedKept": {
+  "networkId": "Network ID",
+  "joinCheckNetwork": "Make sure this is your network: the main device shows the same ID in Settings → Your network. An invitation of someone else’s network would make this device manage theirs.",
+  "joinWillCoOwner": "This device will become a co-owner: it will manage people, devices and servers, set up servers and, if the main device is lost, become the main one.",
+  "joinWillHelper": "This device will become a helper: it will manage people, devices and servers.",
+  "joinSshSwitch": "Log in to servers",
+  "joinSshSwitchText": "Turn off if this device should not set up servers",
+  "joinNameLabel": "Name of this device",
+  "joinNameHelp": "The main device sees it in the list of administrators",
+  "joinNameRequired": "Enter a name for this device",
+  "joinStart": "Continue",
+  "joinShowText": "Show this code on the main device: it scans it in “Code of the new device”. Or send the link.",
+  "joinFingerprintText": "The main device shows the same code before it gives access: compare them.",
+  "joinShareText": "Code of my new kvn administrator device:\n{link}",
+  "@joinShareText": {
+    "placeholders": {
+      "link": {
+        "type": "String"
+      }
+    }
+  },
+  "joinStateWaiting": "Waiting for confirmation on the main device…",
+  "joinStateUnreachable": "No connection with the servers; trying again…",
+  "joinStateGranted": "Confirmed. Getting the network’s data…",
+  "joinCanClose": "You can close the app: the wait goes on.",
+  "joinCancelTitle": "Stop adding this device?",
+  "joinCancelText": "This device forgets its code. To add it later, the main device makes a new invitation.",
+  "joinCancelAction": "Stop adding",
+  "joinReplaceTitle": "Another invitation is waiting",
+  "joinReplaceText": "This device is already waiting to join the network “{name}”. Stop that and use this invitation?",
+  "@joinReplaceText": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "joinReplaceAction": "Use this invitation",
+  "joinDone": "This device now manages “{name}”",
+  "@joinDone": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "joinDoneId": "Network ID {id}",
+  "@joinDoneId": {
+    "placeholders": {
+      "id": {
+        "type": "String"
+      }
+    }
+  },
+  "joinErrUnreachable": "The servers of the invitation did not answer. Check the internet connection and try again, or ask the main device for a new invitation.",
+  "joinErrExpired": "The invitation expired before the main device confirmed. Ask for a new one.",
+  "joinPendingTitle": "Joining “{name}” as an administrator",
+  "@joinPendingTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "joinPendingText": "Waiting for confirmation on the main device",
+  "welcomeJoinAdmin": "Add this device to my network",
+  "welcomeSetupContinue": "Continue setting up my server",
+  "welcomeSetupContinueText": "Network “{name}” has no server yet",
+  "@welcomeSetupContinueText": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "settingsJoinText": "Manage your network from this device too",
+  "settingsInviteReplaceText": "Scan or paste a new invitation",
+  "unfinishedDropTitle": "Drop the unfinished setup?",
+  "unfinishedDropText": "The network “{name}” was started on this device but has no server. It is set aside, and this device continues without it.",
+  "@unfinishedDropText": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "unfinishedDropAction": "Drop it",
+  "leaveTitle": "Forget the administrator role?",
+  "leaveText": "This device stops managing the network. Its data is set aside, nothing on the servers changes. The VPN on this device keeps working. To manage the network again, the main device adds this device anew.",
+  "leaveAction": "Forget the administrator role",
+  "lostAccessTitle": "This device no longer manages the network",
+  "lostAccessText": "The servers do not accept its key: it was revoked, the network moved to a new key, or the date and time of this device are wrong. If the clock is right, forget the role here and ask the main device to add this device again.",
+  "lostAccessMaybeTitle": "No server answers this device",
+  "lostAccessMaybeText": "Check the internet connection. If it works and this lasts, the network may have moved to a new key (another device became the main one): then this device no longer manages it.",
+  "revokeTitle": "Revoke “{name}”",
+  "@revokeTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "revokeIntro": "“{name}” loses control of the network on every server at once. This cannot be undone: to manage again, it is added anew.",
+  "@revokeIntro": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "revokeKeepAll": "Everything it added or changed stays: this device takes it over.",
+  "revokeDiscardOn": "Choose below what stays. Whatever this device does not keep disappears from every server — also people and servers it only changed (for example, paused); their devices stop working.",
+  "revokeDiscard": "The device may be in the wrong hands",
+  "revokeDiscardText": "Then what it did is not trusted: you choose what to keep.",
+  "revokePlanEmpty": "This device signed nothing that could be kept or removed.",
+  "revokeGroupServers": "Servers",
+  "revokeGroupServersText": "Kept by default. Turn off a server you do not recognise: a server added by a stranger would carry your family’s traffic.",
+  "revokeGroupPeople": "People",
+  "revokeGroupPeopleText": "Removed by default. People it only changed disappear too, with their devices.",
+  "revokeGroupDevices": "Devices",
+  "revokeGroupDevicesText": "Removed by default; a removed device stops working. Keeping a device keeps its person too.",
+  "revokeGroupOther": "Other",
+  "revokeGroupOtherText": "Records this app version does not know. Removed by default.",
+  "revokeItemKept": "Stays",
+  "revokeItemGone": "Disappears",
+  "revokeItemDeleted": "{name} (removed by it)",
+  "@revokeItemDeleted": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "revokeDeviceOf": "{device} of {person}",
+  "@revokeDeviceOf": {
+    "placeholders": {
+      "device": {
+        "type": "String"
+      },
+      "person": {
+        "type": "String"
+      }
+    }
+  },
+  "revokeLimitsOf": "Limits of {name}",
+  "@revokeLimitsOf": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "revokeServiceKept": "The network’s service settings always stay.",
+  "revokeActNow": "If the device may have been stolen, act at once.",
+  "revokeDone": "“{name}” is revoked",
+  "@revokeDone": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "revokeDoneKept": "Taken over by this device: {count}.",
+  "@revokeDoneKept": {
     "placeholders": {
       "count": {
         "type": "String"
       }
     }
   },
-  "adminRevokedDiscarded": "Administrator revoked. Changes undone: {count}",
-  "@adminRevokedDiscarded": {
+  "revokeDoneDiscard": "Kept: {kept}; removed from the servers: {dropped}.",
+  "@revokeDoneDiscard": {
     "placeholders": {
-      "count": {
+      "kept": {
+        "type": "String"
+      },
+      "dropped": {
         "type": "String"
       }
     }
   },
-  "adminsOnlyRoot": "Only the main administrator can revoke keys.",
-  "adminsSecondDevice": "Giving control to a second device is not available yet. If this device is lost, restore control on a new one with your servers’ root passwords: “Lost the device that managed your network?” on the first screen.",
-  "recoverPasswordHelp": "The root password from the hoster, or the password of the user with sudo."
+  "revokeNotDelivered": "No server could be reached right now. The revocation is saved here and goes to the servers with your next change.",
+  "revokeSshPending": "Its login key is still on: {servers}. It goes at the next login to that server of the main device or a co-owner (for example, an update).",
+  "@revokeSshPending": {
+    "placeholders": {
+      "servers": {
+        "type": "String"
+      }
+    }
+  },
+  "revokeNextTitle": "What next",
+  "revokeNextLocked": "Lost and most likely locked: nothing more is needed.",
+  "revokeNextUnlocked": "Could be unlocked: it knew the devices’ access. Give the family’s apps new invitations (person → device → “New invitation”) and routers new settings.",
+  "takeoverTitle": "Become the main device",
+  "takeoverIntroTitle": "Main device lost?",
+  "takeoverIntro": "If it simply broke, you need not do anything: you can manage the network from here. Becoming the main device is needed to add and remove administrator devices, or if the main device could have been stolen.",
+  "takeoverNewId": "The network gets a new key and a new ID. This device logs in to the servers with its own key; no passwords are needed.",
+  "takeoverFamily": "The family’s apps move to the new key by themselves.",
+  "takeoverOthers": "The lost device and the other administrator devices lose control; add them again afterwards.",
+  "takeoverActNow": "If the main device could have been stolen, act at once: whoever has it can remove this device first.",
+  "takeoverAction": "Become the main device",
+  "takeoverConfirmTitle": "Become the main device?",
+  "takeoverConfirmText": "The network moves to a new key. The lost device and the other administrator devices lose control. This cannot be undone.",
+  "takeoverRunning": "Moving the servers to the new key…",
+  "takeoverRunningText": "First this device logs in to every server, then each server moves. Keep the app open.",
+  "takeoverDone": "This device is the main one now",
+  "takeoverMoved": "Moved: {servers}",
+  "@takeoverMoved": {
+    "placeholders": {
+      "servers": {
+        "type": "String"
+      }
+    }
+  },
+  "takeoverNotMoved": "Stayed in the old network: {servers}. Restore them later with a password or the hoster’s key (Settings → “Restore the other servers”), or remove them.",
+  "@takeoverNotMoved": {
+    "placeholders": {
+      "servers": {
+        "type": "String"
+      }
+    }
+  },
+  "takeoverNextFamily": "The family’s apps move by themselves when they next check their access.",
+  "takeoverNextAdmins": "Add your other administrator devices again: Settings → Administrators.",
+  "takeoverFailedNothing": "No server moved; the network is as it was. You can try again.",
+  "takeoverErrSshAuth": "The servers did not accept this device’s login key: it may have been removed from them already.",
+  "takeoverErrNoServers": "This device knows no server it can log in to.",
+  "connectSelfTitle": "Connect this device",
+  "connectSelfIntro": "This device will use the VPN through your network “{network}”. The app adds you to People with this device; no invitation is needed.",
+  "@connectSelfIntro": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectSelfPerson": "Your name in People",
+  "connectSelfPersonHelp": "You can change it later",
+  "connectSelfPersonDefault": "Me",
+  "connectSelfDeviceDefault": "This device",
+  "connectSelfNamesRequired": "Enter both names",
+  "connectSelfAction": "Connect this device",
+  "connectSelfDone": "This device is connected through “{network}”",
+  "@connectSelfDone": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectSelfAlready": "This device already connects through “{network}”.",
+  "@connectSelfAlready": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectSelfReplaceTitle": "Replace the old access?",
+  "connectSelfReplaceText": "This device had access through “{network}”, which no longer works. It is replaced by access through your network.",
+  "@connectSelfReplaceText": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectSelfReplaceLiveTitle": "Replace the working access?",
+  "connectSelfReplaceLiveText": "This device connects through “{network}”, and that access works. It is replaced by access through your network; if the VPN is on, it reconnects through your network. The device stays listed in “{network}” until its administrator removes it. If connecting fails, the access through “{network}” stays.",
+  "@connectSelfReplaceLiveText": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectSelfReplacesLive": "The access through that network still works. Connecting this device to your network replaces it; the app asks first.",
+  "connectSelfReplaceAction": "Replace",
+  "connectSelfCardTitle": "Use the VPN on this device too",
+  "connectSelfCardText": "Connect this device to your network in one step.",
+  "connectSelfCardEnded": "The access through “{network}” no longer works. Connect this device to your own network instead.",
+  "@connectSelfCardEnded": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectSelfCardForeign": "This device connects through “{network}”. Switch it to your own network.",
+  "@connectSelfCardForeign": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "foreignAccessTitle": "Connected through “{network}”",
+  "@foreignAccessTitle": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "foreignAccessText": "This is not your network “{own}”.",
+  "@foreignAccessText": {
+    "placeholders": {
+      "own": {
+        "type": "String"
+      }
+    }
+  },
+  "foreignAccessSwitch": "Connect through “{own}”",
+  "@foreignAccessSwitch": {
+    "placeholders": {
+      "own": {
+        "type": "String"
+      }
+    }
+  },
+  "inviteIsAnswer": "This is a new administrator device’s code: open it on the main device (Settings → Administrators).",
+  "inviteReplaceTitle": "Replace the access of this device?",
+  "inviteReplaceText": "This device had access through “{network}”. The new invitation replaces it.",
+  "@inviteReplaceText": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "inviteReplaceLiveText": "This device connects through “{network}”, and that access works. The new invitation replaces it; if the VPN is on, it reconnects through the new network. If the invitation does not work, the access through “{network}” stays.",
+  "@inviteReplaceLiveText": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "inviteReplaceAction": "Replace",
+  "inviteReplaceNote": "This device had access through “{network}”; it no longer works and this invitation replaces it.",
+  "@inviteReplaceNote": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "inviteReplaceLiveNote": "This device connects through “{network}”, and that access works. This invitation replaces it once you confirm.",
+  "@inviteReplaceLiveNote": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "networkOf": "Network “{name}”",
+  "@networkOf": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "labelNetwork": "Network",
+  "later": "Later",
+  "platformCli": "command line",
+  "linkNoneInFile": "There is no kvn link in this file",
+  "linkNoneInQr": "This QR code is not a kvn link",
+  "serversHelperNote": "This device is a helper: it cannot set up or update servers. That is done on the main device or a co-owner.",
+  "serverAddDoneConnectSelf": "Now connect this device to use the VPN here too, or add people.",
+  "overwriteChanged": "{what} was changed by “{who}” after your change",
+  "@overwriteChanged": {
+    "placeholders": {
+      "what": {
+        "type": "String"
+      },
+      "who": {
+        "type": "String"
+      }
+    }
+  },
+  "overwriteDeleted": "{what} was removed by “{who}” after your change",
+  "@overwriteDeleted": {
+    "placeholders": {
+      "what": {
+        "type": "String"
+      },
+      "who": {
+        "type": "String"
+      }
+    }
+  },
+  "overwriteKindClient": "Person {name}",
+  "@overwriteKindClient": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "overwriteKindPolicy": "Limits of {name}",
+  "@overwriteKindPolicy": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "overwriteKindDevice": "Device {name}",
+  "@overwriteKindDevice": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "overwriteKindNode": "Server {name}",
+  "@overwriteKindNode": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "overwriteKindCluster": "Network settings",
+  "errPairingInvalid": "This invitation or code does not fit: it belongs to another network, was cancelled, or is damaged.",
+  "errPairingExpired": "The invitation has expired. Make a new one on the main device.",
+  "errPairingUsed": "This invitation was already used. Make a new one on the main device.",
+  "errAlreadyAdmin": "This device is already an administrator of the network.",
+  "errWrongCluster": "The network moved to a new key; this invitation is out of date. Ask for a new one.",
+  "errClockSkew": "The servers do not accept this device: its clock is off by more than 5 minutes. Turn on automatic date and time and try again.",
+  "errAdminKeyRefused": "The servers no longer accept this device as an administrator: it was revoked, the network moved to a new key, or the device’s clock is wrong.",
+  "errNoSshKey": "This device cannot log in to servers (it is a helper). Setting up and updating servers is done on the main device or a co-owner.",
+  "errNotAdmin": "Only a co-owner device can become the main one.",
+  "policyDevicesHint": "e.g. 3",
+  "joinAlreadyThis": "This device already manages this network.",
+  "joinAlreadyOther": "This device already manages the network “{name}”. To manage another one from here, first forget the role on this device (Settings → Administrators).",
+  "@joinAlreadyOther": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  }
 }
