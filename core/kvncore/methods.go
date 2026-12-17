@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -28,6 +29,11 @@ func (x reporter) Log(msg string)          { x.r.Log(msg) }
 func (x reporter) Step(ev provision.Event) { x.r.Progress("step", ev) }
 func (x reporter) Download(asset string, done, total int64) {
 	x.r.Progress("download", map[string]any{"asset": asset, "done": done, "total": total})
+}
+
+// JoinProgress reports how admin.join_wait goes (adminops.JoinReporter).
+func (x reporter) JoinProgress(state, node string) {
+	x.r.Progress("join", map[string]string{"state": state, "node": node})
 }
 
 func withReporter(ctx context.Context, r *callapi.Reporter) context.Context {
@@ -320,6 +326,47 @@ type adminRevokeReq struct {
 	Discard bool   `json:"discard,omitempty"`
 }
 
+// Second admin devices (docs/ADMINS.md, 7).
+
+type adminPairReq struct {
+	Name   string `json:"name,omitempty"`
+	SSH    bool   `json:"ssh,omitempty"`
+	TTLSec int64  `json:"ttl_sec,omitempty"`
+}
+
+type pairingReq struct {
+	PairingID string `json:"pairing_id"`
+}
+
+type adminRequestReq struct {
+	Request string `json:"request"`
+}
+
+type adminGrantReq struct {
+	Request string `json:"request"`
+	Name    string `json:"name,omitempty"`
+}
+
+type adminRenameReq struct {
+	Key  string `json:"key"`
+	Name string `json:"name"`
+}
+
+type adminJoinReq struct {
+	Link string `json:"link"`
+	Name string `json:"name,omitempty"`
+	SSH  bool   `json:"ssh,omitempty"`
+}
+
+type adminJoinWaitReq struct {
+	callapi.OpField
+}
+
+type adminLeaveReq struct {
+	// Force: also for the device holding the root key.
+	Force bool `json:"force,omitempty"`
+}
+
 type xrayPrepareReq struct {
 	callapi.OpField
 	// Arch: node architectures (amd64, arm64); default both.
@@ -545,6 +592,83 @@ func (c *Core) register() {
 			return nil, err
 		}
 		return a.AdminRevoke(ctx, r.Key, r.Discard)
+	}))
+	d.Register("admin.rename", method(func(ctx context.Context, r *adminRenameReq) (any, error) {
+		if err := required("key", r.Key); err != nil {
+			return nil, err
+		}
+		return a.AdminRename(ctx, r.Key, r.Name)
+	}))
+
+	// second admin devices: the main device (root key)
+	d.Register("admin.pair", method(func(ctx context.Context, r *adminPairReq) (any, error) {
+		if r.TTLSec < 0 {
+			return nil, badRequest("ttl_sec must be positive")
+		}
+		return a.AdminPair(ctx, adminops.PairRequest{Name: r.Name, SSH: r.SSH, TTL: time.Duration(r.TTLSec) * time.Second})
+	}))
+	d.Register("admin.pairings", method(func(ctx context.Context, _ *empty) (any, error) {
+		l, err := a.AdminPairings(ctx)
+		return wrap("pairings", l, err)
+	}))
+	d.Register("admin.pair_cancel", method(func(ctx context.Context, r *pairingReq) (any, error) {
+		if err := required("pairing_id", r.PairingID); err != nil {
+			return nil, err
+		}
+		if err := a.AdminPairCancel(ctx, r.PairingID); err != nil {
+			return nil, err
+		}
+		return map[string]any{"pairing_id": r.PairingID, "cancelled": true}, nil
+	}))
+	d.Register("admin.inspect_request", method(func(ctx context.Context, r *adminRequestReq) (any, error) {
+		if err := required("request", r.Request); err != nil {
+			return nil, err
+		}
+		return a.AdminInspectRequest(ctx, r.Request)
+	}))
+	d.Register("admin.grant", method(func(ctx context.Context, r *adminGrantReq) (any, error) {
+		if err := required("request", r.Request); err != nil {
+			return nil, err
+		}
+		return a.AdminGrant(ctx, r.Request, r.Name)
+	}))
+
+	// second admin devices: the new device
+	d.Register("admin.inspect_link", method(func(ctx context.Context, r *linkReq) (any, error) {
+		if err := required("link", r.Link); err != nil {
+			return nil, err
+		}
+		return adminops.InspectAdminInvite(r.Link)
+	}))
+	d.Register("admin.join", method(func(ctx context.Context, r *adminJoinReq) (any, error) {
+		if err := required("link", r.Link); err != nil {
+			return nil, err
+		}
+		return a.AdminJoin(ctx, adminops.JoinRequest{Link: r.Link, Name: strings.TrimSpace(r.Name), SSH: r.SSH})
+	}))
+	d.Register("admin.join_wait", longMethod(func(r *adminJoinWaitReq) string { return r.OperationID },
+		func(r *adminJoinWaitReq) (string, error) {
+			if a.Home.Initialized() {
+				return "", callapi.Errorf(adminops.CodeAlreadyInitialized, "this app already manages a network")
+			}
+			if !a.Home.JoinPending() {
+				return "", callapi.Errorf(adminops.CodeNotFound, "this app is not joining a network: admin.join first")
+			}
+			return "admin.join_wait", nil
+		},
+		func(ctx context.Context, r *adminJoinWaitReq) (any, error) { return a.AdminJoinWait(ctx) }))
+	d.Register("admin.join_cancel", method(func(ctx context.Context, _ *empty) (any, error) {
+		if err := a.AdminJoinCancel(ctx); err != nil {
+			return nil, err
+		}
+		return map[string]any{"cancelled": true}, nil
+	}))
+	d.Register("admin.leave", method(func(ctx context.Context, r *adminLeaveReq) (any, error) {
+		aside := a.Home.Dir + ".previous-" + time.Now().UTC().Format("20060102T150405Z")
+		if err := a.AdminLeave(ctx, aside, r.Force); err != nil {
+			return nil, err
+		}
+		return map[string]any{"aside": filepath.Base(aside)}, nil
 	}))
 
 	// xray for servers

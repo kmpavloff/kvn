@@ -229,7 +229,7 @@ func TestStorageSealed(t *testing.T) {
 		assertNoPlain(t, d.dir, p.secrets)
 	}
 	// The sealed base names are unique (the name is what is authenticated).
-	seen := map[string]bool{checkFile: true, "admin.key": true, "cluster_ssh": true, "recovery.key": true, "device.key": true}
+	seen := map[string]bool{checkFile: true, "admin.key": true, "cluster_ssh": true, "recovery.key": true, "join.key": true, "device.key": true}
 	for _, rel := range dataFiles() {
 		if seen[filepath.Base(rel)] {
 			t.Fatalf("sealed base name %s used twice", filepath.Base(rel))

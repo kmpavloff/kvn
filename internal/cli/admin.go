@@ -8,13 +8,16 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/term"
 
+	"kvn/internal/adminlink"
 	"kvn/internal/adminops"
 	"kvn/internal/model"
 	"kvn/internal/provision"
@@ -222,9 +225,9 @@ func cmdAdminList(ctx context.Context, e *env, args []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(e.out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "KEY\tROLE\tSTATUS\t")
+	fmt.Fprintln(tw, "KEY\tROLE\tSTATUS\tNAME\tPLATFORM\tSSH\t")
 	for _, a := range list {
-		role, status, mark := "admin", "active", ""
+		role, status, mark, ssh := "admin", "active", "", "no"
 		if a.Root {
 			role = "root"
 		}
@@ -234,9 +237,19 @@ func cmdAdminList(ctx context.Context, e *env, args []string) error {
 		if a.Self {
 			mark = "<- this home"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", a.ID, role, status, mark)
+		if a.SSH {
+			ssh = "yes"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", a.ID, role, status, dash(a.Name), dash(a.Platform), ssh, mark)
 	}
 	return tw.Flush()
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 func cmdAdminRevoke(ctx context.Context, e *env, args []string) error {
@@ -258,5 +271,198 @@ func cmdAdminRevoke(ctx context.Context, e *env, args []string) error {
 	} else {
 		e.logf("admin key %s revoked; the %d record(s) it signed are now signed by the root key", res.Key, len(res.Records))
 	}
+	return nil
+}
+
+// Second admin devices (docs/ADMINS.md, 3): the root key's "pair" and
+// "grant", the new device's "join". The links carry a pairing secret and
+// go to the results (stdout), never the log.
+
+func cmdAdminPair(ctx context.Context, e *env, args []string) error {
+	fs := newFlags(e, "admin pair")
+	name := fs.String("name", "", "suggested name for the new device (it can change it)")
+	ttl := fs.Duration("ttl", adminops.DefaultPairTTL, "how long the invite is valid (at most 24h)")
+	qr := fs.Bool("qr", false, "also print the link as a QR code")
+	list := fs.Bool("list", false, "list the admin invites not used yet")
+	cancel := fs.String("cancel", "", "cancel the admin invite with this ID")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 || *list && *cancel != "" {
+		return usageError("admin pair [--name NAME] [--ttl 1h] [--qr] | --list | --cancel ID")
+	}
+	switch {
+	case *list:
+		l, err := e.ops.AdminPairings(ctx)
+		if err != nil {
+			return err
+		}
+		tw := tabwriter.NewWriter(e.out, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "INVITE\tVALID UNTIL\tNAME\t")
+		for _, p := range l {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t\n", p.PairingID, p.ExpiresAt.Local().Format("2006-01-02 15:04"), dash(p.Name))
+		}
+		return tw.Flush()
+	case *cancel != "":
+		if err := e.ops.AdminPairCancel(ctx, *cancel); err != nil {
+			return err
+		}
+		e.logf("admin invite %s cancelled", *cancel)
+		return nil
+	}
+	res, err := e.ops.AdminPair(ctx, adminops.PairRequest{Name: *name, TTL: *ttl})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(e.out, res.Link)
+	if *qr {
+		if err := printQR(e.out, res.Link); err != nil {
+			return err
+		}
+	}
+	e.logf("admin invite %s, valid once until %s (servers %s)", res.PairingID, res.ExpiresAt.Local().Format("2006-01-02 15:04"), strings.Join(res.Nodes, ", "))
+	e.logf("open it on the new device (kvn admin join LINK --name NAME, or the app); whoever has it can ask for admin access,")
+	e.logf("so send it only to yourself. Then grant the device's answer here: kvn admin grant REQUEST")
+	return nil
+}
+
+func cmdAdminGrant(ctx context.Context, e *env, args []string) error {
+	fs := newFlags(e, "admin grant")
+	name := fs.String("name", "", "name for the device (default: the name it gave)")
+	yes := fs.Bool("yes", false, "do not ask for confirmation (compare the fingerprint anyway)")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usageError("admin grant REQUEST [--name NAME] [--yes]")
+	}
+	ri, err := e.ops.AdminInspectRequest(ctx, pos[0])
+	if err != nil {
+		return err
+	}
+	if !ri.Valid {
+		return &adminops.Error{Code: ri.Error, Err: errors.New(ri.Message)}
+	}
+	shown := ri.Name
+	if *name != "" {
+		shown = *name
+	}
+	e.logf("New admin device: %q, %s", shown, ri.Platform)
+	e.logf("Fingerprint: %s", ri.Fingerprint)
+	e.logf("It will manage people, devices and servers of the network. Confirm only if it is your device")
+	e.logf("and this fingerprint is the one on its screen (compare in person or by voice).")
+	if !*yes {
+		fmt.Fprint(e.log, "Type yes to grant: ")
+		line, _ := bufio.NewReader(e.in).ReadString('\n')
+		if strings.TrimSpace(line) != "yes" {
+			return errors.New("not granted")
+		}
+	}
+	res, err := e.ops.AdminGrant(ctx, pos[0], *name)
+	if err != nil {
+		return err
+	}
+	e.logf("admin access granted to %q (key %s); it finishes on the device by itself", res.Name, res.Key)
+	fmt.Fprintln(e.out, res.Key)
+	return nil
+}
+
+func cmdAdminJoin(ctx context.Context, e *env, args []string) error {
+	fs := newFlags(e, "admin join")
+	name := fs.String("name", "", "name of this device (default: the one the invite suggests)")
+	resume := fs.Bool("resume", false, "wait again for the grant of the pending join")
+	cancel := fs.Bool("cancel", false, "forget the pending join and its key")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	usage := usageError("admin join LINK [--name NAME] | --resume | --cancel")
+	switch {
+	case *cancel:
+		if len(pos) != 0 || *resume {
+			return usage
+		}
+		if err := e.ops.AdminJoinCancel(ctx); err != nil {
+			return err
+		}
+		e.logf("the pending join was cancelled")
+		return nil
+	case *resume:
+		if len(pos) != 0 {
+			return usage
+		}
+		st, err := e.ops.ClusterState(ctx)
+		if err != nil {
+			return err
+		}
+		if st.Join == nil {
+			return &adminops.Error{Code: adminops.CodeNotFound, Err: errors.New("this home is not joining a network")}
+		}
+		e.logf("fingerprint of this device: %s", st.Join.Fingerprint)
+	default:
+		if len(pos) != 1 {
+			return usage
+		}
+		ji, err := e.ops.AdminJoin(ctx, adminops.JoinRequest{Link: pos[0], Name: *name})
+		if err != nil {
+			return err
+		}
+		e.logf("network %q (ID %s): this device %q becomes an admin of it, with its own key;", ji.ClusterName, adminlink.Fingerprint(ji.ClusterID), ji.Name)
+		e.logf("it will manage people, devices and servers inside VLESS.")
+		e.logf("Show this request to the main device (scan the QR code or send the text):")
+		fmt.Fprintln(e.out, ji.Request)
+		if err := printQR(e.out, ji.Request); err != nil {
+			return err
+		}
+		e.logf("fingerprint of this device: %s (the main device shows the same one)", ji.Fingerprint)
+	}
+	info, err := e.ops.AdminJoinWait(ctx)
+	if err != nil {
+		if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+			return fmt.Errorf("stopped waiting; the join is kept: kvn admin join --resume")
+		}
+		return err
+	}
+	e.logf("this home %s now manages network %q (%s) with admin key %s", e.home.Dir, info.Name, info.ID, info.AdminKey)
+	e.logf("its files hold the access of every device of the network (0600, not encrypted): keep the disk encrypted")
+	fmt.Fprintln(e.out, info.AdminKey)
+	return nil
+}
+
+func cmdAdminRename(ctx context.Context, e *env, args []string) error {
+	fs := newFlags(e, "admin rename")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 2 {
+		return usageError("admin rename KEY NAME")
+	}
+	res, err := e.ops.AdminRename(ctx, pos[0], pos[1])
+	if err != nil {
+		return err
+	}
+	e.logf("admin key %s is now %q", res.ID, res.Name)
+	return nil
+}
+
+func cmdAdminLeave(ctx context.Context, e *env, args []string) error {
+	fs := newFlags(e, "admin leave")
+	force := fs.Bool("force", false, "also for the device holding the root key")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usageError("admin leave [--force]")
+	}
+	dir := filepath.Clean(e.home.Dir)
+	aside := dir + ".previous-" + time.Now().UTC().Format("20060102T150405Z")
+	if err := e.ops.AdminLeave(ctx, aside, *force); err != nil {
+		return err
+	}
+	e.logf("this home no longer manages a network; its data was moved to %s", aside)
 	return nil
 }

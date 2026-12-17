@@ -21,6 +21,7 @@ import (
 	"syscall"
 
 	"kvn/internal/admin"
+	"kvn/internal/adminlink"
 	"kvn/internal/adminops"
 	"kvn/internal/provision"
 	"kvn/internal/version"
@@ -92,9 +93,19 @@ commands:
                                            in this (empty) home, through root access to them; they
                                            become a new cluster, devices keep working; run again in
                                            the same home with --host for a server reached later
-  admin list                               list admin keys
+  admin list                               list admin keys with their device names
   admin revoke KEY [--discard]             revoke an admin key (needs the root key), re-signing what
                                            it signed (--discard: drop it); the key cannot be granted again
+  admin pair [--name N] [--ttl 1h] [--qr]  root key: a one-time admin invite (kvn://a/) for a second
+                                           device; --list: the open ones, --cancel ID: cancel one
+  admin grant REQUEST [--name N] [--yes]   root key: check the new device's request (kvn://r/), show its
+                                           fingerprint, confirm and grant it admin access
+  admin join LINK [--name N]               new device: answer an admin invite with a request (text and
+                                           QR code) and wait for the grant; --resume: wait again,
+                                           --cancel: forget the pending join
+  admin rename KEY NAME                    root key: name an admin key's device
+  admin leave [--force]                    forget the admin role on this device (the home is set aside);
+                                           --force for the root key
   version`
 
 // env carries what every command needs. The work is done by package
@@ -141,6 +152,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	home := &admin.Home{Dir: dir}
 	ops := adminops.New(home)
 	ops.Tunnel = opts.Tunnel
+	ops.Platform = adminlink.PlatformCLI
 	e := &env{home: home, ops: ops, in: stdin, out: stdout, log: stderr}
 	err := dispatch(adminops.WithReporter(ctx, reporter{e}), e, rest)
 	var ue usageError
@@ -221,6 +233,16 @@ func dispatch(ctx context.Context, e *env, args []string) error {
 			return cmdAdminList(ctx, e, rest[1:])
 		case "revoke":
 			return cmdAdminRevoke(ctx, e, rest[1:])
+		case "pair":
+			return cmdAdminPair(ctx, e, rest[1:])
+		case "grant":
+			return cmdAdminGrant(ctx, e, rest[1:])
+		case "join":
+			return cmdAdminJoin(ctx, e, rest[1:])
+		case "rename":
+			return cmdAdminRename(ctx, e, rest[1:])
+		case "leave":
+			return cmdAdminLeave(ctx, e, rest[1:])
 		}
 	}
 	return usageError("unknown command: " + strings.Join(args, " ") + "\n" + usageText)

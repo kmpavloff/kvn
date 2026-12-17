@@ -33,6 +33,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"kvn/core/client"
@@ -41,6 +42,7 @@ import (
 	"kvn/core/internal/callapi"
 	"kvn/core/internal/vpnhost"
 	"kvn/internal/admin"
+	"kvn/internal/adminlink"
 	"kvn/internal/adminops"
 	"kvn/internal/clientapi"
 	"kvn/internal/secret"
@@ -163,6 +165,7 @@ func open(cfg config, storageKey []byte, deliver func(string)) (*Core, error) {
 	}
 	ops := adminops.New(home)
 	ops.Xray = xray
+	ops.Platform = platform()
 	// Everyday admin work goes inside VLESS, SSH stays for installing,
 	// upgrading and uninstalling (docs/M3.md, 7.7).
 	ops.Tunnel = admintunnel.Open
@@ -231,6 +234,15 @@ func (c *Core) probe(ctx context.Context, e *engine.Engine) vpnhost.ProbeResult 
 		return vpnhost.ProbeAccessLost
 	}
 	return vpnhost.ProbeUp
+}
+
+// platform is what this app is in its admin requests (docs/ADMINS.md,
+// 3.2): the app runs on Android and macOS.
+func platform() string {
+	if runtime.GOOS == "android" {
+		return adminlink.PlatformAndroid
+	}
+	return adminlink.PlatformMacOS
 }
 
 // Version is the kvn version.

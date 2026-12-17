@@ -235,6 +235,14 @@ func TestHomeSealedData(t *testing.T) {
 	if err := h.SaveRecoveryState(map[string]string{"old_cluster_id": "old-r5Tn"}); err != nil {
 		t.Fatal(err)
 	}
+	if err := h.SavePairings([]map[string]string{{"id": "pair-w3Xy"}}); err != nil {
+		t.Fatal(err)
+	}
+	// A pending join exists only in a home not initialized yet; written
+	// here directly to check its sealing.
+	if err := h.writeJSON(fileJoin, map[string]string{"link": "join-q7Hs"}); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range DataFiles {
 		raw, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil || !secret.IsSealed(raw) {
@@ -243,7 +251,7 @@ func TestHomeSealedData(t *testing.T) {
 		if json.Valid(raw) {
 			t.Fatalf("%s is plain JSON", name)
 		}
-		for _, s := range []string{"fam-p4Vb", "host-z8Qe", "old-r5Tn", "carol"} {
+		for _, s := range []string{"fam-p4Vb", "host-z8Qe", "old-r5Tn", "carol", "pair-w3Xy", "join-q7Hs"} {
 			if bytes.Contains(raw, []byte(s)) {
 				t.Fatalf("%s holds %q in the clear", name, s)
 			}
@@ -308,5 +316,72 @@ func TestHomeSealedData(t *testing.T) {
 	os.WriteFile(filepath.Join(p.Dir, fileServers), []byte("secret-garbage"), 0o600)
 	if _, err := p.Servers(); !errors.Is(err, ErrCorrupt) || strings.Contains(err.Error(), "secret-garbage") {
 		t.Fatalf("plain garbage: %v", err)
+	}
+}
+
+// A join as a second admin: the pending key and state do not make the home
+// initialized; CompleteJoin makes it (the key last), with the root key in
+// the configuration and no servers, and forgets the pending join. Sealed
+// and plain.
+func TestHomeJoin(t *testing.T) {
+	key := make([]byte, secret.KeySize)
+	rand.Read(key)
+	sealed, _ := secret.NewSealed(key)
+	for name, h := range map[string]*Home{
+		"plain":  {Dir: filepath.Join(t.TempDir(), "kvn")},
+		"sealed": {Dir: filepath.Join(t.TempDir(), "kvn"), Secrets: sealed, Data: sealed},
+	} {
+		priv, err := h.StartJoin(map[string]string{"link": "x"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Initialized() || !h.JoinPending() {
+			t.Fatalf("%s: a pending join is not a home", name)
+		}
+		if k, err := h.JoinKey(); err != nil || !k.Equal(priv) {
+			t.Fatalf("%s: join key: %v", name, err)
+		}
+		if err := h.Check(); err != nil {
+			t.Fatalf("%s: check: %v", name, err)
+		}
+		rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
+		rootID := string(state.KeyIDOf(rootPub))
+		rep := state.NewReplica(rootPub)
+		g, _ := rep.SignGrant(rootPriv, priv.Public().(ed25519.PublicKey))
+		rep.Apply(g)
+		for _, bad := range []Config{
+			{ClusterID: rootID}, // no root key
+			{ClusterID: "0011223344556677", RootKey: rootPub}, // another cluster
+		} {
+			if err := h.CompleteJoin(bad, rep); err == nil {
+				t.Fatalf("%s: CompleteJoin accepted %+v", name, bad)
+			}
+		}
+		if err := h.CompleteJoin(Config{ClusterName: "fam", ClusterID: rootID, RootKey: rootPub}, rep); err != nil {
+			t.Fatal(err)
+		}
+		if k, err := h.AdminKey(); err != nil || !k.Equal(priv) {
+			t.Fatalf("%s: admin key: %v", name, err)
+		}
+		if r, err := h.RootKey(); err != nil || !r.Equal(rootPub) {
+			t.Fatalf("%s: root key: %v", name, err)
+		}
+		if s, err := h.Servers(); err != nil || len(s) != 0 {
+			t.Fatalf("%s: servers %v %v", name, s, err)
+		}
+		if r, err := h.Replica(); err != nil || r.AdminKey(state.KeyIDOf(priv.Public().(ed25519.PublicKey))) == nil {
+			t.Fatalf("%s: records: %v", name, err)
+		}
+		if h.JoinPending() || h.HasClusterSSH() {
+			t.Fatalf("%s: join left behind, or an SSH key", name)
+		}
+		for _, f := range []string{fileJoin, fileJoinKey} {
+			if _, err := os.Stat(filepath.Join(h.Dir, f)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s: %s left behind", name, f)
+			}
+		}
+		if _, err := h.StartJoin(nil); !errors.Is(err, ErrAlreadyInitialized) {
+			t.Fatalf("%s: join into a home: %v", name, err)
+		}
 	}
 }

@@ -230,6 +230,26 @@ func TestAdminVLESSPaths(t *testing.T) {
 		t.Fatalf("vps3 without a tunnel: %+v", st)
 	}
 	c.a.Tunnel = tunnel
+
+	// A second admin device (docs/ADMINS.md, 3): its home has no servers
+	// and no SSH key; it reaches the nodes of the records inside VLESS only.
+	// vps2 (an agent before M3.6) was not put into its invite and is not
+	// reached; vps3 (excluded) serves the admin like any node.
+	j := newJoiner(t, c, nil)
+	pairAndJoin(t, c, j, "Mac")
+	c.log.text()
+	j.log.text()
+	if _, err := j.a.ClientAdd(j.ctx, "dave", Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	mustContain(t, j.log.text(), "vps2: inside VLESS: ", "(and this home cannot log in to it over SSH)",
+		"connected: vps1 inside VLESS, vps3 inside VLESS", "delivered to 2 of 3 servers", "vps2: not reached")
+	if info, err := j.a.ClusterState(ctx); err != nil || info.Servers != 3 || info.SSH || info.Root {
+		t.Fatalf("the second admin's cluster state: %+v %v", info, err)
+	}
+	if st, err := j.a.ServerStatus(j.ctx, "vps3"); err != nil || len(st) != 1 || st[0].Path != PathVLESS || st[0].Managed {
+		t.Fatalf("vps3 from the second admin: %+v %v", st, err)
+	}
 }
 
 // The peer credential comes from the current records (docs/M3.md, 7.8):

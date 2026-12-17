@@ -35,6 +35,9 @@ func TestReroot(t *testing.T) {
 	sign(rootPriv, KindPolicy, "p-old", nil, true)
 	// The peering credential is not carried over: the new home issues one.
 	sign(rootPriv, KindPeering, old, []byte(`{"vless_uuid":"11111111-1111-4111-8111-111111111111"}`), false)
+	// Nor are the admin keys' descriptions: their grants stay behind.
+	sign(rootPriv, KindAdminInfo, string(state.KeyIDOf(adminPub)), []byte(`{"name":"Mac"}`), false)
+	sign(rootPriv, KindAdminInfo, old, []byte(`{"name":"phone"}`), false)
 
 	if got := Admins(rep); len(got) != 3 || !got[0].Root || got[0].ID != old {
 		t.Fatalf("admins = %+v", got)

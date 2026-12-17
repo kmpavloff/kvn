@@ -33,7 +33,8 @@ func Admins(rep *state.Replica) []AdminInfo {
 // enrollment observations verifiable. Other tombstones are not: nothing
 // older can come back in the new cluster. The peering record is not
 // carried over either: the owner of the lost root knew its credential, so
-// the new home issues a new one.
+// the new home issues a new one. Nor are the admin keys' descriptions
+// (admin_info): their grants stay behind.
 func Reroot(recs []state.Record, oldClusterID, newClusterID string) (carry []state.Record, dropped []string) {
 	for _, r := range recs {
 		switch {
@@ -42,7 +43,7 @@ func Reroot(recs []state.Record, oldClusterID, newClusterID string) (carry []sta
 				dropped = append(dropped, r.ID)
 			}
 			continue
-		case r.Deleted && r.Kind != KindDevice && r.Kind != KindNode, r.Kind == KindPeering:
+		case r.Deleted && r.Kind != KindDevice && r.Kind != KindNode, r.Kind == KindPeering, r.Kind == KindAdminInfo:
 			continue
 		case r.Kind == KindCluster && r.ID != oldClusterID:
 			continue

@@ -65,6 +65,14 @@ const (
 	CodeAgentBinary        = "agent_binary_missing"
 	CodeAgentTooOld        = "agent_too_old"
 	CodeXrayUnavailable    = "xray_unavailable"
+	// Second admin devices (docs/ADMINS.md, 7).
+	CodePairingInvalid  = "pairing_invalid"
+	CodePairingExpired  = "pairing_expired"
+	CodePairingUsed     = "pairing_used"
+	CodeAlreadyAdmin    = "already_admin"
+	CodeWrongCluster    = "wrong_cluster"
+	CodeClockSkew       = "clock_skew"
+	CodeAdminKeyRefused = "admin_key_refused"
 )
 
 // Error is an error with a stable code. Its message is the wrapped error's.
@@ -231,10 +239,18 @@ type Admin struct {
 	// UpgradeSyncTimeout bounds the wait for a server's neighbours after
 	// its upgrade; 0: DefaultUpgradeSyncTimeout.
 	UpgradeSyncTimeout time.Duration
+	// Platform is what this device is (adminlink.Platform*: android,
+	// macos, cli), named in its admin requests and admin_info record.
+	Platform string
+	// JoinPollInterval is how often a pending join asks the nodes whether
+	// the grant has arrived; 0: DefaultJoinPollInterval.
+	JoinPollInterval time.Duration
 
 	mu sync.Mutex // serializes access to the home's local state
-	// recovering is set while Recover runs (guarded by mu).
+	// recovering is set while Recover runs, joining while AdminJoinWait
+	// runs (guarded by mu).
 	recovering bool
+	joining    bool
 }
 
 // New returns an Admin for home with the defaults.
@@ -323,7 +339,7 @@ func (a *Admin) connectWith(ctx context.Context, srv admin.Server, ch *channel) 
 		if vErr == nil {
 			vErr = errors.New("not possible from here")
 		}
-		return nil, fmt.Errorf("%s: inside VLESS: %v (and this home cannot log in to it over SSH)", srv.Name, vErr)
+		return nil, fmt.Errorf("%s: inside VLESS: %w (and this home cannot log in to it over SSH)", srv.Name, vErr)
 	}
 	s, err := a.connectSSH(ctx, srv)
 	if err != nil {
@@ -378,6 +394,14 @@ func (a *Admin) connectVLESS(ctx context.Context, srv admin.Server, ch *channel)
 		return nil, fmt.Errorf("answered as node %s", info.NodeID)
 	}
 	return &Session{Server: srv, API: api, Path: PathVLESS, CloseFunc: func() { api.HTTP.CloseIdleConnections(); stop() }}, nil
+}
+
+// keyRefused reports whether a session failed because the node refused the
+// admin key inside VLESS (unauthorized: not a current admin key, or the
+// clocks are off; wrong_cluster).
+func keyRefused(err error) bool {
+	var ae *agentapi.APIError
+	return errors.As(err, &ae) && (ae.Code == agentapi.CodeUnauthorized || ae.Code == agentapi.CodeWrongCluster)
 }
 
 // connectSSH opens a session over SSH as root with the cluster key and the
@@ -482,10 +506,14 @@ func (a *Admin) open(ctx context.Context, online bool) (*cluster, error) {
 	targets := c.all()
 	sessions, errs := a.connectAll(ctx, targets, ch)
 	var retry []admin.Server
+	refused := 0
 	for i, srv := range targets {
 		if errs[i] != nil {
 			c.logf("warning: %v", errs[i])
 			retry = append(retry, srv)
+			if keyRefused(errs[i]) {
+				refused++
+			}
 			continue
 		}
 		if err := c.sync(ctx, sessions[i]); err != nil {
@@ -519,6 +547,11 @@ func (a *Admin) open(ctx context.Context, online bool) (*cluster, error) {
 		}
 	}
 	c.logPaths()
+	if len(c.sessions) == 0 && refused > 0 {
+		// Every node that answered inside VLESS refused this home's key
+		// (docs/ADMINS.md, 7): say so, not "servers unreachable".
+		return nil, errorf(CodeAdminKeyRefused, "the servers do not accept the admin key of this home (%d refused it): it was revoked, the network moved to another root key, or this device's clock is wrong", refused)
+	}
 	if len(c.sessions) > 0 {
 		c.ensurePeering(ctx)
 	}

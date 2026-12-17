@@ -515,3 +515,44 @@ func (c *Cluster) Tunnel(profileJSON string) (func(ctx context.Context, network,
 	}
 	return target.Tunnel(profileJSON)
 }
+
+// AdminTunnel stands in for the admin channel inside VLESS
+// (adminops.Tunnel) to the cluster's nodes: the node with the endpoint's
+// Reality key takes the peer user's credential of its current peering
+// record and reaches its admin listener inside VLESS (signed requests,
+// checked by the real agent); a node that is down refuses.
+func (c *Cluster) AdminTunnel(ctx context.Context, ep adminops.VLESSEndpoint) (func(ctx context.Context, network, addr string) (net.Conn, error), func(), error) {
+	c.mu.Lock()
+	var target *Node
+	var a *agent.Agent
+	for _, n := range c.nodes {
+		if ag := n.Agent(); ag != nil {
+			if id, err := ag.Identity().Public(); err == nil && id.RealityPublicKey == ep.PublicKey {
+				target, a = n, ag
+				break
+			}
+		}
+	}
+	c.mu.Unlock()
+	if target == nil {
+		return nil, nil, errors.New("no route to the server")
+	}
+	target.mu.Lock()
+	down := target.down
+	target.mu.Unlock()
+	if down {
+		return nil, nil, errors.New("reality handshake: connection refused")
+	}
+	if v, _ := model.NewView(a.Replica()); v.Peering == nil || v.Peering.VLESSUUID != ep.UUID {
+		return nil, nil, errors.New("vless: user not accepted")
+	}
+	srv := httptest.NewServer(a.AdminVLESSHandler())
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != agentapi.AdminServiceAddr {
+			return nil, errors.New("blocked")
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", srv.Listener.Addr().String())
+	}
+	return dial, srv.Close, nil
+}

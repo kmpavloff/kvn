@@ -100,6 +100,10 @@ func validHost(s string) bool {
 	return hostRe.MatchString(s)
 }
 
+// Validate checks the node's fields as Encode and Parse do (other link
+// formats with the same node fields use it: internal/adminlink).
+func (n *Node) Validate() error { return n.validate() }
+
 func (n *Node) validate() error {
 	switch {
 	case !validHost(n.Address):

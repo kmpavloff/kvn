@@ -26,12 +26,21 @@ type ClusterInfo struct {
 	// cluster root key (needed to revoke admin keys).
 	AdminKey string `json:"admin_key,omitempty"`
 	Root     bool   `json:"root"`
-	Servers  int    `json:"servers"`
-	Clients  int    `json:"clients"`
-	Devices  int    `json:"devices"`
+	// Servers counts the home's servers and the other live nodes of the
+	// records (a home that reaches the nodes only inside VLESS has nodes,
+	// not servers it logs in to).
+	Servers int `json:"servers"`
+	Clients int `json:"clients"`
+	Devices int `json:"devices"`
+	// SSH: the home has an SSH key to log in to servers (not a second
+	// admin device without server login).
+	SSH bool `json:"ssh"`
 	// Recovery is set in a home made by a root recovery: it can take more
 	// servers of the old cluster (Recover again).
 	Recovery *RecoveryInfo `json:"recovery,omitempty"`
+	// Join is set while this device waits to become an admin
+	// (AdminJoin, AdminJoinWait); the home is not initialized then.
+	Join *JoinInfo `json:"join,omitempty"`
 }
 
 // RecoveryInfo is what is left of a root recovery, from the local state.
@@ -50,6 +59,9 @@ func (a *Admin) CreateCluster(ctx context.Context, name string) (*ClusterInfo, e
 	if a.recovering {
 		return nil, errorf(CodeBusy, "a root recovery into this home is running")
 	}
+	if a.Home.JoinPending() && !a.Home.Initialized() {
+		return nil, errorf(CodeBusy, "this device is joining a network as an admin; cancel that first")
+	}
 	if _, err := a.Home.Init(name); err != nil {
 		return nil, err
 	}
@@ -62,7 +74,15 @@ func (a *Admin) ClusterState(ctx context.Context) (*ClusterInfo, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.Home.Initialized() {
-		return &ClusterInfo{}, nil
+		info := &ClusterInfo{}
+		if a.Home.JoinPending() {
+			j, err := a.joinInfo()
+			if err != nil {
+				return nil, err
+			}
+			info.Join = j
+		}
+		return info, nil
 	}
 	return a.clusterInfo()
 }
@@ -91,7 +111,8 @@ func (a *Admin) clusterInfo() (*ClusterInfo, error) {
 		name = v.ClusterName
 	}
 	info := &ClusterInfo{Initialized: true, Name: name, ID: cfg.ClusterID, AdminKey: me, Root: me == cfg.ClusterID,
-		Servers: len(servers), Clients: len(v.Clients), Devices: len(v.Devices)}
+		Servers: len(servers) + len(unmanagedNodes(v, servers)), Clients: len(v.Clients), Devices: len(v.Devices),
+		SSH: a.Home.HasClusterSSH()}
 	var st struct {
 		OldClusterID string `json:"old_cluster_id"`
 	}

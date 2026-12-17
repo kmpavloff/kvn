@@ -175,6 +175,10 @@ func (a *Admin) Recover(ctx context.Context, req RecoverRequest) (*RecoverResult
 	var authorized []byte
 	var newRoot ed25519.PublicKey
 	var err error
+	if !cont && (a.joining || a.Home.JoinPending()) {
+		a.mu.Unlock()
+		return nil, errorf(CodeBusy, "this device is joining a network as an admin; cancel that first")
+	}
 	if cont {
 		if !haveState {
 			a.mu.Unlock()

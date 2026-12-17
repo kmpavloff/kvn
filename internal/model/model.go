@@ -28,7 +28,26 @@ const (
 	// (docs/M3.md, 3.2). Its ID is the cluster ID. It never goes into an
 	// app's profile.
 	KindPeering = "peering"
+	// KindAdminInfo describes an admin key (docs/ADMINS.md, 4.5): its ID is
+	// the key's ID (the cluster ID for the root key), its payload
+	// AdminDetails. Admins take only the root key's records into account
+	// (state lets any admin sign one). It is not decoded by Decode: agents
+	// store and forward it as an unknown kind, and it never goes into an
+	// app's profile.
+	KindAdminInfo = "admin_info"
 )
+
+// AdminDetails is the payload of an admin_info record.
+type AdminDetails struct {
+	// Name is the device's name (1..32 bytes, adminlink.ValidName).
+	Name string `json:"name"`
+	// Platform: android, macos, cli (adminlink.Platform*); may be empty.
+	Platform string `json:"platform,omitempty"`
+	// SSHKey is the authorized_keys line of the device's own SSH key: the
+	// root key's permission for it to log in to the servers.
+	SSHKey    string    `json:"ssh_key,omitempty"`
+	GrantedAt time.Time `json:"granted_at"`
+}
 
 // Cluster carries cluster-wide settings. There is at most one, with
 // ID equal to the cluster ID (the root key's KeyID).

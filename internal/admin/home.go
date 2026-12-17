@@ -39,6 +39,14 @@ const (
 	// move more servers of the old cluster to the same new root later
 	// (docs/M3.md, 7.6): the old cluster and a copy of its records.
 	fileRecovery = "recovery.json"
+	// filePairings holds the admin invites this home made that are not
+	// used or expired yet (docs/ADMINS.md, 9).
+	filePairings = "pairings.json"
+	// fileJoin and fileJoinKey are a pending join as a second admin: what
+	// the admin invite said and the new admin key, until the grant arrives
+	// and the home is made (docs/ADMINS.md, 3.5).
+	fileJoin    = "join.json"
+	fileJoinKey = "join.key"
 )
 
 // ErrNotInitialized means "kvn init" has not been run for this home.
@@ -86,7 +94,7 @@ func corrupt(name string, err error) error {
 
 // DataFiles are the names of the home's data files, which go through
 // Home.Data (the app migrates them from plain files once).
-var DataFiles = []string{fileConfig, fileServers, fileRecords, fileRecovery}
+var DataFiles = []string{fileConfig, fileServers, fileRecords, fileRecovery, filePairings, fileJoin}
 
 // DefaultDir returns $KVN_HOME, or <user config dir>/kvn.
 func DefaultDir() (string, error) {
@@ -104,10 +112,11 @@ func DefaultDir() (string, error) {
 type Home struct {
 	Dir string
 	// Secrets stores the private keys (admin key, cluster SSH key,
-	// recovery key); nil means plain 0600 files.
+	// recovery key, pending join key); nil means plain 0600 files.
 	Secrets secret.Store
 	// Data stores the data files (DataFiles: configuration, servers,
-	// records, recovery state); nil means plain 0600 files.
+	// records, recovery state, admin invites, pending join); nil means
+	// plain 0600 files.
 	Data secret.Store
 }
 
@@ -215,7 +224,7 @@ func (h *Home) writeJSON(name string, v any) error {
 // returns the first error: ErrCorrupt for a damaged file. A missing file
 // is no error.
 func (h *Home) Check() error {
-	for _, name := range []string{fileAdminKey, fileClusterSSH, fileRecoveryKey} {
+	for _, name := range []string{fileAdminKey, fileClusterSSH, fileRecoveryKey, fileJoinKey} {
 		if _, err := h.readSecret(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -280,7 +289,8 @@ func (h *Home) Config() (*Config, error) {
 	return &c, h.readJSON(fileConfig, &c)
 }
 
-// AdminKey returns the root admin private key.
+// AdminKey returns the admin private key of this home: the cluster root
+// key, or a granted admin key (Config.RootKey set).
 func (h *Home) AdminKey() (ed25519.PrivateKey, error) {
 	seed, err := h.readSecret(fileAdminKey)
 	if errors.Is(err, os.ErrNotExist) {
@@ -524,4 +534,115 @@ func (h *Home) CompleteRecovery(cfg Config, servers []Server, rep *state.Replica
 		return err
 	}
 	return os.Remove(h.path(fileRecoveryKey))
+}
+
+// HasClusterSSH reports whether the home has an SSH key to log in to
+// servers (a home made by joining as a second admin has none).
+func (h *Home) HasClusterSSH() bool {
+	_, err := os.Stat(h.path(fileClusterSSH))
+	return err == nil
+}
+
+// Pairings reads the admin invites this home made into v; os.ErrNotExist
+// if there are none.
+func (h *Home) Pairings(v any) error { return h.readJSON(filePairings, v) }
+
+// SavePairings writes the admin invites this home made.
+func (h *Home) SavePairings(v any) error { return h.writeJSON(filePairings, v) }
+
+// JoinPending reports whether a join as a second admin is pending.
+func (h *Home) JoinPending() bool {
+	_, err := os.Stat(h.path(fileJoin))
+	return err == nil
+}
+
+// JoinState reads a pending join into v; os.ErrNotExist if there is none.
+func (h *Home) JoinState(v any) error { return h.readJSON(fileJoin, v) }
+
+// StartJoin begins a join as a second admin: a new admin key (join.key)
+// and the join's state (join.json, v). The home must not be initialized;
+// it counts as initialized only after CompleteJoin, so an interrupted
+// join never leaves an admin without data.
+func (h *Home) StartJoin(v any) (ed25519.PrivateKey, error) {
+	if h.Initialized() {
+		return nil, fmt.Errorf("admin: %s %w", h.Dir, ErrAlreadyInitialized)
+	}
+	if err := os.MkdirAll(h.Dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(h.Dir, 0o700); err != nil {
+		return nil, err
+	}
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.writeSecret(fileJoinKey, priv.Seed()); err != nil {
+		return nil, err
+	}
+	if err := h.writeJSON(fileJoin, v); err != nil {
+		os.Remove(h.path(fileJoinKey))
+		return nil, err
+	}
+	return priv, nil
+}
+
+// JoinKey returns the admin key of a pending join.
+func (h *Home) JoinKey() (ed25519.PrivateKey, error) {
+	seed, err := h.readSecret(fileJoinKey)
+	if err != nil {
+		return nil, err
+	}
+	if len(seed) != ed25519.SeedSize {
+		return nil, errors.New("admin: corrupt " + fileJoinKey)
+	}
+	return ed25519.NewKeyFromSeed(seed), nil
+}
+
+// CancelJoin forgets a pending join and its key.
+func (h *Home) CancelJoin() error {
+	for _, name := range []string{fileJoin, fileJoinKey} {
+		if err := os.Remove(h.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// CompleteJoin makes the home of a granted admin key: the configuration
+// (with the root key), an empty server list, the records, and then the
+// pending join key becomes the admin key (last: it marks a complete
+// home). The pending join is forgotten.
+func (h *Home) CompleteJoin(cfg Config, rep *state.Replica) error {
+	if h.Initialized() {
+		return fmt.Errorf("admin: %s %w", h.Dir, ErrAlreadyInitialized)
+	}
+	priv, err := h.JoinKey()
+	if err != nil {
+		return err
+	}
+	if len(cfg.RootKey) != ed25519.PublicKeySize || string(state.KeyIDOf(cfg.RootKey)) != cfg.ClusterID || rep.ClusterID() != cfg.ClusterID ||
+		string(state.KeyIDOf(priv.Public().(ed25519.PublicKey))) == cfg.ClusterID {
+		return errors.New("admin: the join key is not an admin key of the joined cluster")
+	}
+	if err := h.writeJSON(fileConfig, cfg); err != nil {
+		return err
+	}
+	if err := h.writeJSON(fileServers, []Server{}); err != nil {
+		return err
+	}
+	if err := h.SaveReplica(rep); err != nil {
+		return err
+	}
+	if h.Secrets == nil {
+		if err := os.Rename(h.path(fileJoinKey), h.path(fileAdminKey)); err != nil {
+			return err
+		}
+	} else {
+		// A sealed file is bound to its name: re-seal it under the new one.
+		if err := h.writeSecret(fileAdminKey, priv.Seed()); err != nil {
+			return err
+		}
+	}
+	return h.CancelJoin()
 }

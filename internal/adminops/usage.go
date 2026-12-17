@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
+	"kvn/internal/adminlink"
 	"kvn/internal/model"
 	"kvn/internal/state"
 )
@@ -117,6 +119,16 @@ type AdminInfo struct {
 	Revoked bool   `json:"revoked"`
 	// Self: the key of this home.
 	Self bool `json:"self"`
+	// Name, Platform and GrantedAt come from the key's admin_info record
+	// signed by the root key (empty: none, e.g. a key granted before them).
+	Name      string     `json:"name,omitempty"`
+	Platform  string     `json:"platform,omitempty"`
+	GrantedAt *time.Time `json:"granted_at,omitempty"`
+	// Fingerprint is the key ID in groups, as people compare it.
+	Fingerprint string `json:"fingerprint"`
+	// SSH: the key may log in to the servers (the root key; another key
+	// whose admin_info carries an SSH key).
+	SSH bool `json:"ssh"`
 }
 
 // AdminList lists the cluster's admin keys (syncs with the servers).
@@ -128,12 +140,28 @@ func (a *Admin) AdminList(ctx context.Context) ([]AdminInfo, error) {
 		return nil, err
 	}
 	defer c.Close()
-	me := string(state.KeyIDOf(c.priv.Public().(ed25519.PublicKey)))
+	return adminList(c.rep, c.priv), nil
+}
+
+func adminList(rep *state.Replica, priv ed25519.PrivateKey) []AdminInfo {
+	me := string(state.KeyIDOf(priv.Public().(ed25519.PublicKey)))
+	infos := adminInfos(rep)
 	out := []AdminInfo{}
-	for _, x := range model.Admins(c.rep) {
-		out = append(out, AdminInfo{ID: x.ID, Root: x.Root, Revoked: x.Revoked, Self: x.ID == me})
+	for _, x := range model.Admins(rep) {
+		ai := AdminInfo{ID: x.ID, Root: x.Root, Revoked: x.Revoked, Self: x.ID == me, Fingerprint: adminlink.Fingerprint(x.ID), SSH: x.Root}
+		if d := infos[x.ID]; d != nil {
+			ai.Name, ai.Platform = d.Name, d.Platform
+			if !d.GrantedAt.IsZero() {
+				t := d.GrantedAt
+				ai.GrantedAt = &t
+			}
+			if !x.Root && !x.Revoked && d.SSHKey != "" {
+				ai.SSH = true
+			}
+		}
+		out = append(out, ai)
 	}
-	return out, nil
+	return out
 }
 
 // AdminRevokeResult lists what a revocation re-signed or dropped.
@@ -173,6 +201,10 @@ func (a *Admin) AdminRevoke(ctx context.Context, id string, discard bool) (*Admi
 	if err != nil {
 		return nil, err
 	}
+	// Descriptions of admin keys (admin_info) count only from the root key
+	// (docs/ADMINS.md, 4.5): one the revoked key wrote is dropped, never
+	// re-signed, or the root key would vouch for what that key claimed.
+	plan = append(plan[:1], slices.DeleteFunc(plan[1:], func(r state.Record) bool { return r.Kind == model.KindAdminInfo })...)
 	res := &AdminRevokeResult{Key: id, Discard: discard, Records: []string{}}
 	c.logf("revoking admin key %s:", id)
 	for _, r := range authored {
@@ -181,7 +213,7 @@ func (a *Admin) AdminRevoke(ctx context.Context, id string, discard bool) (*Admi
 			what = "deletion of " + what
 		}
 		res.Records = append(res.Records, what)
-		if discard {
+		if discard || r.Kind == model.KindAdminInfo {
 			c.logf("  drop %s", what)
 		} else {
 			c.logf("  re-sign %s", what)
