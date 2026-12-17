@@ -96,6 +96,9 @@ func (a *Admin) ServerAdd(ctx context.Context, req ServerAddRequest) (*ServerAdd
 	if !model.ValidID(req.Name) {
 		return nil, errorf(CodeBadRequest, "server add: name may contain only letters, digits, '.', '_' and '-'")
 	}
+	if err := a.requireSSH("server add"); err != nil {
+		return nil, err
+	}
 	if a.AgentBinary == nil {
 		return nil, errorf(CodeAgentBinary, "no kvn-agent binaries configured")
 	}
@@ -166,6 +169,14 @@ func (a *Admin) ServerAdd(ctx context.Context, req ServerAddRequest) (*ServerAdd
 		if _, err := c.newPeering(); err != nil {
 			return nil, err
 		}
+		// And how to log in to it, for the other admins (docs/ADMINS.md,
+		// 4.4): the host key is pinned by now (the first step).
+		if k := pinnedKey(); k != nil {
+			if _, err := c.serverSSHRecords(admin.Server{Host: req.Host, SSHPort: req.Port, NodeID: id.NodeID,
+				HostKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k)))}); err != nil {
+				return nil, err
+			}
+		}
 		if err := a.Home.SaveReplica(c.rep); err != nil {
 			return nil, err
 		}
@@ -235,6 +246,10 @@ func (a *Admin) ServerAdd(ctx context.Context, req ServerAddRequest) (*ServerAdd
 	if err := a.Home.SaveReplica(c.rep); err != nil {
 		return nil, err
 	}
+	a.mu.Unlock()
+	// The admins' SSH keys, as on every login (docs/ADMINS.md, 4.3).
+	a.syncKeysAfter(ctx, srv)
+	a.mu.Lock()
 	warnings := res.Warnings
 	if warnings == nil {
 		warnings = []string{}
@@ -248,16 +263,20 @@ func (a *Admin) serverAddSetup(req ServerAddRequest) (cfg *admin.Config, signer 
 	if cfg, err = a.Home.Config(); err != nil {
 		return
 	}
+	if err = a.requireSSH("server add"); err != nil {
+		return
+	}
 	if signer, authorized, err = a.Home.ClusterSSH(); err != nil {
 		return
 	}
 	if rootKey, err = a.Home.RootKey(); err != nil {
 		return
 	}
-	if _, err = a.Home.Replica(); err != nil {
+	rep, err := a.Home.Replica()
+	if err != nil {
 		return
 	}
-	servers, err := a.Home.Servers()
+	servers, err := a.serverList(rep)
 	if err != nil {
 		return
 	}
@@ -359,6 +378,7 @@ func (a *Admin) ServerList(ctx context.Context) ([]ServerInfo, error) {
 	}
 	v := c.view()
 	out := []ServerInfo{}
+	// c.servers holds the nodes of the server_ssh records too.
 	for _, s := range c.servers {
 		si := ServerInfo{Name: s.Name, Host: s.Host, Port: s.SSHPort, NodeID: s.NodeID, Status: "missing record", Managed: true}
 		if hk, _, _, _, err := ssh.ParseAuthorizedKey([]byte(s.HostKey)); err == nil {
@@ -433,7 +453,8 @@ type ServerStatus struct {
 // errors; their health comes from the latest node report a reachable
 // server holds, if any.
 func (a *Admin) ServerStatus(ctx context.Context, name string) ([]ServerStatus, error) {
-	list, err := a.Home.Servers()
+	rep0, _ := a.Home.Replica()
+	list, err := a.serverList(rep0)
 	if err != nil {
 		return nil, err
 	}
@@ -617,7 +638,8 @@ func latestReports(ctx context.Context, view *model.View, sessions []*Session) m
 }
 
 func (a *Admin) findServer(name string) (admin.Server, error) {
-	list, err := a.Home.Servers()
+	rep, _ := a.Home.Replica()
+	list, err := a.serverList(rep)
 	if err != nil {
 		return admin.Server{}, err
 	}

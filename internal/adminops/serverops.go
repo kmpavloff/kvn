@@ -257,6 +257,14 @@ func (a *Admin) ServerRemove(ctx context.Context, req ServerRemoveRequest) (*Ser
 			recs = append(recs, p)
 		}
 	}
+	// How to log in to it goes too (docs/ADMINS.md, 4.5).
+	if r, ok := c.rep.Get(model.KindServerSSH, t.nodeID); ok && !r.Deleted {
+		rec, err := c.sign(model.KindServerSSH, t.nodeID, nil, true)
+		if err != nil {
+			return nil, err
+		}
+		recs = append(recs, rec)
+	}
 
 	// Deliver to every other server; the removed one gets its tombstone
 	// only (never the new peering record).
@@ -309,11 +317,7 @@ func (a *Admin) ServerRemove(ctx context.Context, req ServerRemoveRequest) (*Ser
 		// session went inside VLESS.
 		run := self.Run
 		if run == nil {
-			ss, err := a.connectSSH(ctx, *t.srv)
-			if err == nil && ss.Run == nil {
-				ss.Close()
-				err = errors.New("no shell over this connection")
-			}
+			ss, err := a.shell(ctx, *t.srv)
 			if err != nil {
 				warn("uninstall from %s failed: cannot log in over SSH: %v", t.name, err)
 				break
@@ -321,11 +325,18 @@ func (a *Admin) ServerRemove(ctx context.Context, req ServerRemoveRequest) (*Ser
 			defer ss.Close()
 			run = ss.Run
 		}
-		if err := run(ctx, uninstallCmd); err != nil {
+		// Its admin SSH keys follow the records first, as on every login
+		// (a revoked co-owner's line goes); kvn's own lines stay otherwise.
+		if _, current, err := a.Home.ClusterSSH(); err == nil {
+			if _, _, err := syncKeys(ctx, &Session{Run: run}, current, wantedSSHLines(c.rep)); err != nil {
+				c.logf("warning: %s: admin SSH keys not updated: %v", t.name, err)
+			}
+		}
+		if _, err := run(ctx, uninstallCmd); err != nil {
 			warn("uninstall from %s failed: %v", t.name, err)
 		} else {
 			res.Uninstalled = true
-			c.logf("kvn removed from %s (SSH hardening, fail2ban and the cluster SSH key were left in place)", t.name)
+			c.logf("kvn removed from %s (SSH hardening, fail2ban and the SSH keys of the admins were left in place)", t.name)
 		}
 	}
 	if t.srv != nil {
@@ -375,6 +386,9 @@ func (a *Admin) ServerUpgrade(ctx context.Context, req ServerUpgradeRequest) (*S
 	if !req.All && len(req.Names) == 0 {
 		return nil, errorf(CodeBadRequest, "server upgrade: name the servers or use --all")
 	}
+	if err := a.requireSSH("server upgrade"); err != nil {
+		return nil, err
+	}
 	if a.AgentBinary == nil {
 		return nil, errorf(CodeAgentBinary, "no kvn-agent binaries configured")
 	}
@@ -420,6 +434,12 @@ func (a *Admin) ServerUpgrade(ctx context.Context, req ServerUpgradeRequest) (*S
 			exchanging[s.Server.NodeID] = true
 		}
 	}
+	// How to log in to them, for the other admins (docs/ADMINS.md, 4.4).
+	if recs, err := c.serverSSHRecords(targets...); err != nil {
+		c.logf("warning: %v", err)
+	} else {
+		c.deliver(ctx, recs)
+	}
 	records := c.rep.Missing(nil)
 	c.Close()
 	a.mu.Unlock()
@@ -462,6 +482,7 @@ func (a *Admin) ServerUpgrade(ctx context.Context, req ServerUpgradeRequest) (*S
 			}
 			return res, &Error{Code: code, Err: fmt.Errorf("%s", msg)}
 		}
+		a.syncKeysAfter(ctx, t)
 		res.Upgraded = append(res.Upgraded, t.Name)
 	}
 	return res, nil

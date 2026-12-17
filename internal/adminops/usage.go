@@ -3,8 +3,6 @@ package adminops
 import (
 	"context"
 	"crypto/ed25519"
-	"fmt"
-	"slices"
 	"sort"
 	"time"
 
@@ -126,8 +124,9 @@ type AdminInfo struct {
 	GrantedAt *time.Time `json:"granted_at,omitempty"`
 	// Fingerprint is the key ID in groups, as people compare it.
 	Fingerprint string `json:"fingerprint"`
-	// SSH: the key may log in to the servers (the root key; another key
-	// whose admin_info carries an SSH key).
+	// SSH: the key may log in to the servers: the root key, and a
+	// co-owner (a live key whose root-signed admin_info carries its SSH
+	// key); a helper may not.
 	SSH bool `json:"ssh"`
 }
 
@@ -146,6 +145,7 @@ func (a *Admin) AdminList(ctx context.Context) ([]AdminInfo, error) {
 func adminList(rep *state.Replica, priv ed25519.PrivateKey) []AdminInfo {
 	me := string(state.KeyIDOf(priv.Public().(ed25519.PublicKey)))
 	infos := adminInfos(rep)
+	lines := adminSSHLines(rep)
 	out := []AdminInfo{}
 	for _, x := range model.Admins(rep) {
 		ai := AdminInfo{ID: x.ID, Root: x.Root, Revoked: x.Revoked, Self: x.ID == me, Fingerprint: adminlink.Fingerprint(x.ID), SSH: x.Root}
@@ -155,75 +155,11 @@ func adminList(rep *state.Replica, priv ed25519.PrivateKey) []AdminInfo {
 				t := d.GrantedAt
 				ai.GrantedAt = &t
 			}
-			if !x.Root && !x.Revoked && d.SSHKey != "" {
+			if !x.Root && !x.Revoked && lines[x.ID] != "" {
 				ai.SSH = true
 			}
 		}
 		out = append(out, ai)
 	}
 	return out
-}
-
-// AdminRevokeResult lists what a revocation re-signed or dropped.
-type AdminRevokeResult struct {
-	Key     string   `json:"key"`
-	Discard bool     `json:"discard"`
-	Records []string `json:"records"`
-}
-
-// AdminRevoke revokes an admin key (needs the root key): what it signed is
-// re-signed with the root key, or dropped with discard. The key cannot be
-// granted again.
-func (a *Admin) AdminRevoke(ctx context.Context, id string, discard bool) (*AdminRevokeResult, error) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	priv, err := a.Home.AdminKey()
-	if err != nil {
-		return nil, err
-	}
-	cfg, err := a.Home.Config()
-	if err != nil {
-		return nil, err
-	}
-	if me := string(state.KeyIDOf(priv.Public().(ed25519.PublicKey))); me != cfg.ClusterID {
-		return nil, errorf(CodeNotRoot, "revoking an admin key needs the cluster root key (%s); this home holds admin key %s", cfg.ClusterID, me)
-	}
-	if id == cfg.ClusterID {
-		return nil, errorf(CodeRootKey, "that is the cluster root key; it cannot be revoked (to exclude it, recover the servers with \"kvn admin recover\", which moves them to a new root key)")
-	}
-	c, err := a.open(ctx, true)
-	if err != nil {
-		return nil, err
-	}
-	defer c.Close()
-	authored := c.rep.AuthoredBy(state.KeyID(id))
-	plan, err := c.rep.PlanRevoke(c.priv, state.KeyID(id), discard)
-	if err != nil {
-		return nil, err
-	}
-	// Descriptions of admin keys (admin_info) count only from the root key
-	// (docs/ADMINS.md, 4.5): one the revoked key wrote is dropped, never
-	// re-signed, or the root key would vouch for what that key claimed.
-	plan = append(plan[:1], slices.DeleteFunc(plan[1:], func(r state.Record) bool { return r.Kind == model.KindAdminInfo })...)
-	res := &AdminRevokeResult{Key: id, Discard: discard, Records: []string{}}
-	c.logf("revoking admin key %s:", id)
-	for _, r := range authored {
-		what := r.Kind + "/" + r.ID
-		if r.Deleted {
-			what = "deletion of " + what
-		}
-		res.Records = append(res.Records, what)
-		if discard || r.Kind == model.KindAdminInfo {
-			c.logf("  drop %s", what)
-		} else {
-			c.logf("  re-sign %s", what)
-		}
-	}
-	if _, errs := c.rep.ApplyAll(plan); len(errs) > 0 {
-		return nil, fmt.Errorf("revocation rejected locally: %v", errs[0])
-	}
-	if err := c.commit(ctx, plan...); err != nil {
-		return nil, err
-	}
-	return res, nil
 }

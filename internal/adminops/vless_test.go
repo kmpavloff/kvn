@@ -28,6 +28,9 @@ type vlessCluster struct {
 	old      map[string]bool   // by name: an agent before M3.6 (xray closes the admin name)
 	sshCalls map[string]int
 	tunnels  []VLESSEndpoint
+	// session is the test's session to a server (its loopback API and
+	// shell), what SSH gives once logged in.
+	session func(ctx context.Context, srv admin.Server) (*Session, error)
 }
 
 func newVLESSCluster(t *testing.T, names ...string) *vlessCluster {
@@ -35,23 +38,16 @@ func newVLESSCluster(t *testing.T, names ...string) *vlessCluster {
 	c := &vlessCluster{opsCluster: newOpsCluster(t, names...), vaddrs: map[string]string{}, names: map[string]string{},
 		vdown: map[string]bool{}, sshDown: map[string]bool{}, old: map[string]bool{}, sshCalls: map[string]int{}}
 	for name, ag := range c.agents {
-		srv := httptest.NewServer(ag.AdminVLESSHandler())
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c.agent(name).AdminVLESSHandler().ServeHTTP(w, r)
+		}))
 		t.Cleanup(srv.Close)
 		id := ag.Identity().NodeID()
 		c.vaddrs[id], c.names[id] = srv.Listener.Addr().String(), name
 	}
-	ssh := c.a.Connect
+	c.session = c.a.Connect
 	c.a.Connect = nil
-	c.a.SSHConnect = func(ctx context.Context, srv admin.Server) (*Session, error) {
-		c.mu.Lock()
-		down := c.sshDown[srv.Name]
-		c.sshCalls[srv.Name]++
-		c.mu.Unlock()
-		if down {
-			return nil, errors.New(srv.Name + ": ssh: connection refused")
-		}
-		return ssh(ctx, srv)
-	}
+	c.a.SSHConnect = c.sshConnect(c.a, c.session)
 	c.a.Tunnel = func(ctx context.Context, ep VLESSEndpoint) (func(context.Context, string, string) (net.Conn, error), func(), error) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -85,6 +81,35 @@ func newVLESSCluster(t *testing.T, names ...string) *vlessCluster {
 		}, func() {}, nil
 	}
 	return c
+}
+
+// sshConnect stands in for SSH as root to a server, for admin x: refused
+// when the server is down (sshDown) or x's SSH key is not in its
+// authorized_keys, or with another host key; then connect gives the
+// session.
+func (c *vlessCluster) sshConnect(x *Admin, connect func(ctx context.Context, srv admin.Server) (*Session, error)) func(ctx context.Context, srv admin.Server) (*Session, error) {
+	return func(ctx context.Context, srv admin.Server) (*Session, error) {
+		c.mu.Lock()
+		down := c.sshDown[srv.Name]
+		c.sshCalls[srv.Name]++
+		name := c.names[srv.NodeID]
+		c.mu.Unlock()
+		if down {
+			return nil, errors.New(srv.Name + ": ssh: connection refused")
+		}
+		if srv.HostKey != c.hostKey {
+			return nil, errors.New(srv.Name + ": ssh: host key mismatch")
+		}
+		signer, _, err := x.Home.ClusterSSH()
+		if err != nil {
+			return nil, err
+		}
+		if !c.keyAuthorized(name, signer.PublicKey()) {
+			return nil, errors.New(srv.Name + ": ssh: handshake failed: ssh: unable to authenticate, attempted methods [none publickey], no supported methods remain")
+		}
+		srv.Name = name // the test's Connect knows the servers by their names
+		return connect(ctx, srv)
+	}
 }
 
 // exchange gives the node what the home holds, as the exchange between

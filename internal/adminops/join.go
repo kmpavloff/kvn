@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/crypto/ssh"
+
 	"kvn/internal/admin"
 	"kvn/internal/adminlink"
 	"kvn/internal/agentapi"
@@ -56,9 +58,12 @@ type JoinReporter interface {
 // joinState is join.json. The link holds the pairing secret; it is never
 // logged.
 type joinState struct {
-	Link      string    `json:"link"`
-	Name      string    `json:"name"`
-	Platform  string    `json:"platform"`
+	Link     string `json:"link"`
+	Name     string `json:"name"`
+	Platform string `json:"platform"`
+	// SSH: the device asks for server login (its own SSH key is pending
+	// with the join).
+	SSH       bool      `json:"ssh,omitempty"`
 	StartedAt time.Time `json:"started_at"`
 }
 
@@ -122,8 +127,11 @@ type JoinRequest struct {
 	Link string
 	// Name of this device (default: the invite's suggestion).
 	Name string
-	// SSH asks for server login: not available yet.
-	SSH bool
+	// SSH asks for server login (a co-owner: the device makes its own SSH
+	// key and sends it in the request). nil: as the invite offers; it can
+	// only be turned off (a helper), not asked for when the invite does not
+	// offer it.
+	SSH *bool
 }
 
 func (a *Admin) platform() string {
@@ -147,8 +155,12 @@ func (a *Admin) AdminJoin(ctx context.Context, req JoinRequest) (*JoinInfo, erro
 	if err != nil {
 		return nil, err
 	}
-	if req.SSH {
-		return nil, errNoSSHYet
+	withSSH := inv.SSH
+	if req.SSH != nil {
+		if *req.SSH && !inv.SSH {
+			return nil, errorf(CodeBadRequest, "the admin invite offers no server login; ask the main device for one that does")
+		}
+		withSSH = *req.SSH
 	}
 	name := req.Name
 	if name == "" {
@@ -177,7 +189,8 @@ func (a *Admin) AdminJoin(ctx context.Context, req JoinRequest) (*JoinInfo, erro
 		}
 		return nil, errorf(CodeBusy, "this device is already joining with another admin invite; cancel that first")
 	}
-	if _, err := a.Home.StartJoin(&joinState{Link: strings.TrimSpace(req.Link), Name: name, Platform: a.platform(), StartedAt: time.Now().UTC()}); err != nil {
+	st := &joinState{Link: strings.TrimSpace(req.Link), Name: name, Platform: a.platform(), SSH: withSSH, StartedAt: time.Now().UTC()}
+	if _, err := a.Home.StartJoin(st, withSSH); err != nil {
 		return nil, err
 	}
 	return a.joinInfo()
@@ -208,6 +221,24 @@ func (a *Admin) joinInfo() (*JoinInfo, error) {
 	}
 	req := &adminlink.Request{ClusterID: inv.ClusterID(), PairingID: inv.PairingID, AdminKey: priv.Public().(ed25519.PublicKey),
 		Platform: st.Platform, Name: st.Name}
+	if st.SSH {
+		line, err := a.Home.JoinSSH()
+		if err != nil {
+			return nil, err
+		}
+		pub, _, _, _, err := ssh.ParseAuthorizedKey(line)
+		if err != nil {
+			return nil, fmt.Errorf("the pending join's SSH key is damaged: %w; cancel it and start again", err)
+		}
+		var edpub ed25519.PublicKey
+		if cpub, ok := pub.(ssh.CryptoPublicKey); ok {
+			edpub, _ = cpub.CryptoPublicKey().(ed25519.PublicKey)
+		}
+		if edpub == nil {
+			return nil, errors.New("the pending join's SSH key is not ed25519; cancel it and start again")
+		}
+		req.SSHKey = edpub
+	}
 	if err := req.Seal(inv.Secret); err != nil {
 		return nil, err
 	}
@@ -216,7 +247,7 @@ func (a *Admin) joinInfo() (*JoinInfo, error) {
 		return nil, err
 	}
 	return &JoinInfo{ClusterID: inv.ClusterID(), ClusterName: inv.ClusterName, Name: st.Name, Platform: st.Platform, Request: link,
-		KeyID: req.KeyID(), Fingerprint: req.Fingerprint(), ExpiresAt: inv.ExpiresAt}, nil
+		KeyID: req.KeyID(), Fingerprint: req.Fingerprint(), ExpiresAt: inv.ExpiresAt, SSH: st.SSH}, nil
 }
 
 // AdminJoinCancel forgets a pending join and its key. A running
@@ -498,6 +529,13 @@ func (a *Admin) joinBootstrap(ctx context.Context, jn *joinNode, st *joinState, 
 		return nil, err
 	}
 	logf(ctx, "this device is now an admin of network %q (%s); %d records taken from %s", name, inv.ClusterID(), len(rep.Records()), jn.n.ID)
+	if st.SSH {
+		if adminSSHLines(rep)[string(state.KeyIDOf(pub))] != "" {
+			logf(ctx, "it may log in to the servers with its own SSH key (a co-owner)")
+		} else {
+			logf(ctx, "warning: the main device granted no server login: this device manages the network inside VLESS only")
+		}
+	}
 	logf(ctx, "keep this device locked: its admin data holds the access of every device of the network")
 	jn.close()
 	// The node may not have given everything (docs/ADMINS.md, 3.5): a

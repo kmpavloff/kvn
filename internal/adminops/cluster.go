@@ -100,7 +100,7 @@ func (a *Admin) clusterInfo() (*ClusterInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	servers, err := a.Home.Servers()
+	servers, err := a.serverList(rep)
 	if err != nil {
 		return nil, err
 	}

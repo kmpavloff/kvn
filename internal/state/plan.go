@@ -53,6 +53,13 @@ func (r *Replica) AuthoredBy(key KeyID) []Record {
 // same content and a new version. What is not re-signed disappears from
 // every replica the tombstone reaches. Nothing is applied.
 func (r *Replica) PlanRevoke(root ed25519.PrivateKey, target KeyID, discard bool) ([]Record, error) {
+	return r.PlanRevokeKeep(root, target, func(Record) bool { return !discard })
+}
+
+// PlanRevokeKeep is PlanRevoke that re-signs only the records of target
+// for which keep returns true (called once per record, in the order of
+// AuthoredBy); the others disappear like with discard.
+func (r *Replica) PlanRevokeKeep(root ed25519.PrivateKey, target KeyID, keep func(Record) bool) ([]Record, error) {
 	if err := r.checkRoot(root); err != nil {
 		return nil, err
 	}
@@ -72,8 +79,8 @@ func (r *Replica) PlanRevoke(root ed25519.PrivateKey, target KeyID, discard bool
 		return rec
 	}
 	plan := []Record{sign(grant, true)}
-	if !discard {
-		for _, rec := range r.AuthoredBy(target) {
+	for _, rec := range r.AuthoredBy(target) {
+		if keep(rec) {
 			plan = append(plan, sign(rec, rec.Deleted))
 		}
 	}

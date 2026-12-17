@@ -35,7 +35,22 @@ const (
 	// store and forward it as an unknown kind, and it never goes into an
 	// app's profile.
 	KindAdminInfo = "admin_info"
+	// KindServerSSH is how admins log in to a node over SSH (docs/ADMINS.md,
+	// 4.4): its ID is the node ID, its payload ServerSSH. Any admin that
+	// installed or upgraded the server writes it; admins with an SSH key
+	// build their server list from it. Like admin_info it is not decoded by
+	// Decode and never goes into an app's profile.
+	KindServerSSH = "server_ssh"
 )
+
+// ServerSSH is the payload of a server_ssh record: the SSH address of the
+// node and its host key, nothing secret.
+type ServerSSH struct {
+	Host string `json:"host"`
+	Port int    `json:"port"`
+	// HostKey is the host key as an authorized_keys line (type and key).
+	HostKey string `json:"host_key"`
+}
 
 // AdminDetails is the payload of an admin_info record.
 type AdminDetails struct {

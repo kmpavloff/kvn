@@ -227,9 +227,12 @@ func cmdAdminList(ctx context.Context, e *env, args []string) error {
 	tw := tabwriter.NewWriter(e.out, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "KEY\tROLE\tSTATUS\tNAME\tPLATFORM\tSSH\t")
 	for _, a := range list {
-		role, status, mark, ssh := "admin", "active", "", "no"
-		if a.Root {
+		role, status, mark, ssh := "helper", "active", "", "no"
+		switch {
+		case a.Root:
 			role = "root"
+		case a.SSH:
+			role = "co-owner"
 		}
 		if a.Revoked {
 			status = "revoked"
@@ -254,22 +257,71 @@ func dash(s string) string {
 
 func cmdAdminRevoke(ctx context.Context, e *env, args []string) error {
 	fs := newFlags(e, "admin revoke")
-	discard := fs.Bool("discard", false, "drop what the key signed instead of re-signing it (e.g. the key was stolen)")
+	discard := fs.Bool("discard", false, "drop what the key signed instead of re-signing it (e.g. the device may be in the wrong hands);\nthe servers it added or changed are kept unless --keep says otherwise")
+	var keep hostList
+	fs.Var(&keep, "keep", "with --discard: keep (re-sign) this record of the key, kind/id as --plan lists it (repeat;\n\"none\": keep nothing but the service records)")
+	planOnly := fs.Bool("plan", false, "only show what the revocation would re-sign and drop")
 	pos, err := parseFlags(fs, args)
 	if err != nil {
 		return err
 	}
-	if len(pos) != 1 {
-		return usageError("admin revoke KEY [--discard]")
+	if len(pos) != 1 || len(keep) > 0 && !*discard {
+		return usageError("admin revoke KEY [--discard [--keep REF ...]] [--plan]")
 	}
-	res, err := e.ops.AdminRevoke(ctx, pos[0], *discard)
+	if *planOnly {
+		p, err := e.ops.AdminRevokePlan(ctx, pos[0], *discard)
+		if err != nil {
+			return err
+		}
+		tw := tabwriter.NewWriter(e.out, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, "RECORD\tGROUP\tNAME\tACTION\t")
+		for _, it := range p.Items {
+			action := "drop"
+			if it.Keep {
+				action = "re-sign"
+			}
+			if it.Choice {
+				action += " (--keep)"
+			}
+			name := it.Name
+			if it.Client != "" {
+				name += " (" + it.Client + ")"
+			}
+			if it.Deleted {
+				name += " [deleted]"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t\n", it.Ref, it.Group, dash(name), action)
+		}
+		return tw.Flush()
+	}
+	var keepRefs []string
+	if *discard && len(keep) > 0 {
+		keepRefs = []string{}
+		for _, k := range keep {
+			if k != "none" {
+				keepRefs = append(keepRefs, k)
+			}
+		}
+	}
+	res, err := e.ops.AdminRevoke(ctx, pos[0], *discard, keepRefs)
 	if err != nil {
 		return err
 	}
 	if *discard {
-		e.logf("admin key %s revoked; the %d record(s) it signed are gone from every server", res.Key, len(res.Records))
+		e.logf("admin key %s revoked; of the %d record(s) it signed, %d are gone from every server, %d are now signed by the root key",
+			res.Key, len(res.Records), len(res.Dropped), len(res.Kept))
+		e.logf("people and devices it only changed are gone too; if the device may be in the wrong hands, give the apps new links")
+		e.logf("(kvn device invite DEVICE --reset) and routers new static links: it knew the access of every device")
 	} else {
 		e.logf("admin key %s revoked; the %d record(s) it signed are now signed by the root key", res.Key, len(res.Records))
+	}
+	if res.SSH {
+		if len(res.SSHRemoved) > 0 {
+			e.logf("its server login was removed from %s", strings.Join(res.SSHRemoved, ", "))
+		}
+		if len(res.SSHPending) > 0 {
+			e.logf("its server login is still on %s: it goes at the next login over SSH of an admin with server login", strings.Join(res.SSHPending, ", "))
+		}
 	}
 	return nil
 }
@@ -281,6 +333,7 @@ func cmdAdminRevoke(ctx context.Context, e *env, args []string) error {
 func cmdAdminPair(ctx context.Context, e *env, args []string) error {
 	fs := newFlags(e, "admin pair")
 	name := fs.String("name", "", "suggested name for the new device (it can change it)")
+	noSSH := fs.Bool("no-ssh", false, "a helper: management inside VLESS only, no server login (default: a co-owner,\nwho logs in to the servers with its own SSH key and can become the main device)")
 	ttl := fs.Duration("ttl", adminops.DefaultPairTTL, "how long the invite is valid (at most 24h)")
 	qr := fs.Bool("qr", false, "also print the link as a QR code")
 	list := fs.Bool("list", false, "list the admin invites not used yet")
@@ -290,7 +343,7 @@ func cmdAdminPair(ctx context.Context, e *env, args []string) error {
 		return err
 	}
 	if len(pos) != 0 || *list && *cancel != "" {
-		return usageError("admin pair [--name NAME] [--ttl 1h] [--qr] | --list | --cancel ID")
+		return usageError("admin pair [--name NAME] [--no-ssh] [--ttl 1h] [--qr] | --list | --cancel ID")
 	}
 	switch {
 	case *list:
@@ -299,9 +352,13 @@ func cmdAdminPair(ctx context.Context, e *env, args []string) error {
 			return err
 		}
 		tw := tabwriter.NewWriter(e.out, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "INVITE\tVALID UNTIL\tNAME\t")
+		fmt.Fprintln(tw, "INVITE\tVALID UNTIL\tNAME\tROLE\t")
 		for _, p := range l {
-			fmt.Fprintf(tw, "%s\t%s\t%s\t\n", p.PairingID, p.ExpiresAt.Local().Format("2006-01-02 15:04"), dash(p.Name))
+			role := "helper"
+			if p.SSH {
+				role = "co-owner"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t\n", p.PairingID, p.ExpiresAt.Local().Format("2006-01-02 15:04"), dash(p.Name), role)
 		}
 		return tw.Flush()
 	case *cancel != "":
@@ -311,7 +368,7 @@ func cmdAdminPair(ctx context.Context, e *env, args []string) error {
 		e.logf("admin invite %s cancelled", *cancel)
 		return nil
 	}
-	res, err := e.ops.AdminPair(ctx, adminops.PairRequest{Name: *name, TTL: *ttl})
+	res, err := e.ops.AdminPair(ctx, adminops.PairRequest{Name: *name, SSH: !*noSSH, TTL: *ttl})
 	if err != nil {
 		return err
 	}
@@ -321,7 +378,11 @@ func cmdAdminPair(ctx context.Context, e *env, args []string) error {
 			return err
 		}
 	}
-	e.logf("admin invite %s, valid once until %s (servers %s)", res.PairingID, res.ExpiresAt.Local().Format("2006-01-02 15:04"), strings.Join(res.Nodes, ", "))
+	role := "a helper (management inside VLESS, no server login)"
+	if res.SSH {
+		role = "a co-owner (management and server login as root with its own SSH key)"
+	}
+	e.logf("admin invite %s for %s, valid once until %s (servers %s)", res.PairingID, role, res.ExpiresAt.Local().Format("2006-01-02 15:04"), strings.Join(res.Nodes, ", "))
 	e.logf("open it on the new device (kvn admin join LINK --name NAME, or the app); whoever has it can ask for admin access,")
 	e.logf("so send it only to yourself. Then grant the device's answer here: kvn admin grant REQUEST")
 	return nil
@@ -351,7 +412,12 @@ func cmdAdminGrant(ctx context.Context, e *env, args []string) error {
 	}
 	e.logf("New admin device: %q, %s", shown, ri.Platform)
 	e.logf("Fingerprint: %s", ri.Fingerprint)
-	e.logf("It will manage people, devices and servers of the network. Confirm only if it is your device")
+	if ri.SSH {
+		e.logf("It will manage people, devices and servers of the network and log in to the servers as root.")
+		e.logf("If this device gets lost, it can become the main device. Confirm only if it is your device")
+	} else {
+		e.logf("It will manage people, devices and servers of the network. Confirm only if it is your device")
+	}
 	e.logf("and this fingerprint is the one on its screen (compare in person or by voice).")
 	if !*yes {
 		fmt.Fprint(e.log, "Type yes to grant: ")
@@ -365,6 +431,22 @@ func cmdAdminGrant(ctx context.Context, e *env, args []string) error {
 		return err
 	}
 	e.logf("admin access granted to %q (key %s); it finishes on the device by itself", res.Name, res.Key)
+	if res.SSH {
+		var ok, pending []string
+		for _, r := range res.SSHServers {
+			if r.OK {
+				ok = append(ok, r.Server)
+			} else {
+				pending = append(pending, r.Server)
+			}
+		}
+		if len(ok) > 0 {
+			e.logf("server login: %s", strings.Join(ok, ", "))
+		}
+		if len(pending) > 0 {
+			e.logf("server login not yet on %s: it is added at the next login over SSH of an admin with server login", strings.Join(pending, ", "))
+		}
+	}
 	fmt.Fprintln(e.out, res.Key)
 	return nil
 }
@@ -372,13 +454,14 @@ func cmdAdminGrant(ctx context.Context, e *env, args []string) error {
 func cmdAdminJoin(ctx context.Context, e *env, args []string) error {
 	fs := newFlags(e, "admin join")
 	name := fs.String("name", "", "name of this device (default: the one the invite suggests)")
+	noSSH := fs.Bool("no-ssh", false, "do not ask for server login even if the invite offers it (a helper)")
 	resume := fs.Bool("resume", false, "wait again for the grant of the pending join")
 	cancel := fs.Bool("cancel", false, "forget the pending join and its key")
 	pos, err := parseFlags(fs, args)
 	if err != nil {
 		return err
 	}
-	usage := usageError("admin join LINK [--name NAME] | --resume | --cancel")
+	usage := usageError("admin join LINK [--name NAME] [--no-ssh] | --resume | --cancel")
 	switch {
 	case *cancel:
 		if len(pos) != 0 || *resume {
@@ -405,12 +488,20 @@ func cmdAdminJoin(ctx context.Context, e *env, args []string) error {
 		if len(pos) != 1 {
 			return usage
 		}
-		ji, err := e.ops.AdminJoin(ctx, adminops.JoinRequest{Link: pos[0], Name: *name})
+		req := adminops.JoinRequest{Link: pos[0], Name: *name}
+		if *noSSH {
+			req.SSH = new(bool)
+		}
+		ji, err := e.ops.AdminJoin(ctx, req)
 		if err != nil {
 			return err
 		}
 		e.logf("network %q (ID %s): this device %q becomes an admin of it, with its own key;", ji.ClusterName, adminlink.Fingerprint(ji.ClusterID), ji.Name)
-		e.logf("it will manage people, devices and servers inside VLESS.")
+		if ji.SSH {
+			e.logf("it will manage people, devices and servers, and log in to the servers as root with its own SSH key.")
+		} else {
+			e.logf("it will manage people, devices and servers inside VLESS.")
+		}
 		e.logf("Show this request to the main device (scan the QR code or send the text):")
 		fmt.Fprintln(e.out, ji.Request)
 		if err := printQR(e.out, ji.Request); err != nil {
@@ -427,6 +518,9 @@ func cmdAdminJoin(ctx context.Context, e *env, args []string) error {
 	}
 	e.logf("this home %s now manages network %q (%s) with admin key %s", e.home.Dir, info.Name, info.ID, info.AdminKey)
 	e.logf("its files hold the access of every device of the network (0600, not encrypted): keep the disk encrypted")
+	if info.SSH {
+		e.logf("and its SSH key logs in to the servers as root")
+	}
 	fmt.Fprintln(e.out, info.AdminKey)
 	return nil
 }
@@ -464,5 +558,51 @@ func cmdAdminLeave(ctx context.Context, e *env, args []string) error {
 		return err
 	}
 	e.logf("this home no longer manages a network; its data was moved to %s", aside)
+	return nil
+}
+
+// cmdAdminTakeover makes a co-owner the main device (docs/ADMINS.md, 5.2).
+func cmdAdminTakeover(ctx context.Context, e *env, args []string) error {
+	fs := newFlags(e, "admin takeover")
+	yes := fs.Bool("yes", false, "do not ask for confirmation")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 0 {
+		return usageError("admin takeover [--yes]")
+	}
+	if err := e.ops.CheckTakeover(); err != nil {
+		return err
+	}
+	e.logf("If the main device just broke, nothing needs doing: this device manages the network as it is.")
+	e.logf("Becoming the main device is for adding and revoking admin devices, or when the main device may be")
+	e.logf("in the wrong hands. The network gets a new key; the apps of the family move to it by themselves;")
+	e.logf("the lost device and the other admin devices lose control and are added again. Act at once.")
+	if !*yes {
+		fmt.Fprint(e.log, "Type yes to become the main device: ")
+		line, _ := bufio.NewReader(e.in).ReadString('\n')
+		if strings.TrimSpace(line) != "yes" {
+			return errors.New("not done")
+		}
+	}
+	dir := filepath.Clean(e.home.Dir)
+	aside := dir + ".previous-" + time.Now().UTC().Format("20060102T150405Z")
+	res, err := e.ops.Takeover(ctx, aside)
+	if err != nil {
+		return err
+	}
+	var names []string
+	for _, s := range res.Servers {
+		names = append(names, s.Name)
+	}
+	e.logf("this device is now the main device of network %q, new id %s (was %s); servers moved: %s",
+		res.ClusterName, res.ClusterID, res.OldClusterID, strings.Join(names, ", "))
+	if res.OtherServers > 0 {
+		e.logf("not moved (still in the old network): %s; recover them with \"kvn admin recover --host ...\" in this home,", strings.Join(res.Others, ", "))
+		e.logf("or remove the ones lost for good with \"kvn server remove NAME\"")
+	}
+	e.logf("the previous admin data was moved to %s", aside)
+	fmt.Fprintln(e.out, res.ClusterID)
 	return nil
 }

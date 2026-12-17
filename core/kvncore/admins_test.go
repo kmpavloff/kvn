@@ -59,7 +59,7 @@ func TestCoreSecondAdmin(t *testing.T) {
 	if len(pair.Nodes) != 2 || !strings.HasPrefix(pair.Link, "kvn://a/") || time.Until(pair.ExpiresAt) > 11*time.Minute {
 		t.Fatalf("admin.pair: %+v", pair)
 	}
-	a.fails("admin.pair", map[string]any{"ssh": true}, "bad_request")
+	a.fails("admin.pair", map[string]any{"ttl_sec": 100000}, "bad_request")
 	var pairings struct {
 		Pairings []struct {
 			PairingID string `json:"pairing_id"`
@@ -189,6 +189,23 @@ func TestCoreSecondAdmin(t *testing.T) {
 		t.Fatalf("admin.list: %+v", admins)
 	}
 	a.fails("admin.grant", map[string]any{"request": ji.Request}, "pairing_used")
+	// A helper: nothing over SSH; and only a co-owner takes over.
+	b.fails("server.upgrade", map[string]any{"all": true}, "no_ssh_key")
+	b.fails("server.add", map[string]any{"host": "vps3.invalid", "password": "x"}, "no_ssh_key")
+	b.fails("cluster.takeover", nil, "no_ssh_key")
+	a.fails("cluster.takeover", nil, "not_admin")
+	// The overwrite note: the main app's change, then the helper's, of
+	// the same person.
+	a.must("client.set", map[string]any{"client": "alice", "max_devices": 3}, nil)
+	b.must("client.pause", map[string]any{"client": "alice"}, nil)
+	env, _ = a.call("client.list", nil)
+	if env.Error != nil || !strings.Contains(strings.Join(env.Log, "\n"), `client alice was changed by admin "Pixel 9" after your change`) {
+		t.Fatalf("client.list after an overwrite: %+v", env)
+	}
+	ow := a.rec.wait(5*time.Second, func(e event) bool { return e.Type == "record.overwritten" })
+	if !strings.Contains(ow.Raw, `"kind":"client"`) || !strings.Contains(ow.Raw, `"name":"alice"`) || !strings.Contains(ow.Raw, `"by_name":"Pixel 9"`) {
+		t.Fatalf("record.overwritten: %s", ow.Raw)
+	}
 	b.fails("admin.pair", nil, "not_root")
 	b.fails("admin.join", map[string]any{"link": pair.Link}, "already_initialized")
 
@@ -198,8 +215,43 @@ func TestCoreSecondAdmin(t *testing.T) {
 		t.Fatalf("pairings.json not sealed: %v", err)
 	}
 
+	// The revocation plan: bob (added by the helper) is a person the
+	// owner may keep with discard; keep needs discard.
+	var plan struct {
+		Key   string `json:"key"`
+		SSH   bool   `json:"ssh"`
+		Items []struct {
+			Ref    string `json:"ref"`
+			Group  string `json:"group"`
+			Name   string `json:"name"`
+			Keep   bool   `json:"keep"`
+			Choice bool   `json:"choice"`
+		} `json:"items"`
+	}
+	a.must("admin.revoke_plan", map[string]any{"key": g.Key, "discard": true}, &plan)
+	bob := ""
+	for _, it := range plan.Items {
+		if it.Group == "people" && it.Name == "bob" && !it.Keep && it.Choice {
+			bob = it.Ref
+		}
+	}
+	if plan.Key != g.Key || plan.SSH || bob == "" {
+		t.Fatalf("admin.revoke_plan: %+v", plan)
+	}
+	a.fails("admin.revoke", map[string]any{"key": g.Key, "keep": []string{bob}}, "bad_request")
+	b.fails("admin.revoke_plan", map[string]any{"key": g.Key}, "not_root")
+
 	// Revoked: the new app hears admin_key_refused, then leaves.
-	a.must("admin.revoke", map[string]any{"key": g.Key}, nil)
+	var rv struct {
+		Kept       []string `json:"kept"`
+		Dropped    []string `json:"dropped"`
+		SSH        bool     `json:"ssh"`
+		SSHPending []string `json:"ssh_pending"`
+	}
+	a.must("admin.revoke", map[string]any{"key": g.Key, "discard": true, "keep": []string{bob}}, &rv)
+	if len(rv.Kept) != 1 || rv.Kept[0] != bob || len(rv.Dropped) == 0 || rv.SSH || rv.SSHPending == nil {
+		t.Fatalf("admin.revoke: %+v", rv)
+	}
 	b.fails("client.list", nil, "admin_key_refused")
 	a.fails("admin.leave", nil, "bad_request")
 	var left struct {

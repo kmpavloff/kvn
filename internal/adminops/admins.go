@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"kvn/internal/admin"
 	"kvn/internal/adminlink"
 	"kvn/internal/agentapi"
 	"kvn/internal/model"
@@ -88,8 +89,9 @@ func (a *Admin) requireRoot(what string) (ed25519.PrivateKey, string, error) {
 type PairRequest struct {
 	// Name suggests the new device's name (it may change it).
 	Name string
-	// SSH offers server login (a co-owner, docs/ADMINS.md 4.2): not
-	// available yet.
+	// SSH offers server login: a co-owner (docs/ADMINS.md 4.2), who logs
+	// in to the servers with its own SSH key and can take over as the main
+	// device; without it, a helper (management inside VLESS only).
 	SSH bool
 	// TTL is the invite's lifetime (default DefaultPairTTL).
 	TTL time.Duration
@@ -106,8 +108,6 @@ type PairResult struct {
 	Nodes []string `json:"nodes"`
 }
 
-var errNoSSHYet = errorf(CodeBadRequest, "server login (SSH) for a second admin device is not available in this version; the device can manage the network inside VLESS")
-
 // AdminPair makes a one-time admin invite (needs the root key). It syncs
 // with the servers and puts into the link up to three nodes that answered
 // inside VLESS.
@@ -118,9 +118,6 @@ func (a *Admin) AdminPair(ctx context.Context, req PairRequest) (*PairResult, er
 	if req.TTL < time.Minute || req.TTL > MaxPairTTL {
 		return nil, errorf(CodeBadRequest, "the invite's lifetime must be between 1 minute and %s", MaxPairTTL)
 	}
-	if req.SSH {
-		return nil, errNoSSHYet
-	}
 	if req.Name != "" && !adminlink.ValidName(req.Name) {
 		return nil, errorf(CodeBadRequest, "name must be 1-%d bytes of text without control characters", adminlink.MaxNameLen)
 	}
@@ -129,6 +126,9 @@ func (a *Admin) AdminPair(ctx context.Context, req PairRequest) (*PairResult, er
 	priv, _, err := a.requireRoot("inviting an admin device")
 	if err != nil {
 		return nil, err
+	}
+	if req.SSH && !a.Home.HasClusterSSH() {
+		return nil, errNoSSHKey("offering server login")
 	}
 	c, err := a.open(ctx, true)
 	if err != nil {
@@ -328,7 +328,8 @@ type RequestInfo struct {
 	Platform    string `json:"platform"`
 	KeyID       string `json:"key_id"`
 	Fingerprint string `json:"fingerprint"`
-	// SSH: the device would get server login (not available yet: false).
+	// SSH: the device would get server login (a co-owner): its invite
+	// offered it and the request carries the device's SSH key.
 	SSH       bool   `json:"ssh"`
 	PairingID string `json:"pairing_id"`
 	// Valid: AdminGrant would accept it now; otherwise Error is the code
@@ -352,12 +353,12 @@ func (a *Admin) AdminInspectRequest(ctx context.Context, link string) (*RequestI
 	if err != nil {
 		return nil, err
 	}
-	req, _, _, err := a.checkRequest(clusterID, rep, link, time.Now())
+	req, list, i, err := a.checkRequest(clusterID, rep, link, time.Now())
 	if req == nil || err != nil && CodeOf(err) == "" {
 		return nil, err
 	}
 	out := &RequestInfo{Name: req.Name, Platform: req.Platform, KeyID: req.KeyID(), Fingerprint: req.Fingerprint(),
-		PairingID: req.PairingID, Valid: err == nil}
+		PairingID: req.PairingID, Valid: err == nil, SSH: i >= 0 && list[i].SSH && req.SSHKey != nil}
 	if err != nil {
 		out.Error, out.Message = CodeOf(err), err.Error()
 	}
@@ -370,22 +371,31 @@ type GrantResult struct {
 	Fingerprint string `json:"fingerprint"`
 	Name        string `json:"name"`
 	Platform    string `json:"platform"`
-	SSH         bool   `json:"ssh"`
-	// SSHServers: where the device's SSH key was authorized (none yet).
+	// SSH: the device got server login (a co-owner).
+	SSH bool `json:"ssh"`
+	// SSHServers: the servers this home logs in to, where the device's SSH
+	// key was authorized (OK) or not yet (Error: it is, at the next
+	// operation over SSH there of any admin with server login).
 	SSHServers []SSHServerResult `json:"ssh_servers"`
 }
 
-// SSHServerResult is what happened on one server to a device's SSH key.
+// SSHServerResult is what happened on one server to the admin SSH keys
+// in root's authorized_keys: OK, they follow the records now (Added and
+// Removed lines), or Error says why not (not reachable over SSH, ...).
 type SSHServerResult struct {
-	Server string `json:"server"`
-	OK     bool   `json:"ok"`
-	Error  string `json:"error,omitempty"`
+	Server  string `json:"server"`
+	OK      bool   `json:"ok"`
+	Error   string `json:"error,omitempty"`
+	Added   int    `json:"added"`
+	Removed int    `json:"removed"`
 }
 
 // AdminGrant grants the admin key of a request (needs the root key): after
 // checking it (checkRequest) and syncing, it signs the grant and the key's
-// admin_info record (name, platform), marks the invite used and delivers
-// both like any change. name, if set, replaces the device's own name.
+// admin_info record (name, platform and, for a co-owner, the device's SSH
+// key), marks the invite used and delivers both like any change. A
+// co-owner's SSH key is then authorized on every server this home logs in
+// to. name, if set, replaces the device's own name.
 func (a *Admin) AdminGrant(ctx context.Context, link, name string) (*GrantResult, error) {
 	if name != "" && !adminlink.ValidName(name) {
 		return nil, errorf(CodeBadRequest, "name must be 1-%d bytes of text without control characters", adminlink.MaxNameLen)
@@ -418,6 +428,22 @@ func (a *Admin) AdminGrant(ctx context.Context, link, name string) (*GrantResult
 	if name == "" {
 		name = req.Name
 	}
+	withSSH := list[i].SSH && req.SSHKey != nil
+	switch {
+	case list[i].SSH && req.SSHKey == nil:
+		c.logf("the device asked for no server login: it manages the network inside VLESS only")
+	case !list[i].SSH && req.SSHKey != nil:
+		c.logf("the device offered an SSH key, but its invite offered no server login: it manages the network inside VLESS only")
+	}
+	d := model.AdminDetails{Name: name, Platform: req.Platform, GrantedAt: time.Now().UTC()}
+	if withSSH {
+		if d.SSHKey, err = deviceSSHLine(req.SSHKey, req.KeyID()); err != nil {
+			return nil, errorf(CodePairingInvalid, "the SSH key of the request: %v", err)
+		}
+		if !a.Home.HasClusterSSH() {
+			return nil, errNoSSHKey("granting server login")
+		}
+	}
 	grant, err := c.rep.SignGrant(c.priv, req.AdminKey)
 	if err != nil {
 		return nil, err
@@ -425,40 +451,75 @@ func (a *Admin) AdminGrant(ctx context.Context, link, name string) (*GrantResult
 	if _, err := c.rep.Apply(grant); err != nil {
 		return nil, err
 	}
-	info, err := c.sign(model.KindAdminInfo, req.KeyID(), model.AdminDetails{Name: name, Platform: req.Platform, GrantedAt: time.Now().UTC()}, false)
+	info, err := c.sign(model.KindAdminInfo, req.KeyID(), d, false)
 	if err != nil {
 		return nil, err
+	}
+	recs := []state.Record{grant, info}
+	if withSSH {
+		// The new co-owner adds the root's line to the servers it
+		// installs.
+		r, err := c.rootSSHInfo()
+		if err != nil {
+			return nil, err
+		}
+		recs = append(recs, r...)
 	}
 	list[i].UsedBy = req.KeyID()
 	if err := a.savePairings(list); err != nil {
 		return nil, err
 	}
-	c.logf("granting admin access to %q (%s), key %s", name, req.Platform, req.Fingerprint())
-	if req.SSHKey != nil {
-		c.logf("the device offered an SSH key; server login for a second admin device is not available in this version: it manages the network inside VLESS")
+	role := "a helper (management inside VLESS)"
+	if withSSH {
+		role = "a co-owner (management and server login)"
 	}
-	if err := c.commit(ctx, grant, info); err != nil {
+	c.logf("granting admin access to %q (%s), key %s, as %s", name, req.Platform, req.Fingerprint(), role)
+	if err := c.commit(ctx, recs...); err != nil {
 		return nil, err
 	}
-	return &GrantResult{Key: req.KeyID(), Fingerprint: req.Fingerprint(), Name: name, Platform: req.Platform, SSHServers: []SSHServerResult{}}, nil
+	res := &GrantResult{Key: req.KeyID(), Fingerprint: req.Fingerprint(), Name: name, Platform: req.Platform, SSH: withSSH, SSHServers: []SSHServerResult{}}
+	if withSSH {
+		res.SSHServers = a.syncKeysOn(ctx, sshServers(c.servers), c.rep)
+	}
+	return res, nil
+}
+
+// sshServers are the servers of list this home logs in to.
+func sshServers(list []admin.Server) []admin.Server {
+	var out []admin.Server
+	for _, s := range list {
+		if s.Host != "" {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // adminInfos decodes the admin_info records the root key signed, by key
-// ID. A record of another author is ignored: state lets any admin sign
-// one, but only the root key describes admin keys (docs/ADMINS.md, 4.5).
+// ID: live ones, and the tombstones of revoked keys (their name and
+// platform, never an SSH key). A record of another author is ignored:
+// state lets any admin sign one, but only the root key describes admin
+// keys (docs/ADMINS.md, 4.5). A name that is not valid is dropped (the
+// root's own record may have none).
 func adminInfos(rep *state.Replica) map[string]*model.AdminDetails {
 	out := map[string]*model.AdminDetails{}
 	root := state.KeyID(rep.ClusterID())
-	for _, rec := range rep.List(model.KindAdminInfo) {
-		if rec.Author != root {
+	for _, rec := range rep.Records() {
+		if rec.Kind != model.KindAdminInfo || rec.Author != root {
 			continue
 		}
 		var d model.AdminDetails
-		if json.Unmarshal(rec.Payload, &d) != nil || !adminlink.ValidName(d.Name) {
+		if len(rec.Payload) > 0 && json.Unmarshal(rec.Payload, &d) != nil {
 			continue
+		}
+		if !adminlink.ValidName(d.Name) {
+			d.Name = ""
 		}
 		if !adminlink.ValidPlatform(d.Platform) {
 			d.Platform = ""
+		}
+		if rec.Deleted {
+			d.SSHKey = ""
 		}
 		out[rec.ID] = &d
 	}
@@ -475,7 +536,7 @@ func findAdmin(rep *state.Replica, ref string) (string, error) {
 	}
 	var id string
 	for k, d := range infos {
-		if d.Name == ref && known(k) {
+		if d.Name != "" && d.Name == ref && known(k) {
 			if id != "" {
 				return "", errorf(CodeAmbiguous, "admin name %q is ambiguous; use the key ID", ref)
 			}

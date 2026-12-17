@@ -201,11 +201,27 @@ func TestAdminPairJoinGrant(t *testing.T) {
 		t.Fatal(e)
 	}
 	out, _, _ = cli(homeB, "", "admin", "list")
-	if !strings.Contains(out, key+"  admin  active  MacBook  cli") || !strings.Contains(out, "<- this home") {
+	if !strings.Contains(out, key+"  co-owner  active  MacBook  cli") || !strings.Contains(out, "<- this home") {
 		t.Fatalf("admin list on the new home:\n%s", out)
 	}
 	if _, e, code := cli(homeB, "", "admin", "pair"); code == 0 || !strings.Contains(e, "root key") {
 		t.Fatalf("pair on the new home: %s", e)
+	}
+	// The plan of a revocation with discard: bob, added by the new device,
+	// would go unless kept.
+	if out, e, code := cli(homeA, "", "admin", "revoke", key, "--discard", "--plan"); code != 0 || !strings.Contains(out, "people") ||
+		!strings.Contains(out, "bob") || !strings.Contains(out, "drop (--keep)") {
+		t.Fatalf("revoke --plan (%d):\n%s\n%s", code, out, e)
+	}
+	if _, e, code := cli(homeA, "", "admin", "revoke", key, "--keep", "x"); code != 2 {
+		t.Fatalf("--keep without --discard: %d %s", code, e)
+	}
+	// Take over: not by the root; the co-owner is asked first.
+	if _, e, code := cli(homeA, "", "admin", "takeover", "--yes"); code == 0 || !strings.Contains(e, "root key already") {
+		t.Fatalf("takeover by the root: %s", e)
+	}
+	if _, e, code := cli(homeB, "no\n", "admin", "takeover"); code == 0 || !strings.Contains(e, "not done") || !strings.Contains(e, "Act at once") {
+		t.Fatalf("takeover not confirmed: %s", e)
 	}
 
 	// leave: the new home is set aside; the root's only with --force.

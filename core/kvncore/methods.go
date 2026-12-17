@@ -23,7 +23,10 @@ import (
 )
 
 // reporter adapts a call's reporter to adminops.
-type reporter struct{ r *callapi.Reporter }
+type reporter struct {
+	r    *callapi.Reporter
+	emit func(typ string, data any)
+}
 
 func (x reporter) Log(msg string)          { x.r.Log(msg) }
 func (x reporter) Step(ev provision.Event) { x.r.Progress("step", ev) }
@@ -36,26 +39,34 @@ func (x reporter) JoinProgress(state, node string) {
 	x.r.Progress("join", map[string]string{"state": state, "node": node})
 }
 
-func withReporter(ctx context.Context, r *callapi.Reporter) context.Context {
-	return adminops.WithReporter(ctx, reporter{r})
+// Overwritten reports a change of this app another admin's replaced
+// (adminops.OverwriteReporter) as the event record.overwritten.
+func (x reporter) Overwritten(o adminops.Overwrite) {
+	if x.emit != nil {
+		x.emit("record.overwritten", o)
+	}
+}
+
+func (c *Core) withReporter(ctx context.Context, r *callapi.Reporter) context.Context {
+	return adminops.WithReporter(ctx, reporter{r: r, emit: c.d.Emit})
 }
 
 // method builds a synchronous method from a request type and a function.
-func method[Req any](fn func(ctx context.Context, req *Req) (any, error)) callapi.Method {
+func method[Req any](c *Core, fn func(ctx context.Context, req *Req) (any, error)) callapi.Method {
 	return callapi.Method{Prepare: func(raw []byte) (*callapi.Prepared, error) {
 		req := new(Req)
 		if err := callapi.Decode(raw, req); err != nil {
 			return nil, err
 		}
 		return &callapi.Prepared{Run: func(ctx context.Context, r *callapi.Reporter) (any, error) {
-			return fn(withReporter(ctx, r), req)
+			return fn(c.withReporter(ctx, r), req)
 		}}, nil
 	}}
 }
 
 // longMethod builds an operation: validate checks the request and returns
 // its exclusivity key.
-func longMethod[Req any](opID func(*Req) string, validate func(*Req) (string, error), fn func(ctx context.Context, req *Req) (any, error)) callapi.Method {
+func longMethod[Req any](c *Core, opID func(*Req) string, validate func(*Req) (string, error), fn func(ctx context.Context, req *Req) (any, error)) callapi.Method {
 	return callapi.Method{Long: true, Prepare: func(raw []byte) (*callapi.Prepared, error) {
 		req := new(Req)
 		if err := callapi.Decode(raw, req); err != nil {
@@ -66,7 +77,7 @@ func longMethod[Req any](opID func(*Req) string, validate func(*Req) (string, er
 			return nil, err
 		}
 		return &callapi.Prepared{Key: key, OperationID: opID(req), Run: func(ctx context.Context, r *callapi.Reporter) (any, error) {
-			return fn(withReporter(ctx, r), req)
+			return fn(c.withReporter(ctx, r), req)
 		}}, nil
 	}}
 }
@@ -324,6 +335,18 @@ type usageReq struct {
 type adminRevokeReq struct {
 	Key     string `json:"key"`
 	Discard bool   `json:"discard,omitempty"`
+	// Keep: with discard, the records to keep ("kind/id" of
+	// admin.revoke_plan); absent: the plan's defaults.
+	Keep []string `json:"keep,omitempty"`
+}
+
+type adminRevokePlanReq struct {
+	Key     string `json:"key"`
+	Discard bool   `json:"discard,omitempty"`
+}
+
+type takeoverReq struct {
+	callapi.OpField
 }
 
 // Second admin devices (docs/ADMINS.md, 7).
@@ -355,7 +378,9 @@ type adminRenameReq struct {
 type adminJoinReq struct {
 	Link string `json:"link"`
 	Name string `json:"name,omitempty"`
-	SSH  bool   `json:"ssh,omitempty"`
+	// SSH: absent, as the invite offers; false: no server login (a
+	// helper); true: only if the invite offers it.
+	SSH *bool `json:"ssh,omitempty"`
 }
 
 type adminJoinWaitReq struct {
@@ -401,14 +426,14 @@ func (c *Core) register() {
 	}))
 
 	// cluster
-	d.Register("cluster.create", method(func(ctx context.Context, r *clusterCreateReq) (any, error) {
+	d.Register("cluster.create", method(c, func(ctx context.Context, r *clusterCreateReq) (any, error) {
 		if err := required("name", r.Name); err != nil {
 			return nil, err
 		}
 		return a.CreateCluster(ctx, strings.TrimSpace(r.Name))
 	}))
-	d.Register("cluster.state", method(func(ctx context.Context, _ *empty) (any, error) { return a.ClusterState(ctx) }))
-	d.Register("cluster.recover", longMethod(func(r *recoverReq) string { return r.OperationID },
+	d.Register("cluster.state", method(c, func(ctx context.Context, _ *empty) (any, error) { return a.ClusterState(ctx) }))
+	d.Register("cluster.recover", longMethod(c, func(r *recoverReq) string { return r.OperationID },
 		func(r *recoverReq) (string, error) {
 			// A home that cannot be read is no cluster to keep: recovery
 			// sets it aside (below) and starts a new one.
@@ -429,14 +454,27 @@ func (c *Core) register() {
 			return a.Recover(ctx, req)
 		}))
 
+	d.Register("cluster.takeover", longMethod(c, func(r *takeoverReq) string { return r.OperationID },
+		func(r *takeoverReq) (string, error) {
+			// The same key as cluster.recover: one at a time.
+			return "cluster.recover", a.CheckTakeover()
+		},
+		func(ctx context.Context, r *takeoverReq) (any, error) {
+			aside := a.Home.Dir + ".previous-" + time.Now().UTC().Format("20060102T150405Z")
+			return a.Takeover(ctx, aside)
+		}))
+
 	// server
-	d.Register("server.add", longMethod(func(r *serverAddReq) string { return r.OperationID },
+	d.Register("server.add", longMethod(c, func(r *serverAddReq) string { return r.OperationID },
 		func(r *serverAddReq) (string, error) {
 			if err := r.validate(); err != nil {
 				return "", err
 			}
 			if !a.Home.Initialized() {
 				return "", callapi.Errorf(adminops.CodeNotInitialized, "no cluster yet: create one first")
+			}
+			if !a.Home.HasClusterSSH() {
+				return "", callapi.Errorf(adminops.CodeNoSSHKey, "this app was added as an admin without server login: it cannot install servers")
 			}
 			return "server.add:" + adminops.ServerAddRequest{LoginRequest: adminops.LoginRequest{Host: r.Host, Port: r.Port}}.Key(), nil
 		},
@@ -448,21 +486,21 @@ func (c *Core) register() {
 			return a.ServerAdd(ctx, adminops.ServerAddRequest{LoginRequest: login, Name: r.Name, Address: r.Address,
 				VLESSPort: r.VLESSPort, SNI: r.SNI, Dest: r.Dest, SkipUpgrade: r.SkipUpgrade})
 		}))
-	d.Register("server.list", method(func(ctx context.Context, _ *empty) (any, error) {
+	d.Register("server.list", method(c, func(ctx context.Context, _ *empty) (any, error) {
 		l, err := a.ServerList(ctx)
 		return wrap("servers", l, err)
 	}))
-	d.Register("server.status", method(func(ctx context.Context, r *serverStatusReq) (any, error) {
+	d.Register("server.status", method(c, func(ctx context.Context, r *serverStatusReq) (any, error) {
 		l, err := a.ServerStatus(ctx, r.Name)
 		return wrap("servers", l, err)
 	}))
-	d.Register("server.remove", method(func(ctx context.Context, r *serverRemoveReq) (any, error) {
+	d.Register("server.remove", method(c, func(ctx context.Context, r *serverRemoveReq) (any, error) {
 		if err := required("name", r.Name); err != nil {
 			return nil, err
 		}
 		return a.ServerRemove(ctx, adminops.ServerRemoveRequest{Name: r.Name, Compromised: r.Compromised, KeepFiles: r.KeepFiles, Force: r.Force})
 	}))
-	d.Register("server.set", method(func(ctx context.Context, r *serverSetReq) (any, error) {
+	d.Register("server.set", method(c, func(ctx context.Context, r *serverSetReq) (any, error) {
 		if err := required("name", r.Name); err != nil {
 			return nil, err
 		}
@@ -471,7 +509,7 @@ func (c *Core) register() {
 		}
 		return a.ServerSet(ctx, r.Name, r.Status, r.Force)
 	}))
-	d.Register("server.upgrade", longMethod(func(r *serverUpgradeReq) string { return r.OperationID },
+	d.Register("server.upgrade", longMethod(c, func(r *serverUpgradeReq) string { return r.OperationID },
 		func(r *serverUpgradeReq) (string, error) {
 			if !r.All && len(r.Names) == 0 {
 				return "", badRequest("names or all is required")
@@ -482,6 +520,9 @@ func (c *Core) register() {
 			if !a.Home.Initialized() {
 				return "", callapi.Errorf(adminops.CodeNotInitialized, "no cluster yet: create one first")
 			}
+			if !a.Home.HasClusterSSH() {
+				return "", callapi.Errorf(adminops.CodeNoSSHKey, "this app was added as an admin without server login: it cannot upgrade servers")
+			}
 			// One upgrade at a time: it goes server by server.
 			return "server.upgrade", nil
 		},
@@ -490,7 +531,7 @@ func (c *Core) register() {
 		}))
 
 	// client
-	d.Register("client.add", method(func(ctx context.Context, r *clientAddReq) (any, error) {
+	d.Register("client.add", method(c, func(ctx context.Context, r *clientAddReq) (any, error) {
 		if err := required("name", r.Name); err != nil {
 			return nil, err
 		}
@@ -500,7 +541,7 @@ func (c *Core) register() {
 		}
 		return a.ClientAdd(ctx, r.Name, l)
 	}))
-	d.Register("client.set", method(func(ctx context.Context, r *clientSetReq) (any, error) {
+	d.Register("client.set", method(c, func(ctx context.Context, r *clientSetReq) (any, error) {
 		if err := required("client", r.Client); err != nil {
 			return nil, err
 		}
@@ -510,12 +551,12 @@ func (c *Core) register() {
 		}
 		return a.ClientSet(ctx, r.Client, l)
 	}))
-	d.Register("client.list", method(func(ctx context.Context, _ *empty) (any, error) {
+	d.Register("client.list", method(c, func(ctx context.Context, _ *empty) (any, error) {
 		l, err := a.ClientList(ctx)
 		return wrap("clients", l, err)
 	}))
 	for _, action := range []string{adminops.ActionPause, adminops.ActionResume, adminops.ActionRevoke} {
-		d.Register("client."+action, method(func(ctx context.Context, r *clientReq) (any, error) {
+		d.Register("client."+action, method(c, func(ctx context.Context, r *clientReq) (any, error) {
 			if err := required("client", r.Client); err != nil {
 				return nil, err
 			}
@@ -524,7 +565,7 @@ func (c *Core) register() {
 	}
 
 	// device
-	d.Register("device.add", method(func(ctx context.Context, r *deviceAddReq) (any, error) {
+	d.Register("device.add", method(c, func(ctx context.Context, r *deviceAddReq) (any, error) {
 		if err := required("client", r.Client); err != nil {
 			return nil, err
 		}
@@ -534,7 +575,7 @@ func (c *Core) register() {
 		return a.DeviceAdd(ctx, adminops.DeviceAddRequest{Client: r.Client, Name: r.Name, Type: r.Type, Invite: r.Invite,
 			InviteTTL: time.Duration(r.InviteTTLSec) * time.Second})
 	}))
-	d.Register("device.invite", method(func(ctx context.Context, r *deviceInviteReq) (any, error) {
+	d.Register("device.invite", method(c, func(ctx context.Context, r *deviceInviteReq) (any, error) {
 		if err := required("device", r.Device); err != nil {
 			return nil, err
 		}
@@ -543,11 +584,11 @@ func (c *Core) register() {
 		}
 		return a.DeviceInvite(ctx, adminops.DeviceInviteRequest{Device: r.Device, TTL: time.Duration(r.TTLSec) * time.Second, Reset: r.Reset})
 	}))
-	d.Register("device.list", method(func(ctx context.Context, r *deviceListReq) (any, error) {
+	d.Register("device.list", method(c, func(ctx context.Context, r *deviceListReq) (any, error) {
 		l, err := a.DeviceList(ctx, r.Client)
 		return wrap("devices", l, err)
 	}))
-	d.Register("device.links", method(func(ctx context.Context, r *deviceReq) (any, error) {
+	d.Register("device.links", method(c, func(ctx context.Context, r *deviceReq) (any, error) {
 		if err := required("device", r.Device); err != nil {
 			return nil, err
 		}
@@ -557,7 +598,7 @@ func (c *Core) register() {
 		}
 		return map[string]any{"device_id": id, "links": links}, nil
 	}))
-	d.Register("device.revoke", method(func(ctx context.Context, r *deviceReq) (any, error) {
+	d.Register("device.revoke", method(c, func(ctx context.Context, r *deviceReq) (any, error) {
 		if err := required("device", r.Device); err != nil {
 			return nil, err
 		}
@@ -569,7 +610,7 @@ func (c *Core) register() {
 	}))
 
 	// usage
-	d.Register("usage.list", method(func(ctx context.Context, r *usageReq) (any, error) {
+	d.Register("usage.list", method(c, func(ctx context.Context, r *usageReq) (any, error) {
 		if r.Period == "" {
 			r.Period = time.Now().UTC().Format("2006-01")
 		} else if _, err := time.Parse("2006-01", r.Period); err != nil {
@@ -583,17 +624,23 @@ func (c *Core) register() {
 	}))
 
 	// admin keys
-	d.Register("admin.list", method(func(ctx context.Context, _ *empty) (any, error) {
+	d.Register("admin.list", method(c, func(ctx context.Context, _ *empty) (any, error) {
 		l, err := a.AdminList(ctx)
 		return wrap("admins", l, err)
 	}))
-	d.Register("admin.revoke", method(func(ctx context.Context, r *adminRevokeReq) (any, error) {
+	d.Register("admin.revoke", method(c, func(ctx context.Context, r *adminRevokeReq) (any, error) {
 		if err := required("key", r.Key); err != nil {
 			return nil, err
 		}
-		return a.AdminRevoke(ctx, r.Key, r.Discard)
+		return a.AdminRevoke(ctx, r.Key, r.Discard, r.Keep)
 	}))
-	d.Register("admin.rename", method(func(ctx context.Context, r *adminRenameReq) (any, error) {
+	d.Register("admin.revoke_plan", method(c, func(ctx context.Context, r *adminRevokePlanReq) (any, error) {
+		if err := required("key", r.Key); err != nil {
+			return nil, err
+		}
+		return a.AdminRevokePlan(ctx, r.Key, r.Discard)
+	}))
+	d.Register("admin.rename", method(c, func(ctx context.Context, r *adminRenameReq) (any, error) {
 		if err := required("key", r.Key); err != nil {
 			return nil, err
 		}
@@ -601,17 +648,17 @@ func (c *Core) register() {
 	}))
 
 	// second admin devices: the main device (root key)
-	d.Register("admin.pair", method(func(ctx context.Context, r *adminPairReq) (any, error) {
+	d.Register("admin.pair", method(c, func(ctx context.Context, r *adminPairReq) (any, error) {
 		if r.TTLSec < 0 {
 			return nil, badRequest("ttl_sec must be positive")
 		}
 		return a.AdminPair(ctx, adminops.PairRequest{Name: r.Name, SSH: r.SSH, TTL: time.Duration(r.TTLSec) * time.Second})
 	}))
-	d.Register("admin.pairings", method(func(ctx context.Context, _ *empty) (any, error) {
+	d.Register("admin.pairings", method(c, func(ctx context.Context, _ *empty) (any, error) {
 		l, err := a.AdminPairings(ctx)
 		return wrap("pairings", l, err)
 	}))
-	d.Register("admin.pair_cancel", method(func(ctx context.Context, r *pairingReq) (any, error) {
+	d.Register("admin.pair_cancel", method(c, func(ctx context.Context, r *pairingReq) (any, error) {
 		if err := required("pairing_id", r.PairingID); err != nil {
 			return nil, err
 		}
@@ -620,13 +667,13 @@ func (c *Core) register() {
 		}
 		return map[string]any{"pairing_id": r.PairingID, "cancelled": true}, nil
 	}))
-	d.Register("admin.inspect_request", method(func(ctx context.Context, r *adminRequestReq) (any, error) {
+	d.Register("admin.inspect_request", method(c, func(ctx context.Context, r *adminRequestReq) (any, error) {
 		if err := required("request", r.Request); err != nil {
 			return nil, err
 		}
 		return a.AdminInspectRequest(ctx, r.Request)
 	}))
-	d.Register("admin.grant", method(func(ctx context.Context, r *adminGrantReq) (any, error) {
+	d.Register("admin.grant", method(c, func(ctx context.Context, r *adminGrantReq) (any, error) {
 		if err := required("request", r.Request); err != nil {
 			return nil, err
 		}
@@ -634,19 +681,19 @@ func (c *Core) register() {
 	}))
 
 	// second admin devices: the new device
-	d.Register("admin.inspect_link", method(func(ctx context.Context, r *linkReq) (any, error) {
+	d.Register("admin.inspect_link", method(c, func(ctx context.Context, r *linkReq) (any, error) {
 		if err := required("link", r.Link); err != nil {
 			return nil, err
 		}
 		return adminops.InspectAdminInvite(r.Link)
 	}))
-	d.Register("admin.join", method(func(ctx context.Context, r *adminJoinReq) (any, error) {
+	d.Register("admin.join", method(c, func(ctx context.Context, r *adminJoinReq) (any, error) {
 		if err := required("link", r.Link); err != nil {
 			return nil, err
 		}
 		return a.AdminJoin(ctx, adminops.JoinRequest{Link: r.Link, Name: strings.TrimSpace(r.Name), SSH: r.SSH})
 	}))
-	d.Register("admin.join_wait", longMethod(func(r *adminJoinWaitReq) string { return r.OperationID },
+	d.Register("admin.join_wait", longMethod(c, func(r *adminJoinWaitReq) string { return r.OperationID },
 		func(r *adminJoinWaitReq) (string, error) {
 			if a.Home.Initialized() {
 				return "", callapi.Errorf(adminops.CodeAlreadyInitialized, "this app already manages a network")
@@ -657,13 +704,13 @@ func (c *Core) register() {
 			return "admin.join_wait", nil
 		},
 		func(ctx context.Context, r *adminJoinWaitReq) (any, error) { return a.AdminJoinWait(ctx) }))
-	d.Register("admin.join_cancel", method(func(ctx context.Context, _ *empty) (any, error) {
+	d.Register("admin.join_cancel", method(c, func(ctx context.Context, _ *empty) (any, error) {
 		if err := a.AdminJoinCancel(ctx); err != nil {
 			return nil, err
 		}
 		return map[string]any{"cancelled": true}, nil
 	}))
-	d.Register("admin.leave", method(func(ctx context.Context, r *adminLeaveReq) (any, error) {
+	d.Register("admin.leave", method(c, func(ctx context.Context, r *adminLeaveReq) (any, error) {
 		aside := a.Home.Dir + ".previous-" + time.Now().UTC().Format("20060102T150405Z")
 		if err := a.AdminLeave(ctx, aside, r.Force); err != nil {
 			return nil, err
@@ -672,7 +719,7 @@ func (c *Core) register() {
 	}))
 
 	// xray for servers
-	d.Register("xray.prepare", longMethod(func(r *xrayPrepareReq) string { return r.OperationID },
+	d.Register("xray.prepare", longMethod(c, func(r *xrayPrepareReq) string { return r.OperationID },
 		func(r *xrayPrepareReq) (string, error) {
 			if len(r.Arch) == 0 {
 				r.Arch = []string{"amd64", "arm64"}
@@ -690,14 +737,14 @@ func (c *Core) register() {
 		}))
 
 	// profile (client side)
-	d.Register("profile.inspect", method(func(ctx context.Context, r *linkReq) (any, error) { return inspectInvite(r.Link) }))
-	d.Register("profile.accept", method(func(ctx context.Context, r *linkReq) (any, error) {
+	d.Register("profile.inspect", method(c, func(ctx context.Context, r *linkReq) (any, error) { return inspectInvite(r.Link) }))
+	d.Register("profile.accept", method(c, func(ctx context.Context, r *linkReq) (any, error) {
 		if _, err := profile.ParseInviteLink(strings.TrimSpace(r.Link)); err != nil {
 			return nil, callapi.Errorf(CodeInviteInvalid, "not a valid kvn invite link: %v", err)
 		}
 		return c.profileResult(c.client.AcceptInvite(strings.TrimSpace(r.Link)))
 	}))
-	d.Register("profile.refresh", method(func(ctx context.Context, r *refreshReq) (any, error) {
+	d.Register("profile.refresh", method(c, func(ctx context.Context, r *refreshReq) (any, error) {
 		if e := c.vpn.RunningWith(vpnhost.SourceEnrolled); e != nil {
 			return c.profileResult(c.client.RefreshThrough(e))
 		}
@@ -706,7 +753,7 @@ func (c *Core) register() {
 		}
 		return c.profileResult(c.client.Refresh())
 	}))
-	d.Register("profile.state", method(func(ctx context.Context, _ *empty) (any, error) {
+	d.Register("profile.state", method(c, func(ctx context.Context, _ *empty) (any, error) {
 		s, err := c.client.State()
 		if err != nil {
 			return nil, err
@@ -715,7 +762,7 @@ func (c *Core) register() {
 	}))
 
 	// vpn (vpn.start, vpn.stop, vpn.state are registered by vpnhost)
-	d.Register("vpn.config", method(func(ctx context.Context, _ *empty) (any, error) {
+	d.Register("vpn.config", method(c, func(ctx context.Context, _ *empty) (any, error) {
 		p, err := c.client.EngineProfile()
 		if err != nil {
 			return nil, err

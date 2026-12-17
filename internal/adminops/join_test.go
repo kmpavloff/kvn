@@ -40,7 +40,9 @@ func newJoiner(t *testing.T, c *vlessCluster, mw middleware) *joiner {
 	j.ctx = WithReporter(context.Background(), j.log)
 	addrs := map[string]string{}
 	for name, ag := range c.agents {
-		var h http.Handler = ag.AdminVLESSHandler()
+		var h http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			c.agent(name).AdminVLESSHandler().ServeHTTP(w, r)
+		})
 		if mw != nil {
 			h = mw(name, h)
 		}
@@ -352,7 +354,7 @@ func TestAdminJoin(t *testing.T) {
 	// admin_key_refused, not "unreachable".
 	// What it signed is re-signed by the root key, but not its admin_info:
 	// the root key never vouches for what another key said about keys.
-	rv, err := c.a.AdminRevoke(ctx, ji.KeyID, false)
+	rv, err := c.a.AdminRevoke(ctx, ji.KeyID, false, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,9 +362,11 @@ func TestAdminJoin(t *testing.T) {
 	if len(rv.Records) != 2 {
 		t.Fatalf("revoke: %+v", rv)
 	}
+	// The key's own admin_info is gone; the root signed its tombstone
+	// (the name stays for the list, no SSH key).
 	for _, name := range []string{"vps1", "vps2", "vps3"} {
-		if r, ok := c.agents[name].Replica().Get(model.KindAdminInfo, ji.KeyID); ok {
-			t.Fatalf("%s holds admin_info of the revoked key by %s: %s", name, r.Author, r.Payload)
+		if r, ok := c.agents[name].Replica().Get(model.KindAdminInfo, ji.KeyID); !ok || !r.Deleted || r.Author != state.KeyID(mustClusterID(t, c)) || strings.Contains(string(r.Payload), "ssh") {
+			t.Fatalf("%s holds admin_info of the revoked key: %+v %s", name, r, r.Payload)
 		}
 	}
 	if l, _ := c.a.ClientList(ctx); len(l) != 2 {
@@ -533,7 +537,7 @@ func TestAdminGrantRefuses(t *testing.T) {
 	}
 
 	// Bad invites.
-	for name, x := range map[string]PairRequest{"ttl": {TTL: 25 * time.Hour}, "short ttl": {TTL: time.Second}, "ssh": {SSH: true}, "name": {Name: " x"}} {
+	for name, x := range map[string]PairRequest{"ttl": {TTL: 25 * time.Hour}, "short ttl": {TTL: time.Second}, "name": {Name: " x"}} {
 		if _, err := c.a.AdminPair(ctx, x); CodeOf(err) != CodeBadRequest {
 			t.Errorf("pair with bad %s: %v", name, err)
 		}
@@ -673,7 +677,7 @@ func TestAdminJoinEnds(t *testing.T) {
 		inv.ExpiresAt = time.Now().Add(time.Second).Truncate(time.Second).Add(time.Second)
 		js.Link, _ = inv.Encode()
 		j.a.Home.CancelJoin()
-		if _, err := j.a.Home.StartJoin(&js); err != nil {
+		if _, err := j.a.Home.StartJoin(&js, false); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -724,7 +728,8 @@ func TestAdminJoinEnds(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "inside VLESS") {
 		t.Fatalf("join without a tunnel: %v", err)
 	}
-	_, err = j.a.AdminJoin(j.ctx, JoinRequest{Link: p.Link, Name: "x", SSH: true})
+	yes := true
+	_, err = j.a.AdminJoin(j.ctx, JoinRequest{Link: p.Link, Name: "x", SSH: &yes}) // the invite offers no server login
 	codeIs(t, err, CodeBadRequest)
 	nb := newJoiner(t, c, nil)
 	_, err = nb.a.AdminJoin(nb.ctx, JoinRequest{Link: p.Link})

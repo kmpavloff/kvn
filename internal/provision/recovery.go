@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"kvn/internal/agentapi"
@@ -48,39 +47,6 @@ func Reroot(ctx context.Context, c runner, req agentapi.RerootRequest) (*agentap
 		return nil, fmt.Errorf("parse kvn-agent reroot output: %w", err)
 	}
 	return &res, nil
-}
-
-// RemoveOtherClusterKeys deletes every kvn cluster SSH key (comment
-// "kvn-cluster-...") from root's authorized_keys except keep, the current
-// authorized_keys line. A node belongs to one kvn cluster, so these are
-// keys of earlier admin homes, e.g. the lost one. It returns how many
-// lines were removed. Other keys are left alone.
-func RemoveOtherClusterKeys(ctx context.Context, c runner, keep []byte) (int, error) {
-	return removeOtherClusterKeys(ctx, c, "/root/.ssh/authorized_keys", keep)
-}
-
-func removeOtherClusterKeys(ctx context.Context, c runner, path string, keep []byte) (int, error) {
-	line := strings.TrimSpace(string(keep))
-	if _, err := authorizeKeyCmd(keep); err != nil {
-		return 0, err
-	}
-	if !strings.Contains(line, " kvn-cluster-") {
-		return 0, errors.New("the current cluster key line has no kvn-cluster comment")
-	}
-	cmd := `set -e; f=` + sshx.Quote(path) + `; test -f "$f" || { echo 0; exit 0; }
-grep -qxF ` + sshx.Quote(line) + ` "$f" || { echo "current cluster key is not authorized" >&2; exit 1; }
-tmp=$(mktemp "$f.XXXXXX")
-trap 'rm -f "$tmp"' EXIT
-keep=` + sshx.Quote(line) + `
-n=$(awk -v keep="$keep" '$0 != keep && $NF ~ /^kvn-cluster-/' "$f" | wc -l)
-awk -v keep="$keep" '$0 == keep || $NF !~ /^kvn-cluster-/' "$f" > "$tmp"
-chmod 600 "$tmp"; mv -f "$tmp" "$f"
-echo $n`
-	out, err := c.Run(ctx, cmd, nil)
-	if err != nil {
-		return 0, err
-	}
-	return strconv.Atoi(strings.TrimSpace(out))
 }
 
 // UnauthorizeKey removes one line (the cluster key Login installed) from

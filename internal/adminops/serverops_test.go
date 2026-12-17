@@ -6,11 +6,14 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -38,17 +41,32 @@ type opsCluster struct {
 	addrs  map[string]string
 	mu     sync.Mutex
 	down   map[string]bool
-	ran    map[string][]string // commands run on each server
+	ran    map[string][]string // commands run on each server (not those on authorized_keys)
 	health map[string]func(*agentapi.Health)
 	log    *logReporter
 	ctx    context.Context
+	// sshDir is each server's /root/.ssh, its authorized_keys starting
+	// with the home's cluster key; the commands on it run for real there.
+	sshDir map[string]string
+	// stores and opts make a server's agent again (a root recovery).
+	stores  map[string]*store.Store
+	opts    map[string]agent.Options
+	hostKey string
+}
+
+// agent returns name's current agent.
+func (c *opsCluster) agent(name string) *agent.Agent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.agents[name]
 }
 
 func newOpsCluster(t *testing.T, names ...string) *opsCluster {
 	t.Helper()
 	h := &admin.Home{Dir: t.TempDir()}
 	c := &opsCluster{t: t, h: h, a: New(h), agents: map[string]*agent.Agent{}, addrs: map[string]string{},
-		down: map[string]bool{}, ran: map[string][]string{}, health: map[string]func(*agentapi.Health){}, log: &logReporter{}}
+		down: map[string]bool{}, ran: map[string][]string{}, health: map[string]func(*agentapi.Health){}, log: &logReporter{},
+		sshDir: map[string]string{}, stores: map[string]*store.Store{}, opts: map[string]agent.Options{}}
 	c.ctx = WithReporter(context.Background(), c.log)
 	if _, err := c.a.CreateCluster(c.ctx, "it"); err != nil {
 		t.Fatal(err)
@@ -57,6 +75,8 @@ func newOpsCluster(t *testing.T, names ...string) *opsCluster {
 	priv, _ := h.AdminKey()
 	rep, _ := h.Replica()
 	hostKey := testHostKey(t)
+	c.hostKey = hostKey
+	_, clusterLine, _ := h.ClusterSSH()
 	for i, name := range names {
 		dir := t.TempDir()
 		st, err := store.Open(filepath.Join(dir, "kvn.db"))
@@ -68,10 +88,17 @@ func newOpsCluster(t *testing.T, names ...string) *opsCluster {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ag, err := agent.New(agent.Options{Store: st, XrayAPI: nopXray{}, RestartXray: func(context.Context) error { return nil },
+		opts := agent.Options{Store: st, XrayAPI: nopXray{}, RestartXray: func(context.Context) error { return nil },
 			XrayConfigPath: filepath.Join(dir, "xray.json"), XrayConfigGID: -1, AgentVersion: "v-" + name,
-			Log: slog.New(slog.NewTextHandler(io.Discard, nil))})
+			Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+		ag, err := agent.New(opts)
 		if err != nil {
+			t.Fatal(err)
+		}
+		c.stores[name], c.opts[name] = st, opts
+		c.sshDir[name] = filepath.Join(dir, "ssh")
+		os.MkdirAll(c.sshDir[name], 0o700)
+		if err := os.WriteFile(filepath.Join(c.sshDir[name], "authorized_keys"), append(clusterLine, '\n'), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		pub, _ := id.Public()
@@ -81,8 +108,9 @@ func newOpsCluster(t *testing.T, names ...string) *opsCluster {
 			t.Fatal(err)
 		}
 		mux := http.NewServeMux()
-		mux.Handle("/", ag.Handler())
+		mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { c.agent(name).Handler().ServeHTTP(w, r) }))
 		mux.HandleFunc("GET /v1/health", func(w http.ResponseWriter, r *http.Request) {
+			ag := c.agent(name)
 			resp := &agentapi.Health{Time: time.Now().UTC(), XrayRunning: true}
 			info, _ := ag.Info()
 			resp.Info = info
@@ -121,14 +149,74 @@ func newOpsCluster(t *testing.T, names ...string) *opsCluster {
 		return &Session{Server: srv, API: agentapi.NewClient("", func(ctx context.Context, network, _ string) (net.Conn, error) {
 			var d net.Dialer
 			return d.DialContext(ctx, network, addr)
-		}), Run: func(ctx context.Context, cmd string) error {
-			c.mu.Lock()
-			c.ran[srv.Name] = append(c.ran[srv.Name], cmd)
-			c.mu.Unlock()
-			return nil
-		}}, nil
+		}), Run: c.shell(srv.Name)}, nil
 	}
 	return c
+}
+
+// shell runs a command on server name as root does over SSH: one on
+// root's authorized_keys runs for real on the server's copy (sshDir), any
+// other is only recorded.
+func (c *opsCluster) shell(name string) func(ctx context.Context, cmd string) (string, error) {
+	return func(ctx context.Context, cmd string) (string, error) {
+		if !strings.Contains(cmd, "/root/.ssh/authorized_keys") {
+			c.mu.Lock()
+			c.ran[name] = append(c.ran[name], cmd)
+			c.mu.Unlock()
+			return "", nil
+		}
+		return c.keysShell(name, cmd, nil)
+	}
+}
+
+// keysShell runs a command on root's authorized_keys of server name, with
+// the path moved to its sshDir. Anything else in it is refused.
+func (c *opsCluster) keysShell(name, cmd string, stdin io.Reader) (string, error) {
+	c.mu.Lock()
+	dir := c.sshDir[name]
+	c.mu.Unlock()
+	local := strings.ReplaceAll(cmd, "/root/.ssh", dir)
+	for _, bad := range []string{"/root", "systemctl", "rm -rf", "/etc/", "/usr/", "kvn-agent"} {
+		if strings.Contains(local, bad) {
+			return "", fmt.Errorf("test shell: refusing %q", bad)
+		}
+	}
+	out, err := localShell(context.Background(), local, stdin)
+	return out, err
+}
+
+// authorizedKeys returns the lines of server name's authorized_keys.
+func (c *opsCluster) authorizedKeys(name string) []string {
+	c.t.Helper()
+	c.mu.Lock()
+	dir := c.sshDir[name]
+	c.mu.Unlock()
+	b, err := os.ReadFile(filepath.Join(dir, "authorized_keys"))
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return strings.Split(strings.TrimSuffix(string(b), "\n"), "\n")
+}
+
+// keyAuthorized reports whether the key of line (an authorized_keys line)
+// is authorized for root on server name.
+func (c *opsCluster) keyAuthorized(name string, key ssh.PublicKey) bool {
+	for _, l := range c.authorizedKeys(name) {
+		if pub, _, _, _, err := ssh.ParseAuthorizedKey([]byte(l)); err == nil && string(pub.Marshal()) == string(key.Marshal()) {
+			return true
+		}
+	}
+	return false
+}
+
+func localShell(ctx context.Context, cmd string, stdin io.Reader) (string, error) {
+	x := exec.CommandContext(ctx, "sh", "-c", cmd)
+	var out, errb strings.Builder
+	x.Stdout, x.Stderr, x.Stdin = &out, &errb, stdin
+	if err := x.Run(); err != nil {
+		return out.String(), fmt.Errorf("%v: %s", err, strings.TrimSpace(errb.String()))
+	}
+	return out.String(), nil
 }
 
 func testHostKey(t *testing.T) string {

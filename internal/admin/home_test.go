@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"golang.org/x/crypto/ssh"
+
 	"kvn/internal/secret"
 	"kvn/internal/state"
 )
@@ -331,7 +333,7 @@ func TestHomeJoin(t *testing.T) {
 		"plain":  {Dir: filepath.Join(t.TempDir(), "kvn")},
 		"sealed": {Dir: filepath.Join(t.TempDir(), "kvn"), Secrets: sealed, Data: sealed},
 	} {
-		priv, err := h.StartJoin(map[string]string{"link": "x"})
+		priv, err := h.StartJoin(map[string]string{"link": "x"}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -380,8 +382,71 @@ func TestHomeJoin(t *testing.T) {
 				t.Fatalf("%s: %s left behind", name, f)
 			}
 		}
-		if _, err := h.StartJoin(nil); !errors.Is(err, ErrAlreadyInitialized) {
+		if _, err := h.StartJoin(nil, false); !errors.Is(err, ErrAlreadyInitialized) {
 			t.Fatalf("%s: join into a home: %v", name, err)
+		}
+	}
+}
+
+// A join with the device's own SSH key (a co-owner): the key is pending
+// with the join (commented with the admin key ID), cancelled with it, and
+// becomes the home's SSH key. Sealed and plain.
+func TestHomeJoinSSH(t *testing.T) {
+	key := make([]byte, secret.KeySize)
+	rand.Read(key)
+	sealed, _ := secret.NewSealed(key)
+	for name, h := range map[string]*Home{
+		"plain":  {Dir: filepath.Join(t.TempDir(), "kvn")},
+		"sealed": {Dir: filepath.Join(t.TempDir(), "kvn"), Secrets: sealed, Data: sealed},
+	} {
+		priv, err := h.StartJoin(map[string]string{"link": "x"}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := string(state.KeyIDOf(priv.Public().(ed25519.PublicKey)))
+		line, err := h.JoinSSH()
+		if err != nil || !strings.HasSuffix(strings.TrimSpace(string(line)), " kvn-admin-"+id) {
+			t.Fatalf("%s: join SSH key %q %v", name, line, err)
+		}
+		if err := h.Check(); err != nil {
+			t.Fatalf("%s: check: %v", name, err)
+		}
+		if name == "sealed" {
+			raw, _ := os.ReadFile(filepath.Join(h.Dir, fileJoinSSH))
+			if strings.Contains(string(raw), "PRIVATE KEY") {
+				t.Fatalf("%s: the SSH key is not sealed", name)
+			}
+		}
+		// Cancelled: both gone.
+		if err := h.CancelJoin(); err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range []string{fileJoinSSH, fileJoinSSHPub} {
+			if _, err := os.Stat(filepath.Join(h.Dir, f)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s: %s left after cancel", name, f)
+			}
+		}
+		priv, _ = h.StartJoin(map[string]string{"link": "x"}, true)
+		line, _ = h.JoinSSH()
+		rootPub, rootPriv, _ := ed25519.GenerateKey(rand.Reader)
+		rep := state.NewReplica(rootPub)
+		g, _ := rep.SignGrant(rootPriv, priv.Public().(ed25519.PublicKey))
+		rep.Apply(g)
+		if err := h.CompleteJoin(Config{ClusterName: "fam", ClusterID: string(state.KeyIDOf(rootPub)), RootKey: rootPub}, rep); err != nil {
+			t.Fatal(err)
+		}
+		signer, authorized, err := h.ClusterSSH()
+		if err != nil || string(authorized) != string(line) || !h.HasClusterSSH() {
+			t.Fatalf("%s: home SSH key %q %v", name, authorized, err)
+		}
+		pub, _, _, _, _ := ssh.ParseAuthorizedKey(line)
+		if string(signer.PublicKey().Marshal()) != string(pub.Marshal()) {
+			t.Fatalf("%s: the SSH key does not match its line", name)
+		}
+		for _, f := range []string{fileJoinSSH, fileJoinSSHPub} {
+			if _, err := os.Stat(filepath.Join(h.Dir, f)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s: %s left behind", name, f)
+			}
 		}
 	}
 }

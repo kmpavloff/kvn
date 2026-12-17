@@ -47,6 +47,11 @@ const (
 	// and the home is made (docs/ADMINS.md, 3.5).
 	fileJoin    = "join.json"
 	fileJoinKey = "join.key"
+	// fileJoinSSH and fileJoinSSHPub are the pending join's own SSH key
+	// (a co-owner, docs/ADMINS.md 4.3); they become cluster_ssh and
+	// cluster_ssh.pub with the home.
+	fileJoinSSH    = "join_ssh"
+	fileJoinSSHPub = "join_ssh.pub"
 )
 
 // ErrNotInitialized means "kvn init" has not been run for this home.
@@ -112,7 +117,7 @@ func DefaultDir() (string, error) {
 type Home struct {
 	Dir string
 	// Secrets stores the private keys (admin key, cluster SSH key,
-	// recovery key, pending join key); nil means plain 0600 files.
+	// recovery key, pending join keys); nil means plain 0600 files.
 	Secrets secret.Store
 	// Data stores the data files (DataFiles: configuration, servers,
 	// records, recovery state, admin invites, pending join); nil means
@@ -224,7 +229,7 @@ func (h *Home) writeJSON(name string, v any) error {
 // returns the first error: ErrCorrupt for a damaged file. A missing file
 // is no error.
 func (h *Home) Check() error {
-	for _, name := range []string{fileAdminKey, fileClusterSSH, fileRecoveryKey, fileJoinKey} {
+	for _, name := range []string{fileAdminKey, fileClusterSSH, fileRecoveryKey, fileJoinKey, fileJoinSSH} {
 		if _, err := h.readSecret(name); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -560,10 +565,11 @@ func (h *Home) JoinPending() bool {
 func (h *Home) JoinState(v any) error { return h.readJSON(fileJoin, v) }
 
 // StartJoin begins a join as a second admin: a new admin key (join.key)
-// and the join's state (join.json, v). The home must not be initialized;
-// it counts as initialized only after CompleteJoin, so an interrupted
-// join never leaves an admin without data.
-func (h *Home) StartJoin(v any) (ed25519.PrivateKey, error) {
+// and the join's state (join.json, v); with withSSH also the device's own
+// SSH key (join_ssh, commented "kvn-admin-<admin key ID>"). The home must
+// not be initialized; it counts as initialized only after CompleteJoin, so
+// an interrupted join never leaves an admin without data.
+func (h *Home) StartJoin(v any, withSSH bool) (ed25519.PrivateKey, error) {
 	if h.Initialized() {
 		return nil, fmt.Errorf("admin: %s %w", h.Dir, ErrAlreadyInitialized)
 	}
@@ -573,18 +579,53 @@ func (h *Home) StartJoin(v any) (ed25519.PrivateKey, error) {
 	if err := os.Chmod(h.Dir, 0o700); err != nil {
 		return nil, err
 	}
-	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
+	}
+	for _, name := range []string{fileJoinSSH, fileJoinSSHPub} {
+		if err := os.Remove(h.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	if withSSH {
+		privPEM, authorized, err := sshx.GenerateKey(AdminSSHComment(string(state.KeyIDOf(pub))))
+		if err != nil {
+			return nil, err
+		}
+		if err := h.writeFile(fileJoinSSHPub, append(authorized, '\n')); err != nil {
+			return nil, err
+		}
+		if err := h.writeSecret(fileJoinSSH, privPEM); err != nil {
+			return nil, err
+		}
 	}
 	if err := h.writeSecret(fileJoinKey, priv.Seed()); err != nil {
 		return nil, err
 	}
 	if err := h.writeJSON(fileJoin, v); err != nil {
-		os.Remove(h.path(fileJoinKey))
+		h.CancelJoin()
 		return nil, err
 	}
 	return priv, nil
+}
+
+// AdminSSHComment is the comment of the own SSH key of the admin key id
+// (a second admin device) in root's authorized_keys on the servers.
+func AdminSSHComment(id string) string { return "kvn-admin-" + id }
+
+// ClusterSSHComment is the comment of the cluster SSH key of the home with
+// root key id.
+func ClusterSSHComment(id string) string { return "kvn-cluster-" + id }
+
+// JoinSSH returns the authorized_keys line of the pending join's own SSH
+// key, or nil if it has none.
+func (h *Home) JoinSSH() ([]byte, error) {
+	line, err := os.ReadFile(h.path(fileJoinSSHPub))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return line, err
 }
 
 // JoinKey returns the admin key of a pending join.
@@ -599,9 +640,9 @@ func (h *Home) JoinKey() (ed25519.PrivateKey, error) {
 	return ed25519.NewKeyFromSeed(seed), nil
 }
 
-// CancelJoin forgets a pending join and its key.
+// CancelJoin forgets a pending join and its keys.
 func (h *Home) CancelJoin() error {
-	for _, name := range []string{fileJoin, fileJoinKey} {
+	for _, name := range []string{fileJoin, fileJoinKey, fileJoinSSH, fileJoinSSHPub} {
 		if err := os.Remove(h.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -610,9 +651,10 @@ func (h *Home) CancelJoin() error {
 }
 
 // CompleteJoin makes the home of a granted admin key: the configuration
-// (with the root key), an empty server list, the records, and then the
-// pending join key becomes the admin key (last: it marks a complete
-// home). The pending join is forgotten.
+// (with the root key), an empty server list, the records, the pending
+// join's SSH key (if any) as the home's SSH key, and then the pending join
+// key becomes the admin key (last: it marks a complete home). The pending
+// join is forgotten.
 func (h *Home) CompleteJoin(cfg Config, rep *state.Replica) error {
 	if h.Initialized() {
 		return fmt.Errorf("admin: %s %w", h.Dir, ErrAlreadyInitialized)
@@ -633,6 +675,20 @@ func (h *Home) CompleteJoin(cfg Config, rep *state.Replica) error {
 	}
 	if err := h.SaveReplica(rep); err != nil {
 		return err
+	}
+	if line, err := h.JoinSSH(); err != nil {
+		return err
+	} else if line != nil {
+		pemBytes, err := h.readSecret(fileJoinSSH)
+		if err != nil {
+			return err
+		}
+		if err := h.writeFile(fileClusterPub, line); err != nil {
+			return err
+		}
+		if err := h.writeSecret(fileClusterSSH, pemBytes); err != nil {
+			return err
+		}
 	}
 	if h.Secrets == nil {
 		if err := os.Rename(h.path(fileJoinKey), h.path(fileAdminKey)); err != nil {

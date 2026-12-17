@@ -163,7 +163,7 @@ func TestAdminCommandsOffline(t *testing.T) {
 		t.Fatalf("second revoke: %s", e)
 	}
 	out, _, _ = kvn(t, home, "", "admin", "list")
-	if !strings.Contains(out, id2+"  admin  revoked") {
+	if !strings.Contains(out, id2+"  helper  revoked") {
 		t.Fatalf("admin list after revoke:\n%s", out)
 	}
 	if _, e, code := kvn(t, home, "", "admin", "recover", "--host", "127.0.0.1"); code == 0 || !strings.Contains(e, "already initialized") {

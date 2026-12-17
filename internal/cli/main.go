@@ -93,17 +93,24 @@ commands:
                                            in this (empty) home, through root access to them; they
                                            become a new cluster, devices keep working; run again in
                                            the same home with --host for a server reached later
-  admin list                               list admin keys with their device names
-  admin revoke KEY [--discard]             revoke an admin key (needs the root key), re-signing what
-                                           it signed (--discard: drop it); the key cannot be granted again
-  admin pair [--name N] [--ttl 1h] [--qr]  root key: a one-time admin invite (kvn://a/) for a second
-                                           device; --list: the open ones, --cancel ID: cancel one
+  admin list                               list admin keys with their device names and roles
+  admin revoke KEY [--discard [--keep REF ...]] [--plan]
+                                           revoke an admin key (needs the root key), re-signing what
+                                           it signed (--discard: drop it, but keep the servers it changed,
+                                           or exactly the REFs given, "none" for nothing; --plan: show what
+                                           would happen); its server login is removed; it cannot be granted again
+  admin pair [--name N] [--no-ssh] [--ttl 1h] [--qr]
+                                           root key: a one-time admin invite (kvn://a/) for a second
+                                           device: a co-owner with server login, or with --no-ssh a
+                                           helper; --list: the open ones, --cancel ID: cancel one
   admin grant REQUEST [--name N] [--yes]   root key: check the new device's request (kvn://r/), show its
                                            fingerprint, confirm and grant it admin access
-  admin join LINK [--name N]               new device: answer an admin invite with a request (text and
-                                           QR code) and wait for the grant; --resume: wait again,
-                                           --cancel: forget the pending join
+  admin join LINK [--name N] [--no-ssh]    new device: answer an admin invite with a request (text and
+                                           QR code) and wait for the grant; --no-ssh: without server
+                                           login; --resume: wait again, --cancel: forget the pending join
   admin rename KEY NAME                    root key: name an admin key's device
+  admin takeover [--yes]                   co-owner whose main device is lost: become the main device
+                                           (moves the servers to a new root key over SSH, no passwords)
   admin leave [--force]                    forget the admin role on this device (the home is set aside);
                                            --force for the root key
   version`
@@ -243,6 +250,8 @@ func dispatch(ctx context.Context, e *env, args []string) error {
 			return cmdAdminRename(ctx, e, rest[1:])
 		case "leave":
 			return cmdAdminLeave(ctx, e, rest[1:])
+		case "takeover":
+			return cmdAdminTakeover(ctx, e, rest[1:])
 		}
 	}
 	return usageError("unknown command: " + strings.Join(args, " ") + "\n" + usageText)

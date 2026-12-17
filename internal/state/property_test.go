@@ -117,23 +117,42 @@ func (h *history) step() {
 		key := fmt.Sprintf("%s%d", kind[:1], h.rng.IntN(4))
 		h.sign(h.privs[by], kind, key, fmt.Appendf(nil, "v%d", len(h.all)), h.rng.IntN(4) == 0)
 		h.logf("%s writes %s/%s", by, kind, key)
-	case 5: // the root revokes an admin, re-signing or discarding its records
+	case 5: // the root revokes an admin, re-signing all, none or some of its records
 		admins := h.admins()
 		if len(admins) == 0 {
 			return
 		}
 		target := pick(h.rng, admins)
-		discard := h.rng.IntN(3) == 0
-		plan, err := h.m.PlanRevoke(h.rootPriv, target, discard)
+		mode := h.rng.IntN(3)
+		authored := h.m.AuthoredBy(target)
+		kept := map[string]bool{}
+		plan, err := h.m.PlanRevokeKeep(h.rootPriv, target, func(r Record) bool {
+			k := mode == 0 || mode == 2 && h.rng.IntN(2) == 0
+			if k {
+				kept[r.Kind+"/"+r.ID] = true
+			}
+			return k
+		})
 		if err != nil {
 			h.t.Fatal(err)
 		}
 		if _, errs := h.m.ApplyAll(plan); len(errs) > 0 {
 			h.t.Fatalf("plan rejected by its own replica: %v", errs)
 		}
+		// Exactly the kept records stay, re-signed by the root with the
+		// same content; the others are gone.
+		for _, was := range authored {
+			now, ok := h.m.Get(was.Kind, was.ID)
+			switch {
+			case kept[was.Kind+"/"+was.ID] && (!ok || now.Author != h.rootID() || string(now.Payload) != string(was.Payload) || now.Deleted != was.Deleted):
+				h.t.Fatalf("kept %s/%s not re-signed: %+v", was.Kind, was.ID, now)
+			case !kept[was.Kind+"/"+was.ID] && ok:
+				h.t.Fatalf("dropped %s/%s still stored: %+v", was.Kind, was.ID, now)
+			}
+		}
 		h.keep(plan...)
 		h.revoked = append(h.revoked, target)
-		h.logf("root revokes %s discard=%v (%d records)", target, discard, len(plan))
+		h.logf("root revokes %s mode=%d (%d records, %d kept)", target, mode, len(plan), len(kept))
 	case 6: // the holder of a revoked key forges records
 		if len(h.revoked) == 0 {
 			return

@@ -160,9 +160,9 @@ func logf(ctx context.Context, format string, a ...any) { reporter(ctx).Log(fmt.
 type Session struct {
 	Server admin.Server
 	API    *agentapi.Client
-	// Run runs a shell command on the server as root (nil: not possible
-	// over this connection).
-	Run func(ctx context.Context, cmd string) error
+	// Run runs a shell command on the server as root and returns its
+	// output (nil: not possible over this connection).
+	Run func(ctx context.Context, cmd string) (string, error)
 	// CloseFunc releases the connection (may be nil).
 	CloseFunc func()
 	// Path is how the session reaches the agent: PathVLESS or PathSSH
@@ -233,6 +233,10 @@ type Admin struct {
 	VLESSTimeout time.Duration
 	// Provision runs the provisioner; nil: provision.Run. Tests replace it.
 	Provision func(ctx context.Context, cfg provision.Config) (*provision.Result, error)
+	// Login logs in to a server as root for a root recovery or a takeover
+	// (and authorizes the new cluster key); nil: provision.Login. Tests
+	// replace it.
+	Login func(ctx context.Context, cfg provision.Config) (Conn, error)
 	// Upgrade upgrades an installed node; nil: provision.Upgrade. Tests
 	// replace it.
 	Upgrade func(ctx context.Context, cfg provision.Config) (*provision.Result, error)
@@ -432,7 +436,7 @@ func (a *Admin) connectSSH(ctx context.Context, srv admin.Server) (*Session, err
 	return &Session{
 		Server:    srv,
 		API:       agentapi.NewClient("", c.DialContext),
-		Run:       func(ctx context.Context, cmd string) error { _, err := c.Run(ctx, cmd, nil); return err },
+		Run:       func(ctx context.Context, cmd string) (string, error) { return c.Run(ctx, cmd, nil) },
 		CloseFunc: func() { c.Close() },
 		Path:      PathSSH,
 	}, nil
@@ -460,7 +464,8 @@ type cluster struct {
 	ctx  context.Context
 	priv ed25519.PrivateKey
 	rep  *state.Replica
-	// servers are the home's servers (it can log in to them); remote the
+	// servers are the home's servers (it can log in to them: servers.json
+	// and, with an SSH key, the server_ssh records); remote the
 	// live nodes of the records it cannot log in to but reaches inside
 	// VLESS (empty without a Tunnel), docs/M3.md 7.7.
 	servers  []admin.Server
@@ -485,7 +490,7 @@ func (a *Admin) open(ctx context.Context, online bool) (*cluster, error) {
 	if err != nil {
 		return nil, err
 	}
-	servers, err := a.Home.Servers()
+	servers, err := a.serverList(rep)
 	if err != nil {
 		return nil, err
 	}
@@ -636,7 +641,9 @@ func (c *cluster) sync(ctx context.Context, s *Session) error {
 	if err != nil {
 		return err
 	}
+	recent := c.recentlyMine(resp.Missing)
 	_, errs := c.rep.ApplyAll(resp.Missing)
+	c.noteOverwrites(recent)
 	for _, err := range errs {
 		// A record of a key this copy knows is revoked is expected from
 		// a node that has not got the revocation yet; the push below

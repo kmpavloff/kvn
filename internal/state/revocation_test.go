@@ -289,6 +289,47 @@ func TestRevokeDiscard(t *testing.T) {
 	}
 }
 
+// With a choice of what to keep, exactly the chosen records survive,
+// re-signed by the root, in every order of the tombstone, the copies and
+// the originals; the rest disappears as with discard.
+func TestRevokeKeepSome(t *testing.T) {
+	w := newWorld(t)
+	aPub, aPriv := genKey(t)
+	grant := w.grant(aPub)
+	n1 := w.rec(aPriv, "node", "n1", "server", false)
+	c1 := w.rec(aPriv, "client", "c1", "person", false)
+	d1 := w.rec(aPriv, "device", "d1", "", true)
+	base := []Record{grant, n1, c1, d1}
+	m := NewReplica(w.rootPub)
+	m.ApplyAll(base)
+	var asked []string
+	plan, err := m.PlanRevokeKeep(w.rootPriv, KeyIDOf(aPub), func(r Record) bool {
+		asked = append(asked, r.Kind+"/"+r.ID)
+		return r.Kind != "client"
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(asked, " ") != "client/c1 device/d1 node/n1" || len(plan) != 3 || !plan[0].Deleted || plan[0].Kind != KindAdmin {
+		t.Fatalf("asked %v, plan:\n%s", asked, dump(plan))
+	}
+	m.ApplyAll(plan)
+	all := append(append([]Record{}, base...), plan...)
+	for _, x := range everyOrder(w.rootPub, all) {
+		sameState(t, "every order", m, x)
+		noneBy(t, x, aPub)
+		if _, ok := x.Get("client", "c1"); ok {
+			t.Fatal("client/c1 kept")
+		}
+		if r, ok := x.Get("node", "n1"); !ok || r.Author != w.rootID() || string(r.Payload) != "server" {
+			t.Fatalf("node/n1: %+v", r)
+		}
+		if r, ok := x.Get("device", "d1"); !ok || !r.Deleted || r.Author != w.rootID() {
+			t.Fatalf("device/d1: %+v", r)
+		}
+	}
+}
+
 // syncAll runs anti-entropy between every pair until nothing changes.
 func syncAll(t testing.TB, reps []*Replica) {
 	t.Helper()

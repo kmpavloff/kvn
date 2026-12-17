@@ -37,7 +37,7 @@ func TestRemoveOtherClusterKeys(t *testing.T) {
 	_, mine, _ := sshx.GenerateKey("me@laptop")
 	content := string(mine) + "\n" + string(old) + "\n" + `from="10.0.0.1" ` + string(old) + "\n" + string(keep) + "\n"
 	os.WriteFile(path, []byte(content), 0o600)
-	n, err := removeOtherClusterKeys(context.Background(), localShell{}, path, keep)
+	n, err := removeOtherClusterKeys(context.Background(), localShell{}, path, keep, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,13 +52,13 @@ func TestRemoveOtherClusterKeys(t *testing.T) {
 		t.Fatalf("mode %v", fi.Mode())
 	}
 	// Idempotent.
-	if n, err := removeOtherClusterKeys(context.Background(), localShell{}, path, keep); err != nil || n != 0 {
+	if n, err := removeOtherClusterKeys(context.Background(), localShell{}, path, keep, nil); err != nil || n != 0 {
 		t.Fatalf("second run: %d %v", n, err)
 	}
 	// Refuses to run if the current key is not there (it would lock the
 	// admin out).
 	_, other, _ := sshx.GenerateKey("kvn-cluster-x")
-	if _, err := removeOtherClusterKeys(context.Background(), localShell{}, path, other); err == nil {
+	if _, err := removeOtherClusterKeys(context.Background(), localShell{}, path, other, nil); err == nil {
 		t.Fatal("ran without the current key authorized")
 	}
 	if got2, _ := os.ReadFile(path); !bytes.Equal(got, got2) {

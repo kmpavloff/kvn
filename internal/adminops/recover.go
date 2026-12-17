@@ -6,6 +6,8 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,8 +52,19 @@ type RecoverRequest struct {
 	LoginRequest
 	Name  string
 	Hosts []RecoverHost
-	// KeepOldSSHKeys keeps other kvn cluster SSH keys authorized for root.
+	// KeepOldSSHKeys keeps other kvn cluster SSH keys (and the admin
+	// device keys of the old cluster) authorized for root.
 	KeepOldSSHKeys bool
+	// SkipFailed: a server that cannot be logged in to or is not in the
+	// old cluster is left out (Failed in the result) instead of failing the
+	// recovery; it fails only if no server is left.
+	SkipFailed bool
+	// OldRootKey, if set, is the root key of the cluster to recover from:
+	// a server of another cluster fails (foreign_cluster).
+	OldRootKey ed25519.PublicKey
+	// Records are records of the old cluster this device holds; they are
+	// merged with the servers' (checked with the old root key).
+	Records []state.Record
 }
 
 func (r *RecoverRequest) hosts() []RecoverHost {
@@ -92,6 +105,37 @@ type RecoverResult struct {
 	// it is recovered the same way, or is removed.
 	OtherServers int      `json:"other_servers"`
 	Others       []string `json:"others"`
+	// Failed are the servers left out with SkipFailed (cluster.takeover):
+	// why each could not be moved; they are among Others when the records
+	// know them.
+	Failed []FailedServer `json:"failed,omitempty"`
+}
+
+// FailedServer is a server a recovery left out.
+type FailedServer struct {
+	Name  string `json:"name"`
+	Host  string `json:"host"`
+	Code  string `json:"code,omitempty"`
+	Error string `json:"error"`
+}
+
+// Conn is a root shell on a server and connections from it to the agent's
+// loopback API: an SSH connection (*sshx.Client), or a test's.
+type Conn interface {
+	Run(ctx context.Context, cmd string, stdin io.Reader) (string, error)
+	DialContext(ctx context.Context, network, addr string) (net.Conn, error)
+	Close() error
+}
+
+func (a *Admin) login(ctx context.Context, cfg provision.Config) (Conn, error) {
+	if a.Login != nil {
+		return a.Login(ctx, cfg)
+	}
+	c, err := provision.Login(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 // recoveryState is recovery.json: the old cluster, the merged copy of its
@@ -140,7 +184,7 @@ func (a *Admin) SetAsideDamagedHome(ctx context.Context, aside string) (bool, er
 type recoverRun struct {
 	h      RecoverHost
 	label  string
-	c      *sshx.Client
+	c      Conn
 	api    *agentapi.Client
 	info   *agentapi.Info
 	pinned func() ssh.PublicKey
@@ -236,6 +280,35 @@ func (a *Admin) Recover(ctx context.Context, req RecoverRequest) (*RecoverResult
 			}
 		}
 	}
+	var failed []FailedServer
+	var firstErr error
+	// leave drops a server that failed (SkipFailed), or fails the recovery.
+	leave := func(h RecoverHost, label string, err error) error {
+		if firstErr == nil {
+			firstErr = err
+		}
+		if !req.SkipFailed {
+			undo(runs)
+			if CodeOf(err) != "" {
+				return &Error{Code: CodeOf(err), Err: fmt.Errorf("%s: %w", label, err)}
+			}
+			return fmt.Errorf("%s: %w", label, err)
+		}
+		logf(ctx, "warning: %s: %v; left out", label, err)
+		failed = append(failed, FailedServer{Name: h.Name, Host: h.Host, Code: CodeOf(err), Error: err.Error()})
+		return nil
+	}
+	drop := func(r *recoverRun, err error) error {
+		undo([]*recoverRun{r})
+		r.c.Close()
+		for i, x := range runs {
+			if x == r {
+				runs = append(runs[:i], runs[i+1:]...)
+				break
+			}
+		}
+		return leave(r.h, r.label, err)
+	}
 	for i := range hosts {
 		h := &hosts[i]
 		label := h.Name
@@ -243,7 +316,7 @@ func (a *Admin) Recover(ctx context.Context, req RecoverRequest) (*RecoverResult
 			label = h.Host
 		}
 		hostKey, pinned := hostKeyCallback(ctx, nil, h.HostKeyFingerprint, "host key changed during the session")
-		c, err := provision.Login(ctx, provision.Config{
+		c, err := a.login(ctx, provision.Config{
 			Target:        sshx.Target{Host: h.Host, Port: h.Port, User: h.User},
 			Password:      h.Password,
 			LoginKeys:     h.LoginKeys,
@@ -254,14 +327,17 @@ func (a *Admin) Recover(ctx context.Context, req RecoverRequest) (*RecoverResult
 		})
 		h.Password = ""
 		if err != nil {
-			undo(runs)
-			return nil, fmt.Errorf("%s: %w", label, err)
+			if err := leave(*h, label, err); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		r := &recoverRun{h: *h, label: label, c: c, api: agentapi.NewClient("", c.DialContext), pinned: pinned}
 		runs = append(runs, r)
 		if r.info, err = r.api.Info(ctx); err != nil {
-			undo(runs)
-			return nil, fmt.Errorf("%s: kvn agent on the server: %w", label, err)
+			if err := drop(r, fmt.Errorf("kvn agent on the server: %w", err)); err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -271,23 +347,41 @@ func (a *Admin) Recover(ctx context.Context, req RecoverRequest) (*RecoverResult
 	if haveState {
 		oldRoot = st.OldRootKey
 	}
-	for _, r := range runs {
+	if len(req.OldRootKey) == ed25519.PublicKeySize {
+		if oldID != "" && oldID != string(state.KeyIDOf(req.OldRootKey)) {
+			undo(runs)
+			return nil, fmt.Errorf("this home recovers cluster %s, not %s", oldID, state.KeyIDOf(req.OldRootKey))
+		}
+		oldRoot, oldID = req.OldRootKey, string(state.KeyIDOf(req.OldRootKey))
+	}
+	for _, r := range append([]*recoverRun(nil), runs...) {
 		if r.info.ClusterID == newID {
 			r.moved = true
 			continue
 		}
-		if len(r.info.RootKey) != ed25519.PublicKeySize || string(state.KeyIDOf(r.info.RootKey)) != r.info.ClusterID {
-			undo(runs)
-			return nil, fmt.Errorf("%s: %w", r.label, provision.ErrAgentTooOld)
-		}
-		if oldID == "" {
+		var err error
+		switch {
+		case len(r.info.RootKey) != ed25519.PublicKeySize || string(state.KeyIDOf(r.info.RootKey)) != r.info.ClusterID:
+			err = provision.ErrAgentTooOld
+		case oldID != "" && r.info.ClusterID != oldID:
+			err = &Error{Code: CodeForeignCluster, Err: fmt.Errorf("it is in cluster %s, not %s: recover it into another home", r.info.ClusterID, oldID)}
+		case oldID == "":
 			oldID, oldRoot = r.info.ClusterID, r.info.RootKey
 		}
-		if r.info.ClusterID != oldID {
-			undo(runs)
-			return nil, &Error{Code: CodeForeignCluster, Err: fmt.Errorf("%s is in cluster %s, not %s: recover it into another home",
-				r.label, r.info.ClusterID, oldID)}
+		if err != nil {
+			if err := drop(r, err); err != nil {
+				return nil, err
+			}
 		}
+	}
+	if len(runs) == 0 {
+		if firstErr == nil {
+			firstErr = errors.New("no server")
+		}
+		if CodeOf(firstErr) != "" {
+			return nil, &Error{Code: CodeOf(firstErr), Err: fmt.Errorf("no server could be moved: %w", firstErr)}
+		}
+		return nil, fmt.Errorf("no server could be moved: %w", firstErr)
 	}
 	if oldID == "" {
 		// Every server was moved by an earlier run, which did not save
@@ -325,6 +419,15 @@ func (a *Admin) Recover(ctx context.Context, req RecoverRequest) (*RecoverResult
 		for _, r := range old.Records() {
 			prev[r.Kind+"/"+r.ID] = r
 		}
+		// This device's own copy (a takeover), after prev: new to carry.
+		if len(req.Records) > 0 {
+			_, errs := old.ApplyAll(req.Records)
+			for _, err := range errs {
+				if !errors.Is(err, state.ErrRevoked) {
+					logf(ctx, "warning: a record of this device does not verify with the old root key, not carried over: %v", err)
+				}
+			}
+		}
 		for _, r := range runs {
 			if r.moved {
 				continue
@@ -355,6 +458,25 @@ func (a *Admin) Recover(ctx context.Context, req RecoverRequest) (*RecoverResult
 		st.OldClusterID, st.OldRootKey, st.OldRecords = oldID, oldRoot, old.Records()
 		for _, id := range adminKeysOf(old) {
 			logf(ctx, "  admin key %s loses access", id)
+		}
+	}
+	// How to log in to the servers moved now (docs/ADMINS.md, 4.4).
+	for _, r := range runs {
+		k := r.pinned()
+		if k == nil {
+			continue
+		}
+		s := model.ServerSSH{Host: r.h.Host, Port: r.h.Port, HostKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(k)))}
+		if s.Port == 0 {
+			s.Port = 22
+		}
+		v, _ := model.NewView(newRep)
+		if v.Nodes[r.info.NodeID] == nil || serverSSHs(newRep, v)[r.info.NodeID] == s {
+			continue
+		}
+		if _, err := admin.Sign(newRep, priv, model.KindServerSSH, r.info.NodeID, s, false); err != nil {
+			undo(runs)
+			return nil, err
 		}
 	}
 	// The node-to-node credential is always new (the owner of the lost
@@ -427,7 +549,7 @@ func (a *Admin) Recover(ctx context.Context, req RecoverRequest) (*RecoverResult
 	// 7. The home.
 	v, _ := model.NewView(newRep)
 	var servers []admin.Server
-	res := &RecoverResult{ClusterID: newID, OldClusterID: oldID, RemovedSSHKeys: -1, Servers: []RecoveredServer{}, Others: []string{}}
+	res := &RecoverResult{ClusterID: newID, OldClusterID: oldID, RemovedSSHKeys: -1, Servers: []RecoveredServer{}, Others: []string{}, Failed: failed}
 	for _, r := range runs {
 		name := r.h.Name
 		if n, ok := v.Nodes[r.info.NodeID]; ok && name == "" && model.ValidID(n.Name) {
@@ -488,13 +610,16 @@ func (a *Admin) Recover(ctx context.Context, req RecoverRequest) (*RecoverResult
 	res.OtherServers = len(res.Others)
 	if !req.KeepOldSSHKeys {
 		res.RemovedSSHKeys = 0
+		// The admin device keys of the old cluster go too; those of this
+		// cluster (a recovery continued later) stay.
+		admins := wantedSSHLines(newRep)
 		for _, r := range runs {
-			n, err := provision.RemoveOtherClusterKeys(ctx, r.c, authorized)
+			n, err := provision.RemoveOtherClusterKeys(ctx, r.c, authorized, admins)
 			if err != nil {
 				return nil, fmt.Errorf("admin home saved, but the old cluster SSH keys could not be removed from %s: %w", r.label, err)
 			}
 			res.RemovedSSHKeys += n
-			logf(ctx, "[ok] Removed %d old kvn cluster SSH key(s) from root's authorized_keys on %s", n, r.label)
+			logf(ctx, "[ok] Removed %d old kvn SSH key(s) from root's authorized_keys on %s", n, r.label)
 		}
 	}
 	return res, nil

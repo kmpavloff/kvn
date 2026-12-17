@@ -38,6 +38,10 @@ func TestReroot(t *testing.T) {
 	// Nor are the admin keys' descriptions: their grants stay behind.
 	sign(rootPriv, KindAdminInfo, string(state.KeyIDOf(adminPub)), []byte(`{"name":"Mac"}`), false)
 	sign(rootPriv, KindAdminInfo, old, []byte(`{"name":"phone"}`), false)
+	// Nor how to log in to the nodes: the recovery writes it for the nodes
+	// it moves.
+	sign(adminPriv, KindServerSSH, "n-1", []byte(`{"host":"203.0.113.5","port":22,"host_key":"ssh-ed25519 AAAA"}`), false)
+	sign(rootPriv, KindServerSSH, "n-gone", nil, true)
 
 	if got := Admins(rep); len(got) != 3 || !got[0].Root || got[0].ID != old {
 		t.Fatalf("admins = %+v", got)
