@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,8 +39,11 @@ import (
 
 	"github.com/xtls/xray-core/common/platform"
 	"github.com/xtls/xray-core/core"
+	"github.com/xtls/xray-core/features/dns"
+	"github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/features/stats"
 	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/transport/internet"
 
 	"kvn/core/internal/xrayconf"
 	"kvn/core/profile"
@@ -112,6 +116,16 @@ type Options struct {
 	// MemoryLimitMB > 0 sets a soft Go heap limit (runtime/debug), for the
 	// iOS Network Extension memory cap.
 	MemoryLimitMB int32
+	// TunDNS is the DNS server address the platform gave the TUN
+	// (ModeTUN, optional): TCP 853 to it is refused so that systems trying
+	// DNS over TLS first fall back to plain DNS, which the engine answers
+	// (docs/M5.md, 8.2).
+	TunDNS string
+	// DirectDNS are the local network's resolvers for names that go direct
+	// with split routing, comma-separated IP literals with optional ports
+	// (profile.ParseDirectDNS); empty: the system resolver of the engine's
+	// process.
+	DirectDNS string
 }
 
 // NewOptions returns default options for proxy mode.
@@ -193,6 +207,7 @@ func (e *Engine) Start(profileJSON string, opts *Options) error {
 		e.emitState(StateFailed, err.Error())
 		return err
 	}
+	addRunning(inst, o.Mode)
 	e.mu.Lock()
 	e.inst, e.stats, e.opts, e.tunMode, e.link, e.server = inst, sm, o, o.Mode == ModeTUN, link, server
 	e.state, e.lastErr = StateRunning, ""
@@ -276,7 +291,14 @@ func xrayOptions(o Options) (xrayconf.Options, error) {
 	if !ok {
 		return xrayconf.Options{}, fmt.Errorf("engine: bad log level %d", o.LogLevel)
 	}
-	xo := xrayconf.Options{LogLevel: lvl, MTU: int(o.MTU)}
+	xo := xrayconf.Options{LogLevel: lvl, MTU: int(o.MTU), TunDNS: o.TunDNS}
+	if strings.TrimSpace(o.DirectDNS) != "" {
+		dd, err := profile.ParseDirectDNS(strings.Split(o.DirectDNS, ","))
+		if err != nil {
+			return xo, fmt.Errorf("engine: %w", err)
+		}
+		xo.DirectDNS = dd
+	}
 	switch o.Mode {
 	case ModeProxy:
 		xo.Mode, xo.SocksListen, xo.HTTPListen = xrayconf.ModeProxy, o.SocksListen, o.HTTPListen
@@ -310,6 +332,7 @@ func (e *Engine) Stop() error {
 		stopHC()
 	}
 	err := inst.Close()
+	removeRunning(inst)
 	if tun {
 		tunOwner.Lock()
 		if tunOwner.e == e {
@@ -434,4 +457,72 @@ func withTimeout(ms int32) (context.Context, context.CancelFunc) {
 		ms = 10000
 	}
 	return context.WithTimeout(context.Background(), time.Duration(ms)*time.Millisecond)
+}
+
+// xray keeps the DNS client and the outbound manager of the instance it
+// created last in package variables of transport/internet
+// (InitSystemDialer, called by core.New): the dialer uses them for
+// "dialerProxy" (the TUN's DNS outbound forwards through the proxy that
+// way) and for resolving names. Left alone, they point at an instance after
+// it is closed — keeping all its memory, the route lists included, until
+// the next start (docs/M5.md, 9) — and a short tunnel (a candidate check, a
+// call through a temporary tunnel) started while the VPN runs takes them
+// over and leaves them on its own closed instance. So the engine sets them
+// itself after every start and stop: to the running instance that matters
+// most (TUN, then proxy, then the latest dial-only one), or to nothing.
+var running struct {
+	sync.Mutex
+	list []runningInst
+}
+
+type runningInst struct {
+	inst *core.Instance
+	mode int32
+}
+
+func addRunning(inst *core.Instance, mode int32) {
+	running.Lock()
+	defer running.Unlock()
+	running.list = append(running.list, runningInst{inst, mode})
+	installDialerLocked()
+}
+
+func removeRunning(inst *core.Instance) {
+	running.Lock()
+	defer running.Unlock()
+	for i, r := range running.list {
+		if r.inst == inst {
+			// slices.Delete clears the vacated slot: a stale pointer in the
+			// backing array would keep the instance alive.
+			running.list = slices.Delete(running.list, i, i+1)
+			break
+		}
+	}
+	installDialerLocked()
+}
+
+func installDialerLocked() {
+	var best *core.Instance
+	rank := func(m int32) int {
+		switch m {
+		case ModeTUN:
+			return 3
+		case ModeProxy:
+			return 2
+		}
+		return 1
+	}
+	bestRank := 0
+	for _, r := range running.list {
+		if k := rank(r.mode); k >= bestRank {
+			best, bestRank = r.inst, k
+		}
+	}
+	if best == nil {
+		internet.InitSystemDialer(nil, nil)
+		return
+	}
+	dc, _ := best.GetFeature(dns.ClientType()).(dns.Client)
+	om, _ := best.GetFeature(outbound.ManagerType()).(outbound.Manager)
+	internet.InitSystemDialer(dc, om)
 }

@@ -3,6 +3,9 @@ package xrayconf
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -30,8 +33,8 @@ type config struct {
 		DNSLog   bool   `json:"dnsLog"`
 	} `json:"log"`
 	DNS struct {
-		Servers []string `json:"servers"`
-		Tag     string   `json:"tag"`
+		Servers []any  `json:"servers"`
+		Tag     string `json:"tag"`
 	} `json:"dns"`
 	Inbounds []struct {
 		Tag      string         `json:"tag"`
@@ -159,11 +162,11 @@ func TestTunModeDNSNoLeak(t *testing.T) {
 	if rules[1].InboundTag[0] != TagDNS || rules[1].OutboundTag != TagProxy || c.DNS.Tag != TagDNS {
 		t.Fatalf("xray DNS traffic must be routed to the proxy: %+v", rules[1])
 	}
-	if strings.Join(c.DNS.Servers, " ") != strings.Join(profile.DefaultDNS, " ") {
+	if fmt.Sprint(c.DNS.Servers) != fmt.Sprint(profile.DefaultDNS) {
 		t.Fatalf("dns servers: %v", c.DNS.Servers)
 	}
 	for _, s := range c.DNS.Servers {
-		if strings.Contains(s, "+local") || strings.Contains(s, "localhost") {
+		if strings.Contains(fmt.Sprint(s), "+local") || strings.Contains(fmt.Sprint(s), "localhost") {
 			t.Fatalf("local DNS upstream %s", s)
 		}
 	}
@@ -189,40 +192,216 @@ func TestTunModeDNSNoLeak(t *testing.T) {
 	}
 }
 
-func TestRouteLists(t *testing.T) {
+func TestRoutingRules(t *testing.T) {
 	p := testProfile(t)
-	p.Routing = profile.Routing{Mode: profile.RouteOnlyLists, Lists: []profile.RouteList{
-		{Name: "blocked-in-ru", Domains: []string{"example.org", ".example.net", "full:a.example.com"}, CIDRs: []string{"198.51.100.0/24"}},
-		{Name: "ads", Action: profile.ActionBlock, Domains: []string{"keyword:ads"}},
+	p.Routing = profile.Routing{Default: profile.ActionDirect, Rules: []profile.Rule{
+		{Action: profile.ActionProxy, Domains: []string{"example.org", "domain:example.net", "full:a.example.com"}, CIDRs: []string{"198.51.100.0/24"}},
+		{Action: profile.ActionBlock, Domains: []string{"keyword:ads"}},
+		{Action: profile.ActionDirect, CIDRs: []string{"192.0.2.0/24"}},
 	}}
 	c, _ := build(t, p, Options{Mode: ModeTUN})
 	r := c.Routing.Rules
-	// dns hijack, dns->proxy, LAN direct, list1 domains, list1 ip, list2, default.
-	if len(r) != 7 {
+	// dns hijack, dns->proxy, dns->direct, LAN direct, rule 1 domains,
+	// rule 1 ip, rule 2 domains, rule 3 ip, default.
+	if len(r) != 9 {
 		t.Fatalf("rules: %+v", r)
 	}
-	if r[2].OutboundTag != TagDirect || len(r[2].IP) != len(LANCIDRs) {
-		t.Fatalf("LAN rule: %+v", r[2])
+	if strings.Join(r[1].InboundTag, ",") != TagDNS+","+TagDNSProxy || r[1].OutboundTag != TagProxy ||
+		strings.Join(r[2].InboundTag, ",") != TagDNSDirect || r[2].OutboundTag != TagDirect {
+		t.Fatalf("DNS tag rules: %+v %+v", r[1], r[2])
 	}
-	if strings.Join(r[3].Domain, ",") != "domain:example.org,domain:example.net,full:a.example.com" || r[3].OutboundTag != TagProxy {
-		t.Fatalf("list domains: %+v", r[3])
+	if r[3].OutboundTag != TagDirect || len(r[3].IP) != len(LANCIDRs) {
+		t.Fatalf("LAN rule: %+v", r[3])
 	}
-	if r[4].IP[0] != "198.51.100.0/24" || r[4].OutboundTag != TagProxy {
-		t.Fatalf("list ip: %+v", r[4])
+	if strings.Join(r[4].Domain, ",") != "domain:example.org,domain:example.net,full:a.example.com" || r[4].OutboundTag != TagProxy {
+		t.Fatalf("rule domains: %+v", r[4])
 	}
-	if r[5].OutboundTag != TagBlock {
-		t.Fatalf("block list: %+v", r[5])
+	if r[5].IP[0] != "198.51.100.0/24" || r[5].OutboundTag != TagProxy {
+		t.Fatalf("rule ip: %+v", r[5])
 	}
-	if r[6].Network != "tcp,udp" || r[6].OutboundTag != TagDirect {
-		t.Fatalf("default in only-lists mode must be direct: %+v", r[6])
+	if r[6].OutboundTag != TagBlock || r[7].OutboundTag != TagDirect || r[7].IP[0] != "192.0.2.0/24" {
+		t.Fatalf("block and direct rules: %+v %+v", r[6], r[7])
+	}
+	if r[8].Network != "tcp,udp" || r[8].OutboundTag != TagDirect {
+		t.Fatalf("default must be direct: %+v", r[8])
 	}
 
+	// Without the LAN bypass, with proxy as the default.
 	f := false
-	p.Routing = profile.Routing{BypassLAN: &f}
+	p.Routing = profile.Routing{BypassLAN: &f, Rules: []profile.Rule{{Action: profile.ActionDirect, CIDRs: []string{"192.0.2.0/24"}}}}
 	c, _ = build(t, p, Options{Mode: ModeProxy, SocksListen: "127.0.0.1:1"})
-	last := c.Routing.Rules[len(c.Routing.Rules)-1]
-	if len(c.Routing.Rules) != 2 || last.OutboundTag != TagProxy {
-		t.Fatalf("rules without LAN bypass: %+v", c.Routing.Rules)
+	r = c.Routing.Rules
+	if len(r) != 4 || r[2].OutboundTag != TagDirect || r[3].OutboundTag != TagProxy {
+		t.Fatalf("rules without LAN bypass: %+v", r)
+	}
+}
+
+// Without split routing the config is exactly the one M2 generated (the
+// golden files were written by the code before split routing existed).
+func TestM2ConfigUnchanged(t *testing.T) {
+	f := false
+	for name, c := range map[string]struct {
+		mut func(p *profile.Profile)
+		o   Options
+	}{
+		"m2-proxy":     {nil, Options{Mode: ModeProxy, SocksListen: "127.0.0.1:1080", HTTPListen: "127.0.0.1:1081"}},
+		"m2-tun":       {nil, Options{Mode: ModeTUN, MTU: 1400}},
+		"m2-dial":      {nil, Options{Mode: ModeDial}},
+		"m2-tun-dns":   {func(p *profile.Profile) { p.DNS.Servers = []string{"tcp://9.9.9.9:5353", "8.8.8.8"} }, Options{Mode: ModeTUN, LogLevel: "warning"}},
+		"m2-tun-nolan": {func(p *profile.Profile) { p.Routing.BypassLAN = &f }, Options{Mode: ModeTUN}},
+		// Routing that is not split, and local resolvers given by the
+		// platform (unused without split routing).
+		"m2-tun/explicit-proxy": {func(p *profile.Profile) { p.Routing = profile.Routing{Default: profile.ActionProxy} },
+			Options{Mode: ModeTUN, MTU: 1400, DirectDNS: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.53:53")}}},
+	} {
+		p := testProfile(t)
+		if c.mut != nil {
+			c.mut(p)
+		}
+		_, got := build(t, p, c.o)
+		file, _, _ := strings.Cut(name, "/")
+		want, err := os.ReadFile("testdata/" + file + ".json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s: config differs from M2:\n%s", name, got)
+		}
+	}
+}
+
+type dnsServer struct {
+	Address      string   `json:"address"`
+	Port         int      `json:"port"`
+	Domains      []string `json:"domains"`
+	SkipFallback bool     `json:"skipFallback"`
+	FinalQuery   bool     `json:"finalQuery"`
+	Tag          string   `json:"tag"`
+}
+
+func dnsServers(t *testing.T, raw []byte) []dnsServer {
+	t.Helper()
+	var c struct {
+		DNS struct {
+			Servers []dnsServer `json:"servers"`
+		} `json:"dns"`
+	}
+	if err := json.Unmarshal(raw, &c); err != nil {
+		t.Fatal(err)
+	}
+	return c.DNS.Servers
+}
+
+// With split routing (docs/M5.md, 8.2) names are resolved by the resolver
+// of their way: one DNS server per group of consecutive rules with the
+// same resolver, in rule order, with skipFallback and finalQuery (no
+// fallback to the other resolver); then the servers of the default action. Groups at the end with the default's resolver are left
+// out.
+func TestSplitDNS(t *testing.T) {
+	p := testProfile(t)
+	p.Routing = profile.Routing{Rules: []profile.Rule{
+		{Action: profile.ActionProxy, Domains: []string{"full:a.example.ru"}},    // user exception
+		{Action: profile.ActionProxy, Domains: []string{"b.example.ru"}},         // same group
+		{Action: profile.ActionDirect, Domains: []string{"ru", "keyword:bank"}},  // direct list
+		{Action: profile.ActionDirect, CIDRs: []string{"198.51.100.0/24"}},       // no names: no server
+		{Action: profile.ActionDirect, Domains: []string{"example.su"}},          // joins the direct group
+		{Action: profile.ActionBlock, Domains: []string{"ads.example.com"}},      // block: tunnel resolver
+		{Action: profile.ActionDirect, Domains: []string{"full:c.example.org"}},  // another direct group
+		{Action: profile.ActionProxy, Domains: []string{"trailing.example.com"}}, // as the default: left out
+	}}
+	_, raw := build(t, p, Options{Mode: ModeTUN})
+	s := dnsServers(t, raw)
+	if len(s) != 6 {
+		t.Fatalf("servers: %+v", s)
+	}
+	tunnel := profile.DefaultDNS[0]
+	if s[0].Address != tunnel || s[0].Tag != TagDNSProxy || !s[0].SkipFallback || !s[0].FinalQuery ||
+		strings.Join(s[0].Domains, ",") != "full:a.example.ru,domain:b.example.ru" {
+		t.Fatalf("proxy group: %+v", s[0])
+	}
+	if s[1].Address != "localhost" || s[1].Tag != TagDNSDirect || !s[1].SkipFallback || !s[1].FinalQuery ||
+		strings.Join(s[1].Domains, ",") != "domain:ru,keyword:bank,domain:example.su" {
+		t.Fatalf("direct group: %+v", s[1])
+	}
+	if s[2].Address != tunnel || s[2].Tag != TagDNSProxy || !s[2].FinalQuery || strings.Join(s[2].Domains, ",") != "domain:ads.example.com" {
+		t.Fatalf("block group: %+v", s[2])
+	}
+	if s[3].Address != "localhost" || strings.Join(s[3].Domains, ",") != "full:c.example.org" {
+		t.Fatalf("second direct group: %+v", s[3])
+	}
+	for i, d := range profile.DefaultDNS {
+		if x := s[4+i]; x.Address != d || x.Tag != TagDNSProxy || len(x.Domains) != 0 || x.SkipFallback || x.FinalQuery {
+			t.Fatalf("default server %d: %+v", i, x)
+		}
+	}
+
+	// Default direct with resolver addresses from the platform: no
+	// localhost anywhere, the local servers carry the addresses.
+	p.Routing = profile.Routing{Default: profile.ActionDirect, Rules: []profile.Rule{
+		{Action: profile.ActionDirect, Domains: []string{"full:x.example.com"}},
+		{Action: profile.ActionProxy, Domains: []string{"blocked.example"}},
+		{Action: profile.ActionDirect, Domains: []string{"ru"}}, // as the default: left out
+	}}
+	direct := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.53:53"), netip.MustParseAddrPort("192.0.2.54:5353")}
+	_, raw = build(t, p, Options{Mode: ModeTUN, DirectDNS: direct})
+	if strings.Contains(string(raw), "localhost") {
+		t.Fatalf("localhost with direct_dns:\n%s", raw)
+	}
+	s = dnsServers(t, raw)
+	if len(s) != 4 {
+		t.Fatalf("servers: %+v", s)
+	}
+	if s[0].Address != "192.0.2.53" || s[0].Port != 53 || s[0].Tag != TagDNSDirect || strings.Join(s[0].Domains, ",") != "full:x.example.com" {
+		t.Fatalf("direct group: %+v", s[0])
+	}
+	if s[1].Address != tunnel || !s[1].FinalQuery || strings.Join(s[1].Domains, ",") != "domain:blocked.example" {
+		t.Fatalf("proxy group: %+v", s[1])
+	}
+	if s[2].Address != "192.0.2.53" || s[3].Address != "192.0.2.54" || s[3].Port != 5353 || s[2].Tag != TagDNSDirect || s[3].SkipFallback {
+		t.Fatalf("default servers: %+v", s[2:])
+	}
+
+	// Default direct without addresses: the system resolver.
+	_, raw = build(t, p, Options{Mode: ModeTUN})
+	s = dnsServers(t, raw)
+	if len(s) != 3 || s[0].Address != "localhost" || s[2].Address != "localhost" || len(s[2].Domains) != 0 {
+		t.Fatalf("servers: %+v", s)
+	}
+}
+
+// The TUN DNS address: DNS over TLS to it is refused, before the LAN rule
+// (the address is a private one).
+func TestTunDNSBlocksDoT(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		p := testProfile(t)
+		if split {
+			p.Routing.Default = profile.ActionDirect
+		}
+		c, _ := build(t, p, Options{Mode: ModeTUN, TunDNS: "172.19.0.2"})
+		r := c.Routing.Rules
+		if r[0].Port != "53" || r[1].Port != "853" || strings.Join(r[1].IP, ",") != "172.19.0.2" || r[1].Network != "tcp" ||
+			r[1].OutboundTag != TagBlock || r[1].InboundTag[0] != TagTun {
+			t.Fatalf("split %v: %+v", split, r[:2])
+		}
+		lan := -1
+		for i, x := range r {
+			if len(x.IP) == len(LANCIDRs) {
+				lan = i
+			}
+		}
+		if lan < 2 {
+			t.Fatalf("LAN rule at %d", lan)
+		}
+	}
+	if _, err := Build(testProfile(t), Options{Mode: ModeTUN, TunDNS: "dns.example"}); err == nil {
+		t.Fatal("TUN DNS name accepted")
+	}
+	// Not a TUN: no such rule.
+	c, _ := build(t, testProfile(t), Options{Mode: ModeDial, TunDNS: "172.19.0.2"})
+	for _, x := range c.Routing.Rules {
+		if x.Port == "853" {
+			t.Fatal("853 rule without a TUN")
+		}
 	}
 }
 
@@ -240,18 +419,18 @@ func TestBadOptions(t *testing.T) {
 	}
 }
 
-// A large route list (spec 10.1) still renders and loads; this is the
+// A large rule (spec 10.1) still renders and loads; this is the
 // path whose memory cost matters in the iOS Network Extension.
 func TestLargeRouteList(t *testing.T) {
 	p := testProfile(t)
-	l := profile.RouteList{Name: "big"}
+	l := profile.Rule{Action: profile.ActionDirect}
 	for i := range 20000 {
 		l.Domains = append(l.Domains, "d"+strconv.Itoa(i)+".example.com")
 	}
 	for i := range 5000 {
 		l.CIDRs = append(l.CIDRs, "10."+strconv.Itoa(i/256%256)+"."+strconv.Itoa(i%256)+".0/24")
 	}
-	p.Routing = profile.Routing{Mode: profile.RouteExceptLists, Lists: []profile.RouteList{l}}
+	p.Routing = profile.Routing{Rules: []profile.Rule{l}}
 	build(t, p, Options{Mode: ModeTUN})
 }
 

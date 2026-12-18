@@ -42,6 +42,8 @@ import (
 	"kvn/core/internal/admintunnel"
 	"kvn/core/internal/callapi"
 	"kvn/core/internal/vpnhost"
+	"kvn/core/profile"
+	"kvn/core/routing"
 	"kvn/internal/admin"
 	"kvn/internal/adminlink"
 	"kvn/internal/adminops"
@@ -197,6 +199,7 @@ func open(cfg config, storageKey []byte, deliver func(string)) (*Core, error) {
 	c.vpn.SetCandidateCheck(acc.Probe)
 	c.vpn.Register(c.d, c.vpnProfile)
 	c.register()
+	c.registerRouting()
 	return c, nil
 }
 
@@ -315,6 +318,10 @@ func classify(err error) string {
 	case errors.Is(err, admin.ErrCorrupt), errors.Is(err, client.ErrCorruptState),
 		errors.Is(err, secret.ErrDecrypt), errors.Is(err, secret.ErrNotSealed):
 		return CodeStorageCorrupt
+	case errors.As(err, new(*profile.LimitError)):
+		return CodeLimitExceeded
+	case errors.Is(err, routing.ErrInvalid):
+		return CodeListInvalid
 	case errors.Is(err, client.ErrNotEnrolled):
 		return CodeNotEnrolled
 	case errors.Is(err, client.ErrNoAccess):

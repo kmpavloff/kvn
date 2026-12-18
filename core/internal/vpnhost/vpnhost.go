@@ -21,6 +21,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -61,6 +63,13 @@ type StartRequest struct {
 	HTTPListen  string `json:"http_listen,omitempty"`
 	TunFd       int32  `json:"tun_fd,omitempty"`
 	MTU         int32  `json:"mtu,omitempty"`
+	// TunDNS: the DNS server address the platform gave the TUN (tun mode,
+	// optional); DNS over TLS to it is refused (engine.Options.TunDNS).
+	TunDNS string `json:"tun_dns,omitempty"`
+	// DirectDNS: the local network's resolvers for names that go direct
+	// with split routing (macOS; IP literals, optional ports); absent: the
+	// system resolver.
+	DirectDNS []string `json:"direct_dns,omitempty"`
 	// LogLevel: none (default), error, warning, info, debug. Addresses are
 	// redacted in engine logs.
 	LogLevel          string `json:"log_level,omitempty"`
@@ -282,6 +291,20 @@ func (h *Host) Start(req StartRequest, profileJSON, source string) (*Status, err
 	}
 	opts.MTU, opts.LogLevel, opts.HealthIntervalSec, opts.HealthURL, opts.MemoryLimitMB =
 		req.MTU, lvl, req.HealthIntervalSec, req.HealthURL, req.MemoryLimitMB
+	if req.TunDNS != "" {
+		if req.Mode != "tun" {
+			return nil, callapi.Errorf(callapi.CodeBadRequest, "tun_dns needs tun mode")
+		}
+		if a, err := netip.ParseAddr(req.TunDNS); err != nil || a.Zone() != "" {
+			return nil, callapi.Errorf(callapi.CodeBadRequest, "tun_dns must be an IP address")
+		}
+		opts.TunDNS = req.TunDNS
+	}
+	dd, err := directDNS(req.DirectDNS)
+	if err != nil {
+		return nil, err
+	}
+	opts.DirectDNS = dd
 	p, err := profile.Parse([]byte(profileJSON))
 	if err != nil {
 		return nil, callapi.Errorf(callapi.CodeBadRequest, "invalid profile: %v", err)
@@ -413,6 +436,18 @@ func (h *Host) RunningWith(source string) *engine.Engine {
 	return nil
 }
 
+// RunningProfile returns the profile of the running VPN (nil when it is
+// stopped): its servers and its routing, as the engine got them.
+func (h *Host) RunningProfile() *profile.Profile {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sess == nil {
+		return nil
+	}
+	p := *h.sess.prof
+	return &p
+}
+
 // ProfileFunc picks the profile for a vpn.start request: its own, or (in
 // the full core) the enrolled device's.
 type ProfileFunc func(req *StartRequest) (profileJSON, source string, err error)
@@ -440,6 +475,23 @@ type serversRequest struct {
 
 type updateRequest struct {
 	Profile json.RawMessage `json:"profile"`
+	// DirectDNS: new local resolvers (macOS, after a network change);
+	// absent: unchanged, [] : the system resolver.
+	DirectDNS *[]string `json:"direct_dns,omitempty"`
+}
+
+// directDNS checks vpn.start's and vpn.update's direct_dns and returns
+// it in engine.Options form.
+func directDNS(list []string) (string, error) {
+	aps, err := profile.ParseDirectDNS(list)
+	if err != nil {
+		return "", callapi.Errorf(callapi.CodeBadRequest, "%v", err)
+	}
+	out := make([]string, len(aps))
+	for i, ap := range aps {
+		out[i] = profile.FormatAddrPort(ap)
+	}
+	return strings.Join(out, ","), nil
 }
 
 // checkTimeout bounds vpn.check (a probe asks the device tunnel, then
@@ -485,11 +537,22 @@ func (h *Host) Register(d *callapi.Dispatcher, profile ProfileFunc) {
 		return h.Servers(ctx, req.Probe)
 	}))
 	d.Register("vpn.update", simple(func(_ context.Context, req *updateRequest) (any, error) {
-		if len(req.Profile) == 0 {
-			return nil, callapi.Errorf(callapi.CodeBadRequest, "vpn.update needs a profile")
+		if len(req.Profile) == 0 && req.DirectDNS == nil {
+			return nil, callapi.Errorf(callapi.CodeBadRequest, "vpn.update needs a profile or direct_dns")
 		}
-		if err := h.UpdateRequestProfile(string(req.Profile)); err != nil {
-			return nil, err
+		if req.DirectDNS != nil {
+			dd, err := directDNS(*req.DirectDNS)
+			if err != nil {
+				return nil, err
+			}
+			if err := h.SetDirectDNS(dd); err != nil {
+				return nil, err
+			}
+		}
+		if len(req.Profile) > 0 {
+			if err := h.UpdateRequestProfile(string(req.Profile)); err != nil {
+				return nil, err
+			}
 		}
 		return h.Status(), nil
 	}))

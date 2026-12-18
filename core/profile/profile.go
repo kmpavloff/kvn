@@ -4,8 +4,8 @@
 // A profile is JSON so that it crosses the gomobile boundary as a string and
 // can later be delivered in a subscription. It is deliberately broader than
 // what M2 uses: several servers (failover, M3), several protocols
-// (AmneziaWG, M4) and route lists (split tunnelling, M5). The engine
-// currently uses the first usable VLESS server.
+// (AmneziaWG, M4) and compiled routing rules (split tunnelling, M5,
+// routing.go). The engine uses the first usable VLESS server.
 package profile
 
 import (
@@ -24,18 +24,6 @@ const Version = 1
 const (
 	ProtocolVLESS     = "vless"
 	ProtocolAmneziaWG = "amneziawg" // reserved for M4
-)
-
-// Route modes (spec 10.1).
-const (
-	// RouteAll sends everything through the tunnel (lists may still mark
-	// entries as direct or blocked).
-	RouteAll = "all"
-	// RouteExceptLists sends everything through the tunnel except list
-	// entries, which go direct.
-	RouteExceptLists = "except"
-	// RouteOnlyLists sends only list entries through the tunnel.
-	RouteOnlyLists = "only"
 )
 
 // Rule actions.
@@ -90,54 +78,6 @@ type DNS struct {
 // HTTPS to IP literals, so nothing has to be resolved before the tunnel.
 var DefaultDNS = []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"}
 
-// Routing is split tunnelling by address. Placeholder for M5: the engine
-// renders it, but the app does not yet expose it.
-type Routing struct {
-	// Mode is RouteAll (default), RouteExceptLists or RouteOnlyLists.
-	Mode string `json:"mode,omitempty"`
-	// BypassLAN sends private, link-local and loopback addresses direct.
-	// Nil means true.
-	BypassLAN *bool `json:"bypass_lan,omitempty"`
-	// Lists are applied in order; the first match wins.
-	Lists []RouteList `json:"lists,omitempty"`
-}
-
-// RouteList is a set of domains and networks with an action. Domains use
-// xray notation: "example.com" (the domain and its subdomains),
-// "full:example.com", "keyword:abc", "regexp:..."; plain names are
-// normalised to "domain:".
-type RouteList struct {
-	Name    string   `json:"name,omitempty"`
-	Action  string   `json:"action,omitempty"` // empty: derived from Mode
-	Domains []string `json:"domains,omitempty"`
-	CIDRs   []string `json:"cidrs,omitempty"`
-}
-
-// LANBypass reports whether private addresses go direct.
-func (r Routing) LANBypass() bool { return r.BypassLAN == nil || *r.BypassLAN }
-
-// ListAction is the effective action of a list under the routing mode.
-func (r Routing) ListAction(l RouteList) string {
-	if l.Action != "" {
-		return l.Action
-	}
-	if r.Mode == RouteOnlyLists {
-		return ActionProxy
-	}
-	if r.Mode == RouteExceptLists {
-		return ActionDirect
-	}
-	return ActionProxy
-}
-
-// DefaultAction is where traffic matching no list goes.
-func (r Routing) DefaultAction() string {
-	if r.Mode == RouteOnlyLists {
-		return ActionDirect
-	}
-	return ActionProxy
-}
-
 // Parse decodes and validates a profile.
 func Parse(data []byte) (*Profile, error) {
 	var p Profile
@@ -173,29 +113,8 @@ func (p *Profile) Validate() error {
 			return fmt.Errorf("profile: dns: %w", err)
 		}
 	}
-	switch p.Routing.Mode {
-	case "", RouteAll, RouteExceptLists, RouteOnlyLists:
-	default:
-		return fmt.Errorf("profile: unknown routing mode %q", p.Routing.Mode)
-	}
-	for _, l := range p.Routing.Lists {
-		switch l.Action {
-		case "", ActionProxy, ActionDirect, ActionBlock:
-		default:
-			return fmt.Errorf("profile: list %q: unknown action %q", l.Name, l.Action)
-		}
-		for _, c := range l.CIDRs {
-			if _, err := netip.ParsePrefix(c); err != nil {
-				if _, err2 := netip.ParseAddr(c); err2 != nil {
-					return fmt.Errorf("profile: list %q: bad CIDR %q", l.Name, c)
-				}
-			}
-		}
-		for _, d := range l.Domains {
-			if strings.TrimSpace(d) == "" || strings.HasPrefix(d, "geosite:") || strings.HasPrefix(d, "ext:") {
-				return fmt.Errorf("profile: list %q: unsupported domain entry %q", l.Name, d)
-			}
-		}
+	if err := p.Routing.validate(); err != nil {
+		return fmt.Errorf("profile: routing: %w", err)
 	}
 	return nil
 }

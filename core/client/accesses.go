@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -97,7 +98,10 @@ type Accesses struct {
 	opMu    sync.Mutex
 	mu      sync.Mutex
 	clients map[string]*Client
-	tunnel  tunnelFunc // nil: each client's default
+	// listMu serializes storing list files with pruning them (taken
+	// before mu): a file saved for settings not yet written is not pruned.
+	listMu sync.Mutex
+	tunnel tunnelFunc // nil: each client's default
 }
 
 // OpenAccesses opens the access list in dir (the store data keeps the
@@ -195,7 +199,7 @@ func (a *Accesses) clientLocked(id string) *Client {
 		return c
 	}
 	d := filepath.Join(a.dir, id)
-	c := &Client{dir: d, keys: a.keys(d), data: a.data, tunnel: engineTunnel, now: a.now}
+	c := &Client{dir: d, keys: a.keys(d), data: a.data, tunnel: engineTunnel, now: a.now, listsDir: filepath.Join(a.dir, ListsDir)}
 	if a.tunnel != nil {
 		c.tunnel = a.tunnel
 	}
@@ -284,13 +288,14 @@ func (a *Accesses) Remove(id string) (string, error) {
 	a.opMu.Lock()
 	defer a.opMu.Unlock()
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	x, err := a.readIndex()
 	if err != nil {
+		a.mu.Unlock()
 		return "", err
 	}
 	i := x.find(id)
 	if i < 0 {
+		a.mu.Unlock()
 		return "", ErrNoAccess
 	}
 	x.Accesses = append(x.Accesses[:i], x.Accesses[i+1:]...)
@@ -303,12 +308,68 @@ func (a *Accesses) Remove(id string) (string, error) {
 	// The index first: a crash before the directory is gone leaves an
 	// orphan that the next open deletes, never an entry without data.
 	if err := a.writeIndex(x); err != nil {
+		a.mu.Unlock()
 		return "", err
 	}
 	c := a.clientLocked(id)
 	delete(a.clients, id)
 	c.forget()
+	a.mu.Unlock()
+	a.PruneLists()
 	return x.Active, nil
+}
+
+// WithLists runs fn (storing list files and the settings that refer to
+// them) so that no pruning runs meanwhile, then prunes.
+func (a *Accesses) WithLists(fn func() error) error {
+	a.listMu.Lock()
+	err := fn()
+	a.listMu.Unlock()
+	a.PruneLists()
+	return err
+}
+
+// PruneLists deletes the list files no access refers to.
+func (a *Accesses) PruneLists() {
+	a.listMu.Lock()
+	defer a.listMu.Unlock()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if x, err := a.readIndex(); err == nil {
+		a.pruneListsLocked(x)
+	}
+}
+
+// pruneListsLocked deletes the list files no access of x refers to; if an
+// access's settings cannot be read, nothing is deleted.
+func (a *Accesses) pruneListsLocked(x *index) {
+	dir := filepath.Join(a.dir, ListsDir)
+	ents, err := os.ReadDir(dir)
+	if err != nil || len(ents) == 0 {
+		return
+	}
+	used := map[string]bool{}
+	ids := make([]string, 0, len(x.Accesses)+1)
+	for _, e := range x.Accesses {
+		ids = append(ids, e.ID)
+	}
+	if x.Pending != nil {
+		ids = append(ids, x.Pending.ID)
+	}
+	for _, id := range ids {
+		s, err := a.clientLocked(id).Routing()
+		if err != nil {
+			return
+		}
+		for _, l := range s.Lists {
+			used[l.File] = true
+		}
+	}
+	for _, e := range ents {
+		if !used[e.Name()] && !e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+			os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
 }
 
 // forget deletes the client's directory and makes later saves fail (a

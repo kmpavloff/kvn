@@ -23,6 +23,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -178,7 +179,8 @@ func serveTLS(l net.Listener, cert tls.Certificate) {
 }
 
 // serveDNS answers A queries with FakeIP and everything else with an
-// empty NOERROR, over TCP.
+// empty NOERROR, over TCP; a name whose first label is "servfail" gets
+// SERVFAIL (a tunnel resolver that fails).
 func serveDNS(l net.Listener, queries chan struct{}) {
 	for {
 		c, err := l.Accept()
@@ -209,12 +211,17 @@ func serveDNS(l net.Listener, queries chan struct{}) {
 				case queries <- struct{}{}:
 				default:
 				}
-				b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: h.ID, Response: true, RecursionAvailable: true})
+				fail := strings.HasPrefix(q.Name.String(), "servfail.")
+				hdr := dnsmessage.Header{ID: h.ID, Response: true, RecursionAvailable: true}
+				if fail {
+					hdr.RCode = dnsmessage.RCodeServerFailure
+				}
+				b := dnsmessage.NewBuilder(nil, hdr)
 				b.EnableCompression()
 				b.StartQuestions()
 				b.Question(q)
 				b.StartAnswers()
-				if q.Type == dnsmessage.TypeA {
+				if q.Type == dnsmessage.TypeA && !fail {
 					var a [4]byte
 					copy(a[:], FakeIP.To4())
 					b.AResource(dnsmessage.ResourceHeader{Name: q.Name, Class: dnsmessage.ClassINET, TTL: 60}, dnsmessage.AResource{A: a})

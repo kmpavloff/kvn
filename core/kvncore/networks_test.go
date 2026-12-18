@@ -456,6 +456,17 @@ func TestStorageV3Written(t *testing.T) {
 	if got := snapshot3(t, a, b); got != string(want) {
 		t.Fatalf("format 3 data as this core shows it:\n%s\nas written:\n%s", got, want)
 	}
+	// Split tunnelling settings (docs/M5.md, 5) are optional files of the
+	// same format: without them the defaults, and nothing is written.
+	var rg routingResult
+	b.must("routing.get", nil, &rg)
+	if rg.Mode != "network" || rg.ModeEffective != "all" || len(rg.Device.Rules) != 0 || len(rg.Device.Lists) != 0 {
+		t.Fatalf("routing of a format 3 access: %+v", rg)
+	}
+	if p := vpnConfig(t, b); p.Routing.Split() {
+		t.Fatalf("engine routing of a format 3 access: %+v", p.Routing)
+	}
+	sameBytes(t, "client app after routing.get", origB, files(t, dirB))
 	nla, nlb := a.listOf(), b.listOf()
 	if len(nla.Networks) != 1 || nla.Networks[0].Role != "main" || nla.Networks[0].Servers != 1 || nla.Networks[0].Name != "fam-q7Zx" ||
 		!nla.Networks[0].Active || len(nlb.Networks) != 0 {

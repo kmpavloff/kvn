@@ -107,6 +107,8 @@ type Client struct {
 	data   secret.Store
 	tunnel tunnelFunc
 	now    func() time.Time
+	// listsDir holds list files (routing.go); empty: dir/lists.
+	listsDir string
 
 	mu        sync.Mutex // the state on disk
 	refreshMu sync.Mutex // one refresh at a time (taken before mu)
@@ -882,7 +884,8 @@ func (c *Client) State() (string, error) {
 }
 
 // EngineProfile returns the engine profile (JSON, see package profile)
-// with the device's credentials, from the verified records.
+// with the device's credentials, from the verified records, and the
+// compiled routing of the access's settings (routing.go).
 func (c *Client) EngineProfile() (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -898,6 +901,10 @@ func (c *Client) EngineProfile() (string, error) {
 	p, _, err := engineProfile(view, s.DeviceID, false, s.lastWorking())
 	if err != nil {
 		return "", err
+	}
+	p.Routing = c.engineRoutingLocked()
+	if p.Validate() != nil {
+		p.Routing = profile.Routing{} // not expected: compiled rules are valid
 	}
 	b, err := p.JSON()
 	return string(b), err

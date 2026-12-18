@@ -2,11 +2,18 @@
 // accepted by infra/conf) from a kvn profile.
 //
 // Invariants (covered by tests):
-//   - DNS: every query the engine answers is resolved through the tunnel.
-//     Upstreams are IP literals (no bootstrap lookup), xray's own DNS
-//     traffic is routed to the proxy outbound, in TUN mode port 53 is
-//     hijacked to the DNS outbound, and queries that outbound does not
-//     answer itself are forwarded over TCP through the proxy outbound.
+//   - DNS: in TUN mode port 53 is hijacked to the DNS outbound; A and AAAA
+//     queries are answered by xray's DNS client, other queries are
+//     forwarded over TCP through the proxy outbound. Without split routing
+//     (profile.Routing.Split) every name is resolved through the tunnel:
+//     upstreams are IP literals (no bootstrap lookup) and xray's own DNS
+//     traffic is routed to the proxy outbound — exactly the M2 config. With
+//     split routing (docs/M5.md, 8.2) a name is resolved by the resolver of
+//     the way its connection takes: the first profile rule whose domains
+//     match it picks the tunnel resolver (proxy, block) or the local one
+//     (direct), and a name no rule matches goes to the resolver of the
+//     default action. A name a rule matches is never sent to the other
+//     resolver, not even when its own fails.
 //   - No logging of destinations by default: no access log, no DNS log,
 //     and the error log goes through the engine's redacting sink.
 //   - Traffic counters for the proxy and direct outbounds are enabled.
@@ -17,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -25,16 +33,20 @@ import (
 
 // Tags used in the generated config.
 const (
-	TagProxy   = "proxy"
-	TagDirect  = "direct"
-	TagBlock   = "block"
-	TagDNSOut  = "dns-out"
-	TagDNS     = "dns-internal" // xray's own DNS client
-	TagTun     = "tun-in"
-	TagSocks   = "socks-in"
-	TagHTTP    = "http-in"
-	TunName    = "kvn0" // fixed: avoids net.Interfaces() lookups (fail on Android 11+)
-	DefaultMTU = 1500
+	TagProxy  = "proxy"
+	TagDirect = "direct"
+	TagBlock  = "block"
+	TagDNSOut = "dns-out"
+	TagDNS    = "dns-internal" // xray's own DNS client
+	// The DNS client's queries to the tunnel and the local resolver (split
+	// routing): routed to the proxy and the direct outbound.
+	TagDNSProxy  = "dns-proxy"
+	TagDNSDirect = "dns-direct"
+	TagTun       = "tun-in"
+	TagSocks     = "socks-in"
+	TagHTTP      = "http-in"
+	TunName      = "kvn0" // fixed: avoids net.Interfaces() lookups (fail on Android 11+)
+	DefaultMTU   = 1500
 )
 
 // Mode is the inbound side of the engine.
@@ -62,15 +74,22 @@ type Options struct {
 	MTU int
 	// LogLevel: "none" (default), "error", "warning", "info", "debug".
 	LogLevel string
+	// TunDNS is the address of the DNS server the platform gives the TUN
+	// (ModeTUN; empty: not known). Port 53 to any address is answered by
+	// the engine anyway; with the address known, TCP 853 to it (DNS over
+	// TLS, which the engine cannot answer) is refused at once, so systems
+	// that try it first fall back to plain DNS (docs/M5.md, 8.2).
+	TunDNS string
+	// DirectDNS are the addresses of the local network's resolvers
+	// (profile.ParseDirectDNS) for names that go direct, reached through the
+	// direct outbound; empty: the system resolver ("localhost" in xray: Go's
+	// resolver in the engine's process, which on Android is outside the
+	// VPN). Only used with split routing.
+	DirectDNS []netip.AddrPort
 }
 
 // LANCIDRs are the networks sent direct when the profile bypasses LAN.
-// Listed explicitly so no geoip.dat is needed.
-var LANCIDRs = []string{
-	"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-	"172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "255.255.255.255/32",
-	"::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
-}
+var LANCIDRs = profile.LANCIDRs
 
 type obj = map[string]any
 
@@ -97,21 +116,31 @@ func Build(p *profile.Profile, o Options) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	var tunDNS string
+	if o.TunDNS != "" {
+		a, err := netip.ParseAddr(o.TunDNS)
+		if err != nil || a.Zone() != "" {
+			return nil, fmt.Errorf("xrayconf: TUN DNS %q is not an IP address", o.TunDNS)
+		}
+		tunDNS = a.Unmap().String()
+	}
 	dnsServers := p.DNS.Servers
 	if len(dnsServers) == 0 {
 		dnsServers = profile.DefaultDNS
 	}
+	var dns obj
+	if p.Routing.Split() {
+		dns = obj{"servers": splitDNSServers(p.Routing, dnsServers, o.DirectDNS), "queryStrategy": "UseIP", "tag": TagDNS}
+	} else {
+		dns = obj{"servers": dnsServers, "queryStrategy": "UseIP", "tag": TagDNS}
+	}
 
 	cfg := obj{
-		"log": obj{"loglevel": logLevel, "access": "none", "dnsLog": false},
-		"dns": obj{
-			"servers":       dnsServers,
-			"queryStrategy": "UseIP",
-			"tag":           TagDNS,
-		},
+		"log":       obj{"loglevel": logLevel, "access": "none", "dnsLog": false},
+		"dns":       dns,
 		"inbounds":  inbounds,
 		"outbounds": buildOutbounds(srv.VLESS, dnsServers[0]),
-		"routing":   obj{"domainStrategy": "AsIs", "rules": buildRules(p.Routing, o.Mode)},
+		"routing":   obj{"domainStrategy": "AsIs", "rules": buildRules(p.Routing, o.Mode, tunDNS)},
 		"stats":     obj{},
 		"policy": obj{
 			"system": obj{"statsOutboundUplink": true, "statsOutboundDownlink": true},
@@ -245,6 +274,9 @@ func buildOutbounds(v *profile.VLESS, firstDNS string) []any {
 	}
 }
 
+// TagFor is the outbound tag of a rule action.
+func TagFor(action string) string { return outboundFor(action) }
+
 func outboundFor(action string) string {
 	switch action {
 	case profile.ActionDirect:
@@ -256,29 +288,114 @@ func outboundFor(action string) string {
 	}
 }
 
-func buildRules(r profile.Routing, mode Mode) []any {
+func buildRules(r profile.Routing, mode Mode, tunDNS string) []any {
 	var rules []any
 	if mode == ModeTUN {
 		rules = append(rules, obj{"inboundTag": []string{TagTun}, "port": "53", "outboundTag": TagDNSOut})
+		if tunDNS != "" {
+			// Before the LAN rule (the TUN DNS address is usually a private
+			// one): DNS over TLS to it gets no answer from the engine, so it
+			// is refused at once instead of timing out.
+			rules = append(rules, obj{"inboundTag": []string{TagTun}, "ip": []string{tunDNS}, "port": "853", "network": "tcp", "outboundTag": TagBlock})
+		}
 	}
-	// xray's own DNS queries always go through the tunnel, whatever the
-	// route lists say.
-	rules = append(rules, obj{"inboundTag": []string{TagDNS}, "outboundTag": TagProxy})
+	if r.Split() {
+		// The DNS client's queries take the way of the names they resolve
+		// (splitDNSServers); untagged ones (none expected) go through the
+		// tunnel.
+		rules = append(rules,
+			obj{"inboundTag": []string{TagDNS, TagDNSProxy}, "outboundTag": TagProxy},
+			obj{"inboundTag": []string{TagDNSDirect}, "outboundTag": TagDirect})
+	} else {
+		// xray's own DNS queries always go through the tunnel.
+		rules = append(rules, obj{"inboundTag": []string{TagDNS}, "outboundTag": TagProxy})
+	}
 	if r.LANBypass() {
 		rules = append(rules, obj{"ip": LANCIDRs, "outboundTag": TagDirect})
 	}
-	for _, l := range r.Lists {
-		out := outboundFor(r.ListAction(l))
-		if len(l.Domains) > 0 {
-			rules = append(rules, obj{"domain": normaliseDomains(l.Domains), "outboundTag": out})
+	for _, rule := range r.Rules {
+		out := outboundFor(rule.Action)
+		if len(rule.Domains) > 0 {
+			rules = append(rules, obj{"domain": normaliseDomains(rule.Domains), "outboundTag": out})
 		}
-		if len(l.CIDRs) > 0 {
-			rules = append(rules, obj{"ip": l.CIDRs, "outboundTag": out})
+		if len(rule.CIDRs) > 0 {
+			rules = append(rules, obj{"ip": rule.CIDRs, "outboundTag": out})
 		}
 	}
 	// Explicit default, so the outbound order does not matter.
 	rules = append(rules, obj{"network": "tcp,udp", "outboundTag": outboundFor(r.DefaultAction())})
 	return rules
+}
+
+// splitDNSServers are the DNS client's servers with split routing: one
+// per group of consecutive rules whose names take the same resolver, in
+// rule order, then the servers of the default action.
+//
+// xray asks, in config order, every server whose domains match the name,
+// then the servers without skipFallback, until one answers with an
+// address. So each group server has skipFallback (it is never asked for
+// other names) and finalQuery (once a group matches, no later server is
+// asked): a name a proxy rule matches never reaches the local resolver,
+// not even when the tunnel does not answer, and a name a direct rule
+// matches is answered by the local resolver only — an empty AAAA answer
+// there (a network without IPv6) does not send it on to the tunnel, whose
+// answer would be the view from abroad. Groups after the last one that
+// differs from the default are left out: their names reach the default
+// resolver all the same, and every domain in a DNS server costs memory
+// (docs/M5.md, 9).
+func splitDNSServers(r profile.Routing, tunnel []string, direct []netip.AddrPort) []any {
+	type group struct {
+		local   bool
+		domains []string
+	}
+	var groups []group
+	for _, rule := range r.Rules {
+		if len(rule.Domains) == 0 {
+			continue
+		}
+		local := rule.Action == profile.ActionDirect
+		if n := len(groups); n > 0 && groups[n-1].local == local {
+			groups[n-1].domains = append(groups[n-1].domains, rule.Domains...)
+			continue
+		}
+		groups = append(groups, group{local: local, domains: append([]string(nil), rule.Domains...)})
+	}
+	defLocal := r.DefaultAction() == profile.ActionDirect
+	for len(groups) > 0 && groups[len(groups)-1].local == defLocal {
+		groups = groups[:len(groups)-1]
+	}
+	localServer := func() obj {
+		if len(direct) == 0 {
+			return obj{"address": "localhost", "tag": TagDNSDirect}
+		}
+		return obj{"address": direct[0].Addr().String(), "port": direct[0].Port(), "tag": TagDNSDirect}
+	}
+	var out []any
+	for _, g := range groups {
+		var s obj
+		if g.local {
+			s = localServer()
+		} else {
+			s = obj{"address": tunnel[0], "tag": TagDNSProxy}
+		}
+		s["domains"] = normaliseDomains(g.domains)
+		s["skipFallback"] = true
+		s["finalQuery"] = true
+		out = append(out, s)
+	}
+	if defLocal {
+		if len(direct) == 0 {
+			out = append(out, localServer())
+		}
+		for _, d := range direct {
+			out = append(out, obj{"address": d.Addr().String(), "port": d.Port(), "tag": TagDNSDirect})
+		}
+	} else {
+		for _, t := range tunnel {
+			out = append(out, obj{"address": t, "tag": TagDNSProxy})
+		}
+	}
+	return out
 }
 
 func normaliseDomains(in []string) []string {

@@ -28,7 +28,21 @@ var protection struct {
 
 // SetSocketProtector sets the process-wide protector (nil removes it).
 // Call before Start.
+//
+// Once a protector was set, xray's system resolver ("localhost" DNS
+// server, used for names that go direct when the platform passes no
+// direct_dns) switches for the life of the process from the platform's
+// resolver to Go's own, which on Android has no configuration (no
+// /etc/resolv.conf) and asks 127.0.0.1:53: on Android, names that go
+// direct then do not resolve. The kvn app sets no protector (it excludes
+// itself from its VPN); nil before any protector registers nothing.
 func SetSocketProtector(protector SocketProtector) {
+	if protector == nil {
+		protection.Lock()
+		protection.p = nil
+		protection.Unlock()
+		return
+	}
 	protection.once.Do(func() {
 		// xray's controllers cannot be removed, so register one that
 		// forwards to the current protector.

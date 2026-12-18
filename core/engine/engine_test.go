@@ -8,11 +8,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"kvn/core/internal/xraytest"
 	"kvn/core/profile"
@@ -363,5 +365,58 @@ func TestDialMode(t *testing.T) {
 	}
 	if _, err := e.DialContext(context.Background(), "udp", "x:53"); err == nil {
 		t.Fatal("udp dial accepted")
+	}
+}
+
+// heapAfterGC is the live Go heap after collections (cleanups of weak
+// caches run between them).
+func heapAfterGC() int64 {
+	for range 4 {
+		runtime.GC()
+		time.Sleep(20 * time.Millisecond)
+	}
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return int64(m.HeapAlloc)
+}
+
+// After Stop the memory of the rules is released at once, not at the next
+// start (docs/M5.md, 9): xray keeps the last instance's DNS client and
+// outbound manager in package variables (transport/internet), and the
+// engine clears them when no engine runs.
+func TestStopReleasesMemory(t *testing.T) {
+	srv := xraytest.Start(t)
+	p, err := profile.FromLinks(srv.Link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := profile.Rule{Action: profile.ActionDirect}
+	for i := range 100000 {
+		r.Domains = append(r.Domains, fmt.Sprintf("domain:site%d.example%d.ru", i, i%97))
+	}
+	for i := range 20000 {
+		r.CIDRs = append(r.CIDRs, fmt.Sprintf("10.%d.%d.0/24", i>>8%256, i%256))
+	}
+	p.Routing = profile.Routing{Rules: []profile.Rule{r}}
+	b, _ := p.JSON()
+	pj := string(b)
+	p, r, b = nil, profile.Rule{}, nil
+	base := heapAfterGC()
+	e := New(nil)
+	for cycle := range 2 {
+		if err := e.Start(pj, &Options{Mode: ModeProxy, SocksListen: freePort(t)}); err != nil {
+			t.Fatal(err)
+		}
+		inst := weak.Make(e.inst)
+		runningHeap := heapAfterGC()
+		e.Stop()
+		stopped := heapAfterGC()
+		t.Logf("cycle %d: heap %d MB before, %d MB running, %d MB after Stop", cycle, base>>20, runningHeap>>20, stopped>>20)
+		if runningHeap-base < 30<<20 {
+			t.Fatalf("the rules took only %d MB: the check measures nothing", (runningHeap-base)>>20)
+		}
+		if inst.Value() != nil || stopped-base > 8<<20 {
+			t.Fatalf("after Stop: instance alive %v, heap %d MB over the start", inst.Value() != nil, (stopped-base)>>20)
+		}
 	}
 }

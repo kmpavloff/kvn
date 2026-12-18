@@ -1,0 +1,93 @@
+package vpnhost
+
+import (
+	"testing"
+	"time"
+
+	"kvn/core/profile"
+)
+
+func withRouting(t *testing.T, pj string, r profile.Routing) string {
+	t.Helper()
+	p, err := profile.Parse([]byte(pj))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Routing = r
+	b, _ := p.JSON()
+	return string(b)
+}
+
+// New routing rules restart the engine with the same server (a new run,
+// the same TUN) without vpn.server; the same rules restart nothing; new
+// local resolvers restart it only with split routing. Candidate checks get
+// the profile without rules.
+func TestRulesChangeRestartsQuietly(t *testing.T) {
+	x := newHarness(t)
+	x.net.set("vless:a", ProbeUp, true)
+	x.net.set("vless:b", ProbeUp, true)
+	base := testProfile(t, "a", "b")
+	x.start(base, nil)
+	run := func() int { x.h.mu.Lock(); defer x.h.mu.Unlock(); return x.h.sess.run }
+	servers := len(x.ev.of("vpn.server"))
+	split := profile.Routing{Default: profile.ActionDirect, Rules: []profile.Rule{{Action: profile.ActionProxy, Domains: []string{"domain:blocked.example"}}}}
+
+	if err := x.h.UpdateProfile(withRouting(t, base, split)); err != nil {
+		t.Fatal(err)
+	}
+	if run() != 1 || x.current() != "vless:a" || x.h.RunningProfile().Routing.DefaultAction() != profile.ActionDirect {
+		t.Fatalf("run %d server %s routing %+v", run(), x.current(), x.h.RunningProfile().Routing)
+	}
+	if err := x.h.UpdateProfile(withRouting(t, base, split)); err != nil || run() != 1 {
+		t.Fatalf("same rules: run %d, %v", run(), err)
+	}
+	if err := x.h.SetDirectDNS("192.0.2.53"); err != nil || run() != 2 {
+		t.Fatalf("direct_dns with split routing: run %d, %v", run(), err)
+	}
+	if err := x.h.SetDirectDNS("192.0.2.53"); err != nil || run() != 2 {
+		t.Fatalf("same direct_dns: run %d, %v", run(), err)
+	}
+	if err := x.h.UpdateProfile(base); err != nil || run() != 3 || x.h.RunningProfile().Routing.Split() {
+		t.Fatalf("rules removed: run %d, %v", run(), err)
+	}
+	if err := x.h.SetDirectDNS(""); err != nil || run() != 3 {
+		t.Fatalf("direct_dns without split routing: run %d, %v", run(), err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := len(x.ev.of("vpn.server")); n != servers {
+		t.Fatalf("vpn.server events after rule changes: %d -> %d", servers, n)
+	}
+	if st := x.h.Status(); st.State != "running" || st.Server.Reason != ReasonStart {
+		t.Fatalf("status %+v", st)
+	}
+
+	// Candidate checks: no rules in their short tunnels.
+	x.h.UpdateProfile(withRouting(t, base, split))
+	if p, _ := profile.Parse([]byte(single(x.h.RunningProfile(), x.h.RunningProfile().Servers[1]))); p.Routing.Split() {
+		t.Fatalf("candidate profile with rules: %+v", p.Routing)
+	}
+}
+
+func TestStartRequestDNSFields(t *testing.T) {
+	x := newHarness(t)
+	pj := testProfile(t, "a")
+	for name, req := range map[string]StartRequest{
+		"tun_dns in proxy mode": {Mode: "proxy", SocksListen: freePort(t), TunDNS: "172.19.0.2"},
+		"tun_dns name":          {Mode: "tun", TunFd: 3, TunDNS: "dns.example"},
+		"direct_dns name":       {Mode: "proxy", SocksListen: freePort(t), DirectDNS: []string{"dns.example"}},
+	} {
+		if _, err := x.h.Start(req, pj, SourceRequest); codeOf(err) != "bad_request" {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	st, err := x.h.Start(StartRequest{Mode: "proxy", SocksListen: freePort(t), StatsIntervalSec: -1, DirectDNS: []string{"192.0.2.53", "[2001:db8::53]:5353"}}, pj, SourceRequest)
+	if err != nil || st.State != "running" {
+		t.Fatalf("start with direct_dns: %v", err)
+	}
+	x.h.mu.Lock()
+	dd := x.h.sess.opts.DirectDNS
+	x.h.mu.Unlock()
+	if dd != "192.0.2.53,[2001:db8::53]:5353" {
+		t.Fatalf("engine direct_dns %q", dd)
+	}
+}

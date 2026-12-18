@@ -27,6 +27,9 @@ const (
 	ReasonFailover = "failover" // the previous server stopped answering
 	ReasonUser     = "user"     // vpn.select
 	ReasonProfile  = "profile"  // the previous server left the profile, or its settings changed
+	// reasonRules: the same server, new routing rules, DNS settings or
+	// local resolvers; not a server change, so no vpn.server event.
+	reasonRules = "rules"
 )
 
 // Candidate check results (Candidate.State).
@@ -187,10 +190,14 @@ func withFirst(p *profile.Profile, id string) string {
 	return string(b)
 }
 
-// single is the profile with only srv, as JSON (a candidate check).
+// single is the profile with only srv, as JSON (a candidate check). The
+// check only dials through the tunnel (the proxy outbound, whatever the
+// rules say), so the routing rules are left out: a short tunnel does not
+// build matchers for large lists.
 func single(p *profile.Profile, srv profile.Server) string {
 	q := *p
 	q.Servers = []profile.Server{srv}
+	q.Routing = profile.Routing{}
 	b, _ := q.JSON()
 	return string(b)
 }
@@ -322,7 +329,9 @@ func (h *Host) restartLocked(s *session, id, reason string) error {
 		s.autoAt = now
 	}
 	h.startMonitorLocked(s)
-	h.emitServerLocked(s, "")
+	if reason != reasonRules {
+		h.emitServerLocked(s, "")
+	}
 	return err
 }
 
@@ -499,6 +508,7 @@ func (h *Host) UpdateProfile(profileJSON string) error {
 		o := s.servers[k]
 		old = &o
 	}
+	sameRules := reflect.DeepEqual(s.prof.Routing, p.Routing) && reflect.DeepEqual(s.prof.DNS, p.DNS)
 	s.prof, s.servers = p, servers
 	k := find(servers, s.cur)
 	if s.pinned && k < 0 {
@@ -507,7 +517,12 @@ func (h *Host) UpdateProfile(profileJSON string) error {
 	}
 	switch {
 	case k >= 0 && old != nil && reflect.DeepEqual(old.VLESS, servers[k].VLESS):
-		return nil
+		if sameRules {
+			return nil
+		}
+		// Only the rules changed: the engine restarts with the same server
+		// in the same TUN (docs/M5.md, 11).
+		return h.restartLocked(s, s.cur, reasonRules)
 	case k >= 0:
 		return h.restartLocked(s, s.cur, ReasonProfile)
 	}
@@ -522,6 +537,23 @@ func (h *Host) UpdateProfile(profileJSON string) error {
 		h.switchTo(run, id, ReasonProfile)
 	}()
 	return nil
+}
+
+// SetDirectDNS sets the local resolvers of a running VPN (vpn.update
+// direct_dns, engine.Options.DirectDNS form) and restarts the engine with
+// them if they changed and the profile has split routing.
+func (h *Host) SetDirectDNS(dd string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := h.sess
+	if s == nil || s.opts.DirectDNS == dd {
+		return nil
+	}
+	s.opts.DirectDNS = dd
+	if !s.prof.Routing.Split() {
+		return nil
+	}
+	return h.restartLocked(s, s.cur, reasonRules)
 }
 
 // UpdateRequestProfile is vpn.update: a new profile for a VPN started

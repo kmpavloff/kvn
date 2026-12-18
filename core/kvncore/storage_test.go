@@ -298,10 +298,19 @@ func TestStorageSealed(t *testing.T) {
 	p.a.must("usage.list", nil, nil)
 	p.b.must("profile.refresh", nil, nil)
 	p.b.must("vpn.select", map[string]any{"server": ""}, nil)
+	// Split tunnelling settings and an imported list (docs/M5.md, 5): which
+	// sites go around the VPN is personal.
+	p.b.must("routing.set", map[string]any{"mode": "except", "rules": []map[string]string{{"entry": "bank-x4Qz.example.ru", "action": "direct"}},
+		"lists": []map[string]any{{"id": "l", "name": "list-p2Vb", "action": "direct", "enabled": true, "text": "site-h8Nc.example.org\n"}}}, nil)
+	p.secrets = append(p.secrets, "bank-x4Qz", "list-p2Vb", "site-h8Nc")
 	before := snapshot(t, p)
+	_, routingBefore := p.b.call("routing.get", nil)
 	p.reopen(t)
 	if after := snapshot(t, p); after != before {
 		t.Fatalf("after reopen:\n%s\nbefore:\n%s", after, before)
+	}
+	if _, routingAfter := p.b.call("routing.get", nil); routingAfter != routingBefore || !strings.Contains(routingAfter, `"active":true`) {
+		t.Fatalf("routing after reopen:\n%s\nbefore:\n%s", routingAfter, routingBefore)
 	}
 	for _, d := range []struct {
 		dir string
@@ -312,7 +321,7 @@ func TestStorageSealed(t *testing.T) {
 	}
 	// The sealed base names are unique (the name is what is authenticated).
 	seen := map[string]bool{checkFile: true, "admin.key": true, "cluster_ssh": true, "recovery.key": true, "join.key": true, "join_ssh": true,
-		"device.key": true, "accesses.json": true, "networks.json": true}
+		"device.key": true, "accesses.json": true, "networks.json": true, "routing.json": true}
 	for _, rel := range legacyDataFiles() {
 		if seen[filepath.Base(rel)] {
 			t.Fatalf("sealed base name %s used twice", filepath.Base(rel))

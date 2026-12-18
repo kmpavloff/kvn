@@ -82,8 +82,8 @@ func client(args []string) {
 	dump := fs.Bool("dump", false, "print goroutines at the end")
 	heapOut := fs.String("heap", "", "write a heap profile at the end to this file")
 	cycles := fs.Int("cycles", 0, "start and stop the engine this many times first (retention check)")
-	domains := fs.Int("domains", 0, "add a direct route list with this many domains")
-	cidrs := fs.Int("cidrs", 0, "add this many CIDRs to the route list")
+	domains := fs.Int("domains", 0, "add a direct rule with this many domains")
+	cidrs := fs.Int("cidrs", 0, "add this many CIDRs to the rule")
 	fs.Parse(args)
 	if *link == "" {
 		*link = readLine()
@@ -179,21 +179,22 @@ func client(args []string) {
 	}
 }
 
-// withRouteList adds a synthetic "everything except the list" route list,
-// like the Russian presets of spec 10.1.
+// withRouteList adds a synthetic "everything except the list" rule (a
+// direct rule, proxy by default), like the Russian presets of docs/M5.md 7.
+// The domains are also in the DNS servers (split routing, docs/M5.md 8.2).
 func withRouteList(prof string, domains, cidrs int) string {
 	p, err := profile.Parse([]byte(prof))
 	if err != nil {
 		log.Fatal(err)
 	}
-	l := profile.RouteList{Name: "bench"}
+	l := profile.Rule{Action: profile.ActionDirect}
 	for i := range domains {
 		l.Domains = append(l.Domains, fmt.Sprintf("site%d.example%d.ru", i, i%97))
 	}
 	for i := range cidrs {
 		l.CIDRs = append(l.CIDRs, fmt.Sprintf("%d.%d.%d.0/24", 11+i>>16%200, i>>8%256, i%256))
 	}
-	p.Routing = profile.Routing{Mode: profile.RouteExceptLists, Lists: []profile.RouteList{l}}
+	p.Routing = profile.Routing{Rules: []profile.Rule{l}}
 	b, _ := p.JSON()
 	return string(b)
 }
