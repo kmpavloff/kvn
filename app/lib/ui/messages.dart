@@ -1,3 +1,5 @@
+import 'package:intl/intl.dart';
+
 import '../core/kvn_core.dart';
 import '../l10n/app_localizations.dart';
 import 'format.dart';
@@ -65,7 +67,29 @@ String errorText(AppLocalizations l, Object error) {
     ErrorCode.vpnUnavailable => l.errVpnUnavailable,
     ErrorCode.accessDenied => l.errAccessDenied,
     ErrorCode.closed => l.errClosed,
+    ErrorCode.limitExceeded => routingLimitText(l, error.message),
+    ErrorCode.listInvalid => l.errListInvalid,
     _ => l.errFailed,
+  };
+}
+
+/// A split tunnelling limit (`limit_exceeded`) in plain words. The core's
+/// message names the limit as "N what, more than the limit of M"
+/// (profile.LimitError); an unknown one gets the general sentence.
+String routingLimitText(AppLocalizations l, String message) {
+  final m = RegExp(r'(\d+) ([a-z ]+), more than the limit of (\d+)').firstMatch(message);
+  if (m == null) return l.errLimitExceeded;
+  final max = int.parse(m.group(3)!);
+  final n = NumberFormat.decimalPattern(l.localeName).format(max);
+  return switch (m.group(2)) {
+    'domains' => l.limitDomains(n),
+    'cidrs' => l.limitCidrs(n),
+    'keyword entries' => l.limitKeywords(n),
+    'regexp entries' => l.limitRegexps(n),
+    'entries in my sites' => l.limitRules(n),
+    'lists' => l.limitLists(n),
+    'bytes' => l.limitFile(formatBytes(l, max)),
+    _ => l.errLimitExceeded,
   };
 }
 

@@ -33,10 +33,15 @@ import java.util.concurrent.Executors
  * - All IPv4 goes into the TUN; IPv6 gets no address or route, so Android
  *   blocks it on the VPN network (no leak, and no AAAA lookups that a node
  *   without IPv6 could not serve).
- * - DNS: the TUN's resolver is a public address routed into the tunnel;
- *   the engine answers every port-53 query itself, over DoH through the
- *   tunnel; Android's opportunistic DNS over TLS to that address also goes
- *   through the tunnel.
+ * - DNS (docs/M5.md, 8.2): the TUN's resolver is 172.19.0.2, inside the
+ *   TUN's own /30 (as on macOS); the engine answers every port-53 query
+ *   itself, each name by the resolver of the way its traffic goes (through
+ *   the tunnel, or the underlying network's for names that go direct with
+ *   split tunnelling). vpn.start gets the address as "tun_dns": the engine
+ *   refuses TCP 853 to it, so Android's opportunistic DNS over TLS
+ *   (Private DNS "Automatic") fails at once and falls back to plain DNS,
+ *   which the engine answers. No socket protector is set (docs/M5.md,
+ *   17.2): with one, the engine's system resolver stops working.
  * - The app itself is excluded from the VPN (addDisallowedApplication):
  *   the engine's connections to the node, its lookups of a node's host
  *   name and the temporary tunnels of profile refreshes use the
@@ -83,6 +88,10 @@ class KvnVpnService : VpnService() {
     private var clusterName = ""
     private var linkDown = false
 
+    // Split tunnelling sends some traffic direct (routing.get "direct"):
+    // the notification says so instead of "all traffic goes through".
+    private var split = false
+
     // The latest start ID (main thread writes). A stop passes the ID that
     // was current when it was asked for to stopSelf, so a connect that came
     // after it keeps the service.
@@ -103,6 +112,9 @@ class KvnVpnService : VpnService() {
             // The core moved the engine to another server (same TUN, the
             // service is not involved); logged without names or addresses.
             "vpn.server" -> Log.i(TAG, "server: " + data.optString("reason"))
+            // Split tunnelling settings changed; the core restarts the
+            // engine in the same TUN itself, the notification follows.
+            "routing.changed" -> worker.execute { onRouting() }
         }
     }
 
@@ -220,7 +232,7 @@ class KvnVpnService : VpnService() {
             null
         } ?: return fail(error(CODE_ESTABLISH, "Android did not create the VPN interface"), fromUi, startId)
 
-        val req = JSONObject().put("mode", "tun").put("tun_fd", pfd.fd).put("mtu", MTU)
+        val req = JSONObject().put("mode", "tun").put("tun_fd", pfd.fd).put("mtu", MTU).put("tun_dns", TUN_DNS)
         out = CoreHolder.call("vpn.start", req.toString())
         if (JSONObject(out).has("error")) {
             closeQuietly(pfd)
@@ -229,10 +241,11 @@ class KvnVpnService : VpnService() {
         tun = pfd
         running = true
         linkDown = false
-        Log.i(TAG, "running")
+        split = splitRouting()
+        Log.i(TAG, "running" + if (split) ", split" else "")
         wantOn(this, true)
         main.post { armWatch() }
-        notifyStatus(text(R.string.vpn_connected), text(R.string.vpn_connected_text, clusterName))
+        notifyStatus(text(R.string.vpn_connected), connectedText())
         getSystemService(NotificationManager::class.java).cancel(NOTE_STOPPED) // an old "why it stopped"
         // Access is checked by the core's link monitor: at once through
         // the tunnel (the stored state may be stale), when connections
@@ -277,20 +290,41 @@ class KvnVpnService : VpnService() {
         if (down == linkDown) return
         linkDown = down
         Log.i(TAG, "link: $state")
-        if (down) {
-            notifyStatus(text(R.string.vpn_no_link), text(R.string.vpn_no_link_text))
-        } else {
-            notifyStatus(text(R.string.vpn_connected), text(R.string.vpn_connected_text, clusterName))
-        }
+        refreshTexts()
     }
 
-    /** The app's language changed: the status notification says it anew. */
+    /** routing.changed: whether some traffic goes direct now. */
+    private fun onRouting() {
+        if (!running) return
+        val now = splitRouting()
+        if (now == split) return
+        split = now
+        Log.i(TAG, "routing: " + if (split) "split" else "all through the tunnel")
+        refreshTexts()
+    }
+
+    /**
+     * The active connection's split tunnelling sends some traffic direct
+     * (routing.get "direct"; the VPN runs the active connection). False if
+     * the core cannot tell (an unreadable settings file: the engine then
+     * runs without split tunnelling).
+     */
+    private fun splitRouting(): Boolean = try {
+        JSONObject(CoreHolder.call("routing.get", "{}")).optJSONObject("result")?.optBoolean("direct") == true
+    } catch (e: Exception) {
+        false
+    }
+
+    private fun connectedText(): String =
+        if (split) text(R.string.vpn_connected_split_text) else text(R.string.vpn_connected_text, clusterName)
+
+    /** The status notification says the current state (also anew after a language change). */
     private fun refreshTexts() {
         if (!running) return
         if (linkDown) {
             notifyStatus(text(R.string.vpn_no_link), text(R.string.vpn_no_link_text))
         } else {
-            notifyStatus(text(R.string.vpn_connected), text(R.string.vpn_connected_text, clusterName))
+            notifyStatus(text(R.string.vpn_connected), connectedText())
         }
     }
 
@@ -301,6 +335,7 @@ class KvnVpnService : VpnService() {
         tun?.let { closeQuietly(it) }
         tun = null
         running = false
+        split = false
         Log.i(TAG, "stopped" + (notice?.let { ": ${it.code}" } ?: ""))
         if (notice != null) {
             VpnNotices.post(notice)
@@ -469,11 +504,13 @@ class KvnVpnService : VpnService() {
         private const val TUN_ADDRESS = "172.19.0.1"
         private const val TUN_PREFIX = 30
 
-        // Any address routed into the TUN would do: the engine answers port
-        // 53 itself. A public one, so that Android's opportunistic DNS over
-        // TLS (port 853) also goes through the tunnel instead of to a
-        // private address that the engine sends direct.
-        private const val TUN_DNS = "1.1.1.1"
+        // The TUN's DNS server: inside the TUN's /30, so it is on the TUN's
+        // own link (never routed elsewhere, as on macOS). The engine answers
+        // port 53 to it and refuses TCP 853 (vpn.start "tun_dns"), so
+        // Private DNS "Automatic" falls back to plain DNS that the engine
+        // answers (docs/M5.md, 8.2). It is not a DoH provider Chrome knows,
+        // so Chrome does not switch to DoH by itself either.
+        private const val TUN_DNS = "172.19.0.2"
         private const val CHANNEL = "vpn"
         private const val NOTE_STATUS = 1
         private const val NOTE_STOPPED = 2

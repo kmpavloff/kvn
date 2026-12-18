@@ -10,6 +10,7 @@ import 'create_cluster.dart';
 import 'format.dart';
 import 'networks.dart';
 import 'recover.dart';
+import 'routing.dart';
 import 'theme.dart';
 
 /// The network name of a connection (or a word for a damaged one).
@@ -188,6 +189,9 @@ class _ConnectionsScreenState extends State<ConnectionsScreen> {
                       onConnectSelf: r.managed == null ? null : () => connectSelfTo(context, r.managed!),
                       onContinue: r.managed == null ? null : () => _continue(r.managed!),
                       onCheck: r.access == null ? null : () => _check(r.access!),
+                      onRouting: r.access?.state == null || !app.routingOffered
+                          ? null
+                          : () => _push(RoutingScreen(accessId: r.access!.id, networkName: accessName(l, r.access!))),
                       onRemove: r.access == null ? null : () => _remove(r.access!),
                       onLeave: r.managed == null ? null : () => leaveNetwork(context, r.managed!),
                     ),
@@ -251,6 +255,7 @@ class _NetworkTile extends StatelessWidget {
     required this.onConnectSelf,
     required this.onContinue,
     required this.onCheck,
+    required this.onRouting,
     required this.onRemove,
     required this.onLeave,
   });
@@ -266,6 +271,9 @@ class _NetworkTile extends StatelessWidget {
   final VoidCallback? onConnectSelf;
   final VoidCallback? onContinue;
   final VoidCallback? onCheck;
+
+  /// Opens "What goes through the VPN" of the connection.
+  final VoidCallback? onRouting;
   final VoidCallback? onRemove;
   final VoidCallback? onLeave;
 
@@ -306,6 +314,8 @@ class _NetworkTile extends StatelessWidget {
       if (unfinished)
         PopupMenuItem(key: Key('networks.continue.${m.id}'), value: 'continue', child: Text(l.networkContinue)),
       if (s != null) PopupMenuItem(value: 'check', child: Text(l.connectionsCheck)),
+      if (onRouting != null)
+        PopupMenuItem(key: Key('connections.routing.${a!.id}'), value: 'routing', child: Text(l.routingTitle)),
       if (a != null)
         PopupMenuItem(key: Key('connections.remove.${a.id}'), value: 'remove', child: Text(l.connectionsRemove)),
       if (m != null && m.state != 'takeover' && m.state != 'damaged')
@@ -356,6 +366,7 @@ class _NetworkTile extends StatelessWidget {
                 'connectSelf' => onConnectSelf?.call(),
                 'continue' => onContinue?.call(),
                 'check' => onCheck?.call(),
+                'routing' => onRouting?.call(),
                 'remove' => onRemove?.call(),
                 _ => onLeave?.call(),
               },

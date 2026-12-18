@@ -343,6 +343,15 @@ Future<void> _openServers(WidgetTester tester) async {
 }
 
 /// Every screen: a file name and how to get there.
+/// Split tunnelling of the scenes: everything except a bank and a list.
+FakeRouting _routing() => FakeRouting(
+  mode: 'except',
+  rules: [
+    {'entry': 'bank.example.ru', 'action': 'direct'},
+    {'entry': 'gosuslugi.example.ru', 'action': 'direct'},
+  ],
+);
+
 final _screens = <(String, Future<void> Function(WidgetTester))>[
   ('01-connection-off', (tester) async => _pump(tester, _client())),
   (
@@ -378,6 +387,26 @@ final _screens = <(String, Future<void> Function(WidgetTester))>[
   ('04d-connection-failover', (tester) async => _pump(tester, _servers(current: 1, from: 0))),
   ('04e-nolink-automatic', (tester) async => _pump(tester, _servers(link: 'down'))),
   ('04f-nolink-pinned', (tester) async => _pump(tester, _servers(link: 'down', pinned: true))),
+  (
+    '04g-connection-split',
+    (tester) async {
+      final platform = FakePlatform(systemVpn: true)
+        ..vpnStateResponse =
+            '{"result":{"state":"running","mode":"tun","stats":{"uplink":48200000,"downlink":912000000,'
+            '"direct_uplink":3100000,"direct_downlink":120000000}}}';
+      await _pump(tester, {..._client(), ..._routing().methods()}, platform: platform);
+    },
+  ),
+  (
+    '04h-routing',
+    (tester) async {
+      await _pump(tester, {..._client(), ..._routing().methods()});
+      await tester.ensureVisible(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+    },
+  ),
   (
     '06-welcome',
     (tester) async => _pump(tester, {

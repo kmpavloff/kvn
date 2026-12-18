@@ -34,6 +34,7 @@ internal class PlatformBridge(private val activity: Activity, messenger: BinaryM
     private val channel = MethodChannel(messenger, "kvn/platform")
     private var pendingResult: MethodChannel.Result? = null
     private var pendingSaveText: String? = null
+    private var pendingMaxBytes = MAX_TEXT
     private var pendingLink: String? = null
 
     init {
@@ -54,8 +55,12 @@ internal class PlatformBridge(private val activity: Activity, messenger: BinaryM
                 result.success(pendingLink)
                 pendingLink = null
             }
-            "pickFile" -> startForResult(result, REQ_PICK) {
-                Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+            "pickFile" -> {
+                // Larger texts on request (imported route lists), up to a cap.
+                if (pendingResult == null) pendingMaxBytes = (call.argument<Int>("maxBytes") ?: 0).let { if (it > 0) it.coerceAtMost(MAX_TEXT_CAP) else MAX_TEXT }
+                startForResult(result, REQ_PICK) {
+                    Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                }
             }
             "scanQr" -> startForResult(result, REQ_SCAN) {
                 val options = ScanOptions()
@@ -111,7 +116,8 @@ internal class PlatformBridge(private val activity: Activity, messenger: BinaryM
                 if (resultCode != Activity.RESULT_OK || uri == null) {
                     result.success(null)
                 } else {
-                    io.execute { readPicked(uri, result) }
+                    val max = pendingMaxBytes
+                    io.execute { readPicked(uri, max, result) }
                 }
             }
             REQ_SAVE -> {
@@ -136,15 +142,15 @@ internal class PlatformBridge(private val activity: Activity, messenger: BinaryM
     }
 
     // A picked file: an image is decoded as a QR code, anything else is
-    // read as text (at most MAX_TEXT bytes).
-    private fun readPicked(uri: Uri, result: MethodChannel.Result) {
+    // read as text (at most [max] bytes).
+    private fun readPicked(uri: Uri, max: Int, result: MethodChannel.Result) {
         val out: Map<String, Any?> = try {
             val type = activity.contentResolver.getType(uri) ?: ""
             if (type.startsWith("image/")) {
                 mapOf("kind" to "image", "text" to decodeQr(uri))
             } else {
                 val bytes = activity.contentResolver.openInputStream(uri)?.use { input ->
-                    val buf = ByteArray(MAX_TEXT + 1)
+                    val buf = ByteArray(max + 1)
                     var n = 0
                     while (n < buf.size) {
                         val r = input.read(buf, n, buf.size - n)
@@ -153,7 +159,7 @@ internal class PlatformBridge(private val activity: Activity, messenger: BinaryM
                     }
                     buf.copyOf(n)
                 } ?: ByteArray(0)
-                if (bytes.size > MAX_TEXT) mapOf("kind" to "too_large", "text" to null)
+                if (bytes.size > max) mapOf("kind" to "too_large", "text" to null)
                 else mapOf("kind" to "text", "text" to String(bytes, Charsets.UTF_8))
             }
         } catch (e: Exception) {
@@ -227,6 +233,10 @@ internal class PlatformBridge(private val activity: Activity, messenger: BinaryM
         private const val REQ_SCAN = 7102
         private const val REQ_SAVE = 7103
         private const val MAX_TEXT = 64 * 1024
+
+        // The largest text the UI may ask for (route lists: the core takes
+        // up to 8 MiB, docs/M5.md 6.3).
+        private const val MAX_TEXT_CAP = 8 * 1024 * 1024
         private val io = Executors.newSingleThreadExecutor()
     }
 }

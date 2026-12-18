@@ -108,7 +108,9 @@
   "proxyStop": "Stop proxy",
   "proxyFailed": "The proxy could not start.",
   "vpnText": "All traffic of this device will go through the server. The first time, the system asks you to allow the VPN.",
+  "vpnSplitText": "Some traffic will go direct, as without a VPN; the rest through the server. The first time, the system asks to allow the VPN.",
   "vpnOnText": "The VPN is on: all traffic of this device goes through the server.",
+  "vpnOnSplitText": "The VPN is on: some traffic goes direct, as without a VPN; the rest goes through the server.",
   "vpnRoutesOverridden": "Not all traffic goes through the VPN: another VPN or a network setting takes it past this one. Turn the other VPN off.",
   "vpnConnect": "Connect",
   "vpnDisconnect": "Disconnect",
@@ -2204,5 +2206,280 @@
   "settingsNetworkSwitchText": "This device manages several networks",
   "settingsNetworkAddText": "Switch, create another, or join one",
   "settingsCreateAnotherText": "A separate network with servers of its own",
-  "settingsJoinAnotherText": "Manage someone’s network from this device too"
+  "settingsJoinAnotherText": "Manage someone’s network from this device too",
+  "routingRow": "What goes through the VPN: {summary}",
+  "@routingRow": {
+    "placeholders": {
+      "summary": {
+        "type": "String"
+      }
+    }
+  },
+  "routingModeAllShort": "Everything",
+  "routingModeExceptShort": "Everything except selected",
+  "routingModeOnlyShort": "Only selected",
+  "vpnStateOnSplit": "VPN is on · some traffic goes direct",
+  "trafficDirect": "direct {amount}",
+  "@trafficDirect": {
+    "placeholders": {
+      "amount": {
+        "type": "String"
+      }
+    }
+  },
+  "routingTitle": "What goes through the VPN",
+  "routingFor": "For the network “{network}” on this device. Changes apply at once.",
+  "@routingFor": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "routingModeTitle": "Mode",
+  "routingModeAll": "Everything through the VPN",
+  "routingModeAllText": "All traffic goes through the server. Only devices of your home network are reached directly.",
+  "routingModeExcept": "Everything except selected",
+  "routingModeExceptText": "Everything goes through the VPN except the sites marked “direct”. They go exactly as without a VPN.",
+  "routingModeOnly": "Only selected through the VPN",
+  "routingModeOnlyText": "Only the sites marked “through VPN” go through it. Everything else goes exactly as without a VPN, and the network you are on sees the names of sites that are not in the list.",
+  "routingAllNote": "Your sites and lists are kept, but they do not apply while everything goes through the VPN.",
+  "routingMySites": "My sites",
+  "routingMySitesEmpty": "Nothing here yet. Add a site, for example example.com, or an address.",
+  "routingAdd": "Add a site or address",
+  "routingProxy": "through VPN",
+  "routingDirect": "direct",
+  "routingActionProxy": "Through the VPN",
+  "routingActionDirect": "Direct",
+  "routingEdit": "Change",
+  "routingEntryEditTitle": "Change the entry",
+  "routingEntryLabel": "Site or address",
+  "routingEntryHint": "example.com or 192.0.2.1",
+  "routingEntryHelp": "A site includes its subdomains: example.com also means www.example.com.",
+  "routingEntryInvalid": "This does not look like a site or an address. Write it like example.com or 192.0.2.1.",
+  "routingLists": "Lists",
+  "routingListSites": "sites: {count}",
+  "@routingListSites": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "routingListAddresses": "addresses and networks: {count}",
+  "@routingListAddresses": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "routingListTooBig": "Not applied: together with the other lists it is over the size limit.",
+  "routingListUnreadable": "Not applied: the list cannot be read. Delete it and import it again.",
+  "routingSetProxy": "Send through the VPN",
+  "routingSetDirect": "Send direct",
+  "routingListDeleteTitle": "Delete the list “{name}”?",
+  "@routingListDeleteTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "routingListDeleteText": "Its sites will no longer apply. You can import the file again later.",
+  "routingImport": "Import from a file",
+  "routingExport": "Export my sites",
+  "routingImportNotText": "This file cannot be read as a list: choose a text file.",
+  "routingImportTitle": "Import a list",
+  "routingImportFormat": "Format: {format}",
+  "@routingImportFormat": {
+    "placeholders": {
+      "format": {
+        "type": "String"
+      }
+    }
+  },
+  "routingFormatDomains": "sites, one per line",
+  "routingFormatCidrs": "addresses and networks, one per line",
+  "routingImportCounts": "Sites: {domains}, addresses and networks: {cidrs}",
+  "@routingImportCounts": {
+    "placeholders": {
+      "domains": {
+        "type": "int"
+      },
+      "cidrs": {
+        "type": "int"
+      }
+    }
+  },
+  "routingImportSkipped": "Lines that could not be read and are skipped: {count}",
+  "@routingImportSkipped": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "routingImportIncludes": "Skipped “include:” lines (links to other lists): {count}",
+  "@routingImportIncludes": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "routingImportName": "List name",
+  "routingImportNameDefault": "Imported list",
+  "routingImportAction": "What to do with these sites",
+  "routingImportSave": "Add the list",
+  "routingImported": "List “{name}” added",
+  "@routingImported": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "routingExportEmpty": "There is nothing in “My sites” to export yet.",
+  "routingExportText": "A text file with your sites, one per line. It can be imported on another device.",
+  "routingCheck": "Check a site",
+  "routingCheckHint": "for example, example.com",
+  "routingCheckAction": "Check",
+  "routingCheckProxy": "{query} goes through the VPN",
+  "@routingCheckProxy": {
+    "placeholders": {
+      "query": {
+        "type": "String"
+      }
+    }
+  },
+  "routingCheckDirect": "{query} goes direct",
+  "@routingCheckDirect": {
+    "placeholders": {
+      "query": {
+        "type": "String"
+      }
+    }
+  },
+  "routingCheckBlock": "{query} is blocked",
+  "@routingCheckBlock": {
+    "placeholders": {
+      "query": {
+        "type": "String"
+      }
+    }
+  },
+  "routingCheckLan": "It is an address of the local network: it always goes direct.",
+  "routingCheckRuleName": "By its name: the entry “{entry}” in “My sites”.",
+  "@routingCheckRuleName": {
+    "placeholders": {
+      "entry": {
+        "type": "String"
+      }
+    }
+  },
+  "routingCheckRuleAddress": "By its address: the entry “{entry}” in “My sites”.",
+  "@routingCheckRuleAddress": {
+    "placeholders": {
+      "entry": {
+        "type": "String"
+      }
+    }
+  },
+  "routingCheckListName": "By its name: the list “{name}”.",
+  "@routingCheckListName": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "routingCheckListAddress": "By its address: the list “{name}”.",
+  "@routingCheckListAddress": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "routingCheckNetworkListName": "By its name: the network’s list “{name}”.",
+  "@routingCheckNetworkListName": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "routingCheckNetworkListAddress": "By its address: the network’s list “{name}”.",
+  "@routingCheckNetworkListAddress": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "routingCheckDefault": "Nothing matches: this is the default of the chosen mode.",
+  "routingCheckAll": "In this mode everything goes through the VPN.",
+  "routingCheckNoName": "Its name matches nothing. Apps that connect without the site’s name are decided by the address.",
+  "routingCheckInvalid": "This does not look like a site or an address.",
+  "routingDamaged": "The settings of what goes through the VPN cannot be read on this device. Until they are set again, everything goes through the VPN.",
+  "routingReset": "Start over",
+  "errLimitExceeded": "This is over a size limit of the lists. Nothing was changed.",
+  "errListInvalid": "No list of sites or addresses was found in the file: most lines cannot be read, or it is empty.",
+  "limitDomains": "Too many sites in all lists together: at most {max}. Nothing was changed.",
+  "@limitDomains": {
+    "placeholders": {
+      "max": {
+        "type": "String"
+      }
+    }
+  },
+  "limitCidrs": "Too many addresses and networks in all lists together: at most {max}. Nothing was changed.",
+  "@limitCidrs": {
+    "placeholders": {
+      "max": {
+        "type": "String"
+      }
+    }
+  },
+  "limitKeywords": "Too many “keyword:” entries: at most {max}. Nothing was changed.",
+  "@limitKeywords": {
+    "placeholders": {
+      "max": {
+        "type": "String"
+      }
+    }
+  },
+  "limitRegexps": "Too many “regexp:” entries: at most {max}. Nothing was changed.",
+  "@limitRegexps": {
+    "placeholders": {
+      "max": {
+        "type": "String"
+      }
+    }
+  },
+  "limitRules": "“My sites” can hold at most {max} entries.",
+  "@limitRules": {
+    "placeholders": {
+      "max": {
+        "type": "String"
+      }
+    }
+  },
+  "limitLists": "There can be at most {max} lists.",
+  "@limitLists": {
+    "placeholders": {
+      "max": {
+        "type": "String"
+      }
+    }
+  },
+  "limitFile": "The file is larger than {size}.",
+  "@limitFile": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  }
 }

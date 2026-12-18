@@ -4,6 +4,7 @@
     <string name="vpn_connecting">Подключение…</string>
     <string name="vpn_connected">VPN включён</string>
     <string name="vpn_connected_text">Весь трафик идёт через %1$s</string>
+    <string name="vpn_connected_split_text">Раздельный режим: часть трафика идёт напрямую</string>
     <string name="vpn_no_link">VPN включён, нет связи с сервером</string>
     <string name="vpn_no_link_text">Трафик ждёт в туннеле, пока сервер не ответит.</string>
     <string name="vpn_disconnect">Отключить</string>

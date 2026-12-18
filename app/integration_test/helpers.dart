@@ -93,7 +93,7 @@ class _TestModePlatform implements PlatformServices {
   }
 
   @override
-  Future<PickedFile?> pickFile() => _p.pickFile();
+  Future<PickedFile?> pickFile({int maxBytes = 0}) => _p.pickFile(maxBytes: maxBytes);
 
   @override
   Future<String?> scanQr(String prompt) => _p.scanQr(prompt);

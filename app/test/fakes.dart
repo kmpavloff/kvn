@@ -91,7 +91,10 @@ class FakeTransport implements CoreTransport {
 }
 
 class FakePlatform implements PlatformServices, VpnServerSelector {
-  FakePlatform({this.systemVpn = false, this.settingsDir = ''});
+  FakePlatform({this.systemVpn = false, this.settingsDir = '', this.platformName = 'test'});
+
+  /// [AppInfo.platform]: `android`, `macos`, or `test`.
+  final String platformName;
 
   /// Where the UI settings are kept ('': not kept).
   final String settingsDir;
@@ -100,6 +103,9 @@ class FakePlatform implements PlatformServices, VpnServerSelector {
   final _links = StreamController<void>.broadcast();
   final List<String> shared = [];
   PickedFile? nextFile;
+
+  /// The maxBytes of each pickFile call.
+  final List<int> pickLimits = [];
 
   /// The platform has a usable system VPN (Android, signed macOS builds).
   final bool systemVpn;
@@ -171,7 +177,7 @@ class FakePlatform implements PlatformServices, VpnServerSelector {
     name: 'kvn',
     version: '0.1.0',
     build: '1',
-    platform: 'test',
+    platform: platformName,
     os: 'Test OS',
     device: 'test',
     canScanQr: false,
@@ -180,13 +186,22 @@ class FakePlatform implements PlatformServices, VpnServerSelector {
   );
 
   @override
-  Future<PickedFile?> pickFile() async => nextFile;
+  Future<PickedFile?> pickFile({int maxBytes = 0}) async {
+    pickLimits.add(maxBytes);
+    return nextFile;
+  }
 
   @override
   Future<String?> scanQr(String prompt) async => null;
 
+  /// What saveText was given: (file name, text).
+  final List<(String, String)> savedTexts = [];
+
   @override
-  Future<bool> saveText(String fileName, String text, {String mimeType = 'text/plain'}) async => true;
+  Future<bool> saveText(String fileName, String text, {String mimeType = 'text/plain'}) async {
+    savedTexts.add((fileName, text));
+    return true;
+  }
 
   @override
   Future<void> shareText(String text, {String? subject, String? title}) async => shared.add(text);
@@ -369,3 +384,210 @@ Map<String, Object?> otherProfile(String id, String name, {String state = 'activ
   'cluster_id': id,
   'cluster_name': name,
 };
+
+/// The core's split tunnelling of one connection (docs/CORE-API.md,
+/// «Раздельное туннелирование») for fakes: routing.get, routing.set,
+/// routing.parse, routing.export and routing.check with the core's codes
+/// (`bad_request` for an entry that does not parse, `limit_exceeded` with
+/// the core's message, `list_invalid`) and the event routing.changed.
+class FakeRouting {
+  FakeRouting({this.mode = 'network', this.id = 'a-000000000001', List<Map<String, Object?>>? rules})
+    : rules = rules ?? [];
+
+  /// The connection these settings belong to.
+  final String id;
+  String mode;
+  List<Map<String, Object?>> rules;
+
+  /// Lists as routing.get shows them (with counts of their stored file).
+  List<Map<String, Object?>> lists = [];
+
+  /// Stored files: their (domains, cidrs).
+  final Map<String, (int, int)> files = {};
+  int maxRules = 1000;
+  FakeTransport? t;
+
+  /// routing.get answers this code instead (e.g. `storage_corrupt`).
+  String? getError;
+
+  String get effective => mode == 'network' ? 'all' : mode;
+
+  bool get direct =>
+      effective == 'only' ||
+      (effective == 'except' &&
+          (rules.any((r) => r['action'] == 'direct') ||
+              lists.any((l) => l['enabled'] == true && l['action'] == 'direct')));
+
+  Map<String, Object?> info() => {
+    'id': id,
+    'mode': mode,
+    'mode_effective': effective,
+    'network': null,
+    'device': {
+      'rules': rules,
+      'lists': [
+        for (final l in lists)
+          {...l, 'source': 'file', 'active': l['enabled'] == true && effective != 'all', 'error': ''},
+      ],
+    },
+    'totals': {'domains': rules.length, 'cidrs': 0, 'keywords': 0, 'regexps': 0},
+    'limits': {
+      'domains': 100000,
+      'cidrs': 30000,
+      'keywords': 256,
+      'regexps': 32,
+      'rules': maxRules,
+      'lists': 16,
+      'file_bytes': 8388608,
+    },
+    'direct': direct,
+    'summary': {
+      'mode': mode,
+      'mode_effective': effective,
+      'rules': rules.length,
+      'lists': lists.length,
+      'lists_active': lists.where((l) => l['enabled'] == true).length,
+      'domains': rules.length,
+      'cidrs': 0,
+    },
+  };
+
+  static bool _validEntry(String e) => RegExp(r'^[a-z0-9.*:/\-]+$').hasMatch(e) && e.contains('.');
+
+  static bool _isAddress(String e) => RegExp(r'^[0-9./]+$').hasMatch(e);
+
+  /// A fake parse: entries with a dot, the rest skipped.
+  static (int, int, int) _parse(String text) {
+    var d = 0, c = 0, skipped = 0;
+    for (final raw in text.split('\n')) {
+      final line = raw.trim();
+      if (line.isEmpty || line.startsWith('#')) continue;
+      if (!_validEntry(line)) {
+        skipped++;
+      } else if (_isAddress(line)) {
+        c++;
+      } else {
+        d++;
+      }
+    }
+    if (d + c == 0 || skipped > d + c) throw FakeError('list_invalid', 'routing: list not recognised');
+    return (d, c, skipped);
+  }
+
+  void _checkId(Map<String, dynamic> r) {
+    final want = r['id'] as String?;
+    if (want != null && want.isNotEmpty && want != id) throw FakeError('not_found', 'no such access');
+  }
+
+  Map<String, FakeMethod> methods() => {
+    'routing.get': (r) {
+      _checkId(r);
+      if (getError != null) throw FakeError(getError!, 'client: routing.json is damaged');
+      return info();
+    },
+    'routing.set': (r) {
+      _checkId(r);
+      final nextMode = r['mode'] as String? ?? mode;
+      final nextRules = r['rules'] == null
+          ? rules
+          : [for (final x in r['rules'] as List) (x as Map).cast<String, Object?>()];
+      for (final (i, x) in nextRules.indexed) {
+        if (!_validEntry('${x['entry']}')) throw FakeError('bad_request', 'entry ${i + 1}: bad name in entry');
+      }
+      if (nextRules.length > maxRules) {
+        throw FakeError('limit_exceeded', '${nextRules.length} entries in my sites, more than the limit of $maxRules');
+      }
+      var nextLists = lists;
+      if (r['lists'] != null) {
+        nextLists = [];
+        for (final x in r['lists'] as List) {
+          final l = (x as Map).cast<String, Object?>();
+          var file = l['file'] as String? ?? '';
+          if (l['text'] != null) {
+            final (d, c, _) = _parse(l['text'] as String);
+            file = 'f${files.length + 1}'.padRight(64, '0');
+            files[file] = (d, c);
+          } else if (!files.containsKey(file)) {
+            throw FakeError('bad_request', 'no stored file');
+          }
+          final (d, c) = files[file]!;
+          nextLists.add({
+            'id': l['id'],
+            'name': l['name'] ?? '',
+            'action': l['action'],
+            'enabled': l['enabled'] == true,
+            'file': file,
+            'domains': d,
+            'cidrs': c,
+          });
+        }
+      }
+      mode = nextMode;
+      rules = nextRules;
+      lists = nextLists;
+      t?.emit('routing.changed', {'id': id});
+      return info();
+    },
+    'routing.parse': (r) {
+      final (d, c, skipped) = _parse(r['text'] as String);
+      return {
+        'format': c > 0 && d == 0 ? 'cidrs' : 'domains',
+        'domains': d,
+        'cidrs': c,
+        'keywords': 0,
+        'regexps': 0,
+        'skipped': skipped,
+        'includes': 0,
+        'samples': <String>[],
+      };
+    },
+    'routing.export': (r) {
+      _checkId(r);
+      final b = StringBuffer('# kvn: my sites\n');
+      var last = '';
+      for (final x in rules) {
+        if (x['action'] != last) b.write('# ${x['action']}\n');
+        last = x['action'] as String;
+        b.write('${x['entry']}\n');
+      }
+      return {'text': b.toString()};
+    },
+    'routing.check': (r) {
+      _checkId(r);
+      final q = (r['query'] as String).trim().toLowerCase();
+      if (!_validEntry(q)) throw FakeError('bad_request', 'query: not a name, address or URL');
+      final ip = _isAddress(q);
+      if (ip && q.startsWith('192.168.')) {
+        return {
+          'query': q,
+          'kind': 'ip',
+          'action': 'direct',
+          'via': 'lan',
+          'entry': '192.168.0.0/16',
+          'by_name': false,
+        };
+      }
+      if (effective != 'all') {
+        for (final x in rules) {
+          if (x['entry'] == q) {
+            return {
+              'query': q,
+              'kind': ip ? 'ip' : 'domain',
+              'action': x['action'],
+              'via': 'device_rule',
+              'entry': ip ? q : 'domain:$q',
+              'by_name': !ip,
+            };
+          }
+        }
+      }
+      return {
+        'query': q,
+        'kind': ip ? 'ip' : 'domain',
+        'action': effective == 'only' ? 'direct' : 'proxy',
+        'via': 'default',
+        'by_name': false,
+      };
+    },
+  };
+}

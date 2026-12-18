@@ -11,6 +11,7 @@ import 'common.dart';
 import 'connections.dart';
 import 'format.dart';
 import 'messages.dart';
+import 'routing.dart';
 import 'server_sheet.dart';
 import 'settings.dart';
 import 'theme.dart';
@@ -110,11 +111,13 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
                         children: [
                           const JoinPendingCard(),
                           const AccessRow(),
+                          const RoutingRow(),
                           _StatusCard(profile: p),
                           const SizedBox(height: 16),
                           _ConnectCard(
                             vpn: app.vpn,
                             systemVpn: app.systemVpn,
+                            split: app.splitRouting,
                             notice: app.vpnNotice,
                             active: p.state == 'active',
                             busy: _switching,
@@ -205,6 +208,7 @@ class _ConnectCard extends StatelessWidget {
   const _ConnectCard({
     required this.vpn,
     required this.systemVpn,
+    this.split = false,
     required this.notice,
     required this.active,
     required this.busy,
@@ -217,6 +221,10 @@ class _ConnectCard extends StatelessWidget {
 
   final VpnState vpn;
   final bool systemVpn;
+
+  /// Split tunnelling sends some traffic direct: the state and the
+  /// traffic line say so.
+  final bool split;
   final VpnNotice? notice;
   final bool active;
   final bool busy;
@@ -254,7 +262,7 @@ class _ConnectCard extends StatelessWidget {
         : noLink
         ? (l.vpnNoLink, p.warn, p.warn)
         : on
-        ? (l.vpnStateOn, p.good, p.text)
+        ? (split ? l.vpnStateOnSplit : l.vpnStateOn, p.good, p.text)
         : (l.vpnStateOff, p.outline, p.muted);
     final error = TextStyle(color: theme.colorScheme.error);
     final count = servers.servers.isNotEmpty ? servers.servers.length : profileServers.length;
@@ -341,7 +349,9 @@ class _ConnectCard extends StatelessWidget {
               )
             else
               Text(
-                systemVpn ? (on ? l.vpnOnText : l.vpnText) : l.testModeText,
+                systemVpn
+                    ? (on ? (split ? l.vpnOnSplitText : l.vpnOnText) : (split ? l.vpnSplitText : l.vpnText))
+                    : l.testModeText,
                 key: const Key('connection.text'),
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodyMedium?.copyWith(color: p.muted),
@@ -364,8 +374,12 @@ class _ConnectCard extends StatelessWidget {
                 InfoRow(label: 'HTTP', value: proxyHttp),
               ],
               InfoRow(
+                key: const Key('connection.traffic'),
                 label: l.trafficSinceStart,
-                value: '↑ ${formatBytes(l, vpn.stats.uplink)}   ↓ ${formatBytes(l, vpn.stats.downlink)}',
+                value: split
+                    ? '↑ ${formatBytes(l, vpn.stats.uplink)}   ↓ ${formatBytes(l, vpn.stats.downlink)}   ·   '
+                          '${l.trafficDirect(formatBytes(l, vpn.stats.direct))}'
+                    : '↑ ${formatBytes(l, vpn.stats.uplink)}   ↓ ${formatBytes(l, vpn.stats.downlink)}',
               ),
             ],
             if (vpn.state == 'failed' && vpn.lastError.isNotEmpty) ...[

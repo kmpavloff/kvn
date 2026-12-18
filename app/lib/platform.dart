@@ -86,8 +86,9 @@ class PickedFile {
 abstract class PlatformServices {
   Future<AppInfo> appInfo();
 
-  /// Lets the user pick a file; null if cancelled.
-  Future<PickedFile?> pickFile();
+  /// Lets the user pick a file; null if cancelled. A text file larger
+  /// than [maxBytes] (0: the platform's default, 64 KiB) is `too_large`.
+  Future<PickedFile?> pickFile({int maxBytes = 0});
 
   /// Scans a QR code with the camera (only if [AppInfo.canScanQr]); null
   /// if cancelled.
@@ -183,8 +184,8 @@ class ChannelPlatformServices implements PlatformServices, VpnServerSelector {
       AppInfo.fromMap(await _channel.invokeMethod<Map<Object?, Object?>>('appInfo') ?? const {});
 
   @override
-  Future<PickedFile?> pickFile() async {
-    final m = await _channel.invokeMethod<Map<Object?, Object?>>('pickFile');
+  Future<PickedFile?> pickFile({int maxBytes = 0}) async {
+    final m = await _channel.invokeMethod<Map<Object?, Object?>>('pickFile', {if (maxBytes > 0) 'maxBytes': maxBytes});
     if (m == null) return null;
     return PickedFile(m['kind'] as String? ?? 'error', m['text'] as String?);
   }

@@ -166,6 +166,26 @@ void main() {
         await _check(tester, device, 'settings');
       });
 
+      testWidgets('connection with split tunnelling, and what goes through the VPN', (tester) async {
+        final routing = FakeRouting(
+          mode: 'except',
+          rules: [
+            {'entry': 'bank.example.ru', 'action': 'direct'},
+          ],
+        );
+        await _pump(tester, device, {
+          ..._client(vpn: {'state': 'running', 'mode': 'tun', 'link': 'up'}),
+          ...routing.methods(),
+        }, platform: FakePlatform(systemVpn: true));
+        expect(find.text('VPN is on · some traffic goes direct'), findsOneWidget);
+        await _check(tester, device, 'connection with split tunnelling');
+        await tester.ensureVisible(find.byKey(const Key('connection.routing')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('connection.routing')));
+        await tester.pumpAndSettle();
+        await _check(tester, device, 'what goes through the VPN');
+      });
+
       testWidgets('admin screens', (tester) async {
         await _pump(tester, device, _admin());
         await _check(tester, device, 'connection tab');

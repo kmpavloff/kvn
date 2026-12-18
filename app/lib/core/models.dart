@@ -755,14 +755,184 @@ class ProfileState {
   final String lastError;
 }
 
-/// Traffic counters of the engine (`vpn.stats`, `vpn.state` stats).
+/// Traffic counters of the engine (`vpn.stats`, `vpn.state` stats):
+/// [uplink] and [downlink] through the tunnel, the `direct_*` ones past it
+/// (the local network, split tunnelling).
 class VpnStats {
-  const VpnStats({this.uplink = 0, this.downlink = 0});
+  const VpnStats({this.uplink = 0, this.downlink = 0, this.directUplink = 0, this.directDownlink = 0});
 
-  VpnStats.fromJson(Map<String, dynamic> j) : uplink = _int(j['uplink']), downlink = _int(j['downlink']);
+  VpnStats.fromJson(Map<String, dynamic> j)
+    : uplink = _int(j['uplink']),
+      downlink = _int(j['downlink']),
+      directUplink = _int(j['direct_uplink']),
+      directDownlink = _int(j['direct_downlink']);
 
   final int uplink;
   final int downlink;
+  final int directUplink;
+  final int directDownlink;
+
+  int get direct => directUplink + directDownlink;
+}
+
+/// A "my sites" entry of split tunnelling (`routing.get` device.rules):
+/// the entry as typed and its action, `proxy` (through the VPN) or
+/// `direct`.
+class RoutingRule {
+  const RoutingRule({required this.entry, required this.action});
+
+  RoutingRule.fromJson(Map<String, dynamic> j) : entry = _str(j['entry']), action = _str(j['action']);
+
+  final String entry;
+  final String action;
+
+  Map<String, Object?> toJson() => {'entry': entry, 'action': action};
+}
+
+/// A list enabled (or kept off) on the device (`routing.get`
+/// device.lists); for now only imported files.
+class RoutingList {
+  RoutingList.fromJson(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      name = _str(j['name']),
+      action = _str(j['action']),
+      enabled = j['enabled'] == true,
+      source = _str(j['source']),
+      file = _str(j['file']),
+      domains = _int(j['domains']),
+      cidrs = _int(j['cidrs']),
+      active = j['active'] == true,
+      error = _str(j['error']);
+
+  final String id;
+  final String name;
+  final String action;
+  final bool enabled;
+
+  /// `file` (presets and links come later).
+  final String source;
+
+  /// The stored file's ID (the SHA-256 of its text).
+  final String file;
+  final int domains;
+  final int cidrs;
+
+  /// Its rules apply now (on, the mode applies lists, within the limits).
+  final bool active;
+
+  /// Why an enabled list does not apply (English, from the core).
+  final String error;
+
+  /// The list as `routing.set` keeps it (the stored file), with changes.
+  Map<String, Object?> toSet({bool? enabled, String? action}) => {
+    'id': id,
+    'name': name,
+    'action': action ?? this.action,
+    'enabled': enabled ?? this.enabled,
+    'file': file,
+  };
+}
+
+/// Split tunnelling settings of a connection and what they compile to
+/// (`routing.get`, `routing.set`).
+class RoutingInfo {
+  RoutingInfo.fromJson(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      mode = _str(j['mode']),
+      modeEffective = _str(j['mode_effective']),
+      rules = _list((j['device'] as Map?)?['rules']).map(RoutingRule.fromJson).toList(),
+      lists = _list((j['device'] as Map?)?['lists']).map(RoutingList.fromJson).toList(),
+      direct = j['direct'] == true,
+      maxRules = _int((j['limits'] as Map?)?['rules']),
+      maxLists = _int((j['limits'] as Map?)?['lists']),
+      maxFileBytes = _int((j['limits'] as Map?)?['file_bytes']),
+      summary = (j['summary'] as Map?)?.cast<String, dynamic>() ?? const {};
+
+  /// The connection (`a-…`).
+  final String id;
+
+  /// The device owner's choice: `network`, `all`, `except`, `only`.
+  final String mode;
+
+  /// What applies: `all`, `except` or `only` (`network` without network
+  /// rules is `all`).
+  final String modeEffective;
+  final List<RoutingRule> rules;
+  final List<RoutingList> lists;
+
+  /// Some traffic besides the local network goes direct: the status and
+  /// the notification say so.
+  final bool direct;
+  final int maxRules;
+  final int maxLists;
+  final int maxFileBytes;
+
+  /// Modes and counts only, for diagnostics.
+  final Map<String, dynamic> summary;
+
+  /// The effective mode for the UI: one of `all`, `except`, `only`.
+  String get shownMode => switch (modeEffective) {
+    'except' || 'only' => modeEffective,
+    _ => 'all',
+  };
+
+  List<Map<String, Object?>> listsToSet() => [for (final l in lists) l.toSet()];
+}
+
+/// `routing.parse`: a preview of an import.
+class RoutingParse {
+  RoutingParse.fromJson(Map<String, dynamic> j)
+    : format = _str(j['format']),
+      domains = _int(j['domains']),
+      cidrs = _int(j['cidrs']),
+      skipped = _int(j['skipped']),
+      includes = _int(j['includes']),
+      samples = (j['samples'] as List?)?.whereType<String>().toList() ?? const [];
+
+  /// `domains`, `cidrs`, `amnezia`, `v2fly`.
+  final String format;
+  final int domains;
+  final int cidrs;
+
+  /// Lines that did not parse.
+  final int skipped;
+
+  /// v2fly `include:` lines (skipped).
+  final int includes;
+  final List<String> samples;
+}
+
+/// `routing.check`: where a name or address goes, and why.
+class RoutingCheck {
+  RoutingCheck.fromJson(Map<String, dynamic> j)
+    : query = _str(j['query']),
+      kind = _str(j['kind']),
+      action = _str(j['action']),
+      via = _str(j['via']),
+      list = _str(j['list']),
+      name = _str(j['name']),
+      entry = _str(j['entry']),
+      byName = j['by_name'] == true;
+
+  /// The name or address checked (normalised).
+  final String query;
+
+  /// `domain` or `ip`.
+  final String kind;
+
+  /// `proxy`, `direct` (or `block`).
+  final String action;
+
+  /// `lan`, `device_rule`, `device_list`, `network_list`, `default`.
+  final String via;
+
+  /// The list's ID and name, the matching entry.
+  final String list;
+  final String name;
+  final String entry;
+
+  /// A domain entry decided.
+  final bool byName;
 }
 
 /// The server the engine runs (`vpn.state` "server", event `vpn.server`).

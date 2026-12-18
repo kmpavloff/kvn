@@ -58,6 +58,8 @@ enum ErrorCode {
   noProfile('no_profile'),
   vpnRunning('vpn_running'),
   vpnStartFailed('vpn_start_failed'),
+  limitExceeded('limit_exceeded'),
+  listInvalid('list_invalid'),
 
   /// Bridge: the platform could not provide the storage key.
   storageKeyUnavailable('storage_key_unavailable'),

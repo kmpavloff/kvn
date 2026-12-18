@@ -73,6 +73,29 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   /// Why the system VPN stopped by itself; cleared by the next connect.
   VpnNotice? vpnNotice;
 
+  /// Split tunnelling of the connection in use (`routing.get`); null
+  /// before it is loaded, without a connection, with an older core, or
+  /// where the app does not offer it ([routingOffered]).
+  RoutingInfo? routing;
+
+  /// The connection's split tunnelling settings cannot be read
+  /// (`storage_corrupt`): the VPN runs with everything through it, and the
+  /// screen offers to start over.
+  bool routingDamaged = false;
+
+  /// The app offers split tunnelling here: where the engine runs in the
+  /// app's core (Android). On macOS the engine runs in the packet tunnel
+  /// extension, which has no resolver of the local network yet (docs/M5.md,
+  /// 10.2, step M5.5): the screen is not shown there.
+  bool get routingOffered => info != null && info!.platform != 'macos';
+
+  /// The "What goes through the VPN" row and screen are there for the
+  /// connection in use.
+  bool get routingAvailable => routingOffered && (routing != null || routingDamaged);
+
+  /// Some traffic besides the local network goes direct.
+  bool get splitRouting => routingAvailable && routing?.direct == true;
+
   /// The connect button starts the system VPN (Android; macOS builds with
   /// a usable packet tunnel extension); else the test proxy.
   bool get systemVpn => info?.systemVpn == true;
@@ -246,6 +269,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       setProfile(p);
       await _loadAccesses();
       await _loadServers();
+      await _loadRouting();
       notifyListeners();
       return p;
     } finally {
@@ -264,6 +288,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       servers = const ServerList();
       await _loadProfile();
       await _loadServers();
+      await _loadRouting();
       notifyListeners();
     } finally {
       if (wasOn) await _reconnect();
@@ -280,6 +305,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       servers = const ServerList();
       await _loadProfile();
       await _loadServers();
+      await _loadRouting();
     }
     notifyListeners();
   }
@@ -412,6 +438,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       phase = BootPhase.ready;
       bootError = null;
       await _loadServers();
+      await _loadRouting();
       // Pending joins wait in the background, each for its own network.
       if (networksSupported) {
         for (final n in networks) {
@@ -608,6 +635,63 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
+  /// The connection in use (`profile.list`); '' with an older core.
+  String get activeAccess => accesses.where((a) => a.active).firstOrNull?.id ?? '';
+
+  /// Split tunnelling of the connection in use, without the network.
+  Future<void> _loadRouting() async {
+    if (profile == null || !routingOffered) {
+      routing = null;
+      routingDamaged = false;
+      return;
+    }
+    try {
+      routing = RoutingInfo.fromJson(await core.call('routing.get'));
+      routingDamaged = false;
+    } on CoreException catch (e) {
+      // An older core, or no connection: no row. A damaged settings file:
+      // the row stays, the screen offers to start over.
+      routing = null;
+      routingDamaged = e.code == ErrorCode.storageCorrupt;
+    }
+  }
+
+  Future<void> reloadRouting() async {
+    await _loadRouting();
+    notifyListeners();
+  }
+
+  /// Split tunnelling of connection [id] ('': the one in use).
+  Future<RoutingInfo> loadRouting(String id) async =>
+      RoutingInfo.fromJson(await core.call('routing.get', {if (id.isNotEmpty) 'id': id}));
+
+  /// Changes split tunnelling of connection [id] ('': the one in use):
+  /// only the fields given (the lists all at once). The core checks the
+  /// entries and limits (`bad_request`, `limit_exceeded`, `list_invalid`;
+  /// nothing is saved then), saves, and restarts its running engine in
+  /// the same TUN if the VPN runs this connection.
+  Future<RoutingInfo> setRouting(
+    String id, {
+    String? mode,
+    List<RoutingRule>? rules,
+    List<Map<String, Object?>>? lists,
+  }) async {
+    final r = RoutingInfo.fromJson(
+      await core.call('routing.set', {
+        if (id.isNotEmpty) 'id': id,
+        'mode': ?mode,
+        if (rules != null) 'rules': [for (final x in rules) x.toJson()],
+        'lists': ?lists,
+      }),
+    );
+    if (id.isEmpty || id == activeAccess || id == routing?.id) {
+      routing = r;
+      routingDamaged = false;
+      notifyListeners();
+    }
+    return r;
+  }
+
   /// The servers and the mode, without checking them.
   Future<void> _loadServers() async {
     if (profile == null) return;
@@ -706,12 +790,17 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
           notifyListeners();
           // Servers may have come or gone.
           unawaited(_loadServers().then((_) => notifyListeners()));
+          // Another connection in use: its own split tunnelling.
+          if (id is String && id.isNotEmpty && id != routing?.id) unawaited(reloadRouting());
         } else {
           // No connection in use any more, or it cannot be read.
-          unawaited(_loadProfile().then((_) => notifyListeners()));
+          unawaited(_loadProfile().then((_) => reloadRouting()));
         }
       case 'profile.list_changed':
         unawaited(reloadAccesses());
+      case 'routing.changed':
+        final id = e.data['id'];
+        if (id is! String || id.isEmpty || id == routing?.id || id == activeAccess) unawaited(reloadRouting());
       case 'cluster.list_changed':
         unawaited(reloadCluster().catchError((Object _) {}));
       case 'vpn.state':

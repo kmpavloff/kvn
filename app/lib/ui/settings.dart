@@ -326,9 +326,10 @@ Future<void> renameNetwork(BuildContext context) async {
 
 /// Builds the diagnostics report from what the core offers without
 /// secrets: versions, cluster and profile state, server list and health,
-/// VPN state, recent operations and events. Not included on purpose:
-/// vpn.config, device links and invites (credentials), device and client
-/// names beyond counts.
+/// VPN state, the split tunnelling summary (modes and counts), recent
+/// operations and events. Not included on purpose: vpn.config, device
+/// links and invites (credentials), device and client names beyond
+/// counts, the user's sites and list names (docs/M5.md, 13.1).
 Future<String> buildDiagnostics(AppController app) async {
   final core = app.core;
   Future<Object?> safe(String method, [Map<String, Object?>? params]) async {
@@ -360,6 +361,7 @@ Future<String> buildDiagnostics(AppController app) async {
     if (app.isAdmin) 'server_status': await safe('server.status'),
     'profile': app.isClient ? await safe('profile.state') : null,
     'vpn': await safe('vpn.state'),
+    if (app.isClient && app.routingOffered) 'routing': _routingSummary(await safe('routing.get')),
     'operations': await safe('operation.list'),
     'recent_events': [
       for (final e in app.recentEvents)
@@ -367,6 +369,14 @@ Future<String> buildDiagnostics(AppController app) async {
     ],
   };
   return const JsonEncoder.withIndent('  ').convert(report);
+}
+
+/// Only the summary of routing.get (modes and counts) or its error code:
+/// never the entries, list names or files.
+Object? _routingSummary(Object? r) {
+  if (r is! Map) return null;
+  if (r['error'] != null) return {'error': r['error']};
+  return r['summary'];
 }
 
 /// cluster.state without the pending join's answer link (`kvn://r/`):
