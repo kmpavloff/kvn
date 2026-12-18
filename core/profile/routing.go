@@ -105,9 +105,11 @@ func (c Counts) Check() error {
 	for _, l := range []struct {
 		what   string
 		n, max int
-	}{{"domains", c.Domains, MaxDomains}, {"cidrs", c.CIDRs, MaxCIDRs}, {"keyword entries", c.Keywords, MaxKeywords}, {"regexp entries", c.Regexps, MaxRegexps}} {
+		key    string
+	}{{"domains", c.Domains, MaxDomains, LimitDomains}, {"cidrs", c.CIDRs, MaxCIDRs, LimitCIDRs},
+		{"keyword entries", c.Keywords, MaxKeywords, LimitKeywords}, {"regexp entries", c.Regexps, MaxRegexps, LimitRegexps}} {
 		if l.n > l.max {
-			return &LimitError{What: l.what, N: l.n, Max: l.max}
+			return &LimitError{What: l.what, N: l.n, Max: l.max, Key: l.key}
 		}
 	}
 	return nil
@@ -124,12 +126,39 @@ func (r Routing) Counts() Counts {
 
 // LimitError is a size limit of the routing format exceeded.
 type LimitError struct {
+	// What names the limit in the message ("keyword entries").
 	What   string
 	N, Max int
+	// Key names it for programs (Limit* constants; the API's
+	// "limit.what"); empty: What.
+	Key string
 }
+
+// Keys of the limits (LimitError.Key): the format's, the device's
+// (kvn/core/routing) and the app's.
+const (
+	LimitDomains   = "domains"
+	LimitCIDRs     = "cidrs"
+	LimitKeywords  = "keywords"
+	LimitRegexps   = "regexps"
+	LimitRules     = "rules"      // "my sites" entries
+	LimitLists     = "lists"      // lists of one access
+	LimitFileBytes = "file_bytes" // an imported or downloaded list
+	LimitGzipRatio = "gzip_ratio" // compression ratio of a download
+	LimitPackages  = "packages"   // apps chosen for the VPN
+)
 
 func (e *LimitError) Error() string {
 	return fmt.Sprintf("%d %s, more than the limit of %d", e.N, e.What, e.Max)
+}
+
+// LimitInfo returns the limit's key, the value and the limit (for the
+// call interface: callapi.LimitInfo).
+func (e *LimitError) LimitInfo() (string, int, int) {
+	if e.Key == "" {
+		return e.What, e.N, e.Max
+	}
+	return e.Key, e.N, e.Max
 }
 
 func (r Routing) validate() error {

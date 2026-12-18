@@ -138,7 +138,7 @@ func (c *Client) CompiledRouting(net *routing.Network) (*routing.Compiled, error
 	if err != nil {
 		return nil, err
 	}
-	return routing.Compile(s, net, c.List), nil
+	return routing.Compile(s, net, c.Content), nil
 }
 
 // engineRouting is the compiled routing for the engine profile. Settings
@@ -149,5 +149,5 @@ func (c *Client) engineRoutingLocked() profile.Routing {
 	if err != nil {
 		return profile.Routing{}
 	}
-	return routing.Compile(s, nil, c.List).Routing
+	return routing.Compile(s, nil, c.Content).Routing
 }

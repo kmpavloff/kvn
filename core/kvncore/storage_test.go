@@ -300,11 +300,19 @@ func TestStorageSealed(t *testing.T) {
 	p.b.must("vpn.select", map[string]any{"server": ""}, nil)
 	// Split tunnelling settings and an imported list (docs/M5.md, 5): which
 	// sites go around the VPN is personal.
+	// A list by URL and its downloaded copy, and a preset, too.
+	src := newListSources(t)
+	src.set("lists.example.org/list-u5Tq.txt", "dl-m3Kd.kvn-test.org\n")
+	p.node.Internet = src.dial
+	p.b.accesses.SetListRoots(src.roots)
 	p.b.must("routing.set", map[string]any{"mode": "except", "rules": []map[string]string{{"entry": "bank-x4Qz.example.ru", "action": "direct"}},
-		"lists": []map[string]any{{"id": "l", "name": "list-p2Vb", "action": "direct", "enabled": true, "text": "site-h8Nc.example.org\n"}}}, nil)
+		"lists": []map[string]any{{"id": "l", "name": "list-p2Vb", "action": "direct", "enabled": true, "text": "site-h8Nc.example.org\n"},
+			{"id": "u", "url": "https://lists.example.org/list-u5Tq.txt", "action": "direct", "enabled": true},
+			{"preset": "ru-direct", "enabled": true}}}, nil)
+	p.b.rec.wait(10*time.Second, func(e event) bool { return e.Type == "routing.updated" })
 	// Per app (docs/M5.md, 5): which apps are installed is personal too.
 	p.b.must("routing.apps_set", map[string]any{"mode": "exclude", "packages": []string{"org.example.appq7Wd"}}, nil)
-	p.secrets = append(p.secrets, "bank-x4Qz", "list-p2Vb", "site-h8Nc", "appq7Wd")
+	p.secrets = append(p.secrets, "bank-x4Qz", "list-p2Vb", "site-h8Nc", "appq7Wd", "list-u5Tq", "dl-m3Kd")
 	before := snapshot(t, p)
 	_, routingBefore := p.b.call("routing.get", nil)
 	_, appsBefore := p.b.call("routing.apps_get", nil)
@@ -312,7 +320,7 @@ func TestStorageSealed(t *testing.T) {
 	if after := snapshot(t, p); after != before {
 		t.Fatalf("after reopen:\n%s\nbefore:\n%s", after, before)
 	}
-	if _, routingAfter := p.b.call("routing.get", nil); routingAfter != routingBefore || !strings.Contains(routingAfter, `"active":true`) {
+	if _, routingAfter := p.b.call("routing.get", nil); routingAfter != routingBefore || strings.Count(routingAfter, `"active":true`) != 3 {
 		t.Fatalf("routing after reopen:\n%s\nbefore:\n%s", routingAfter, routingBefore)
 	}
 	if _, appsAfter := p.b.call("routing.apps_get", nil); appsAfter != appsBefore || !strings.Contains(appsAfter, "appq7Wd") {

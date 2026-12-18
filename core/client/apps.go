@@ -95,7 +95,7 @@ func (a *Apps) Validate() error {
 		}
 	}
 	if len(a.Packages) > MaxApps {
-		return &profile.LimitError{What: "apps", N: len(a.Packages), Max: MaxApps}
+		return &profile.LimitError{What: "apps", N: len(a.Packages), Max: MaxApps, Key: profile.LimitPackages}
 	}
 	if a.Mode == AppsOnly && len(a.Packages) == 0 {
 		return ErrAppsEmpty

@@ -2,7 +2,7 @@ VERSION ?= 0.1.0-dev
 LDFLAGS := -s -w -X kvn/internal/version.Version=$(VERSION)
 
 .PHONY: build agents test check integration integration-clean clean mobile-tools android apple mobile \
-	app-assets app-macos app-android app-test
+	app-assets app-macos app-android app-test presets
 
 # CLI for this machine plus agents for both node architectures, side by side
 # in bin/ (kvn finds kvn-agent-linux-* next to itself). The CLI is built
@@ -41,6 +41,15 @@ integration-clean:
 	KVN_IT_CLEAN=1 go test -tags integration -run TestIntegration -v -timeout 60m ./cmd/kvn
 	cd core && go test -tags integration -run TestIntegrationInvite -v -timeout 30m ./client
 	cd core && go test -tags integration -run TestIntegrationCore -v -timeout 60m ./kvncore
+
+# Snapshots of the presets built into the app (docs/M5.md, 7): downloads
+# the sources (needs the Internet; the normal build and the tests do not)
+# and writes core/routing/presets/data/ru-*.txt (committed, with the date
+# of the download) and, not committed, build/presets/<id>.txt of the presets
+# without a snapshot (ru-blocked-full, ru-direct-ip)
+# for the memory test (core/engine, TestPresetMemory).
+presets:
+	cd core && go run ./cmd/presets -out routing/presets/data -full ../build/presets
 
 # App core bindings (docs/CORE-API.md) into build/mobile (gitignored):
 # kvn.aar (package kvncore) for Android; Kvn.xcframework (kvncore) for the
@@ -88,7 +97,8 @@ mobile: android apple
 # app/build/app/outputs/flutter-apk/app-{arm64-v8a,x86_64}-release.apk.
 FLUTTER ?= flutter
 XRAY ?= bundle
-CORE_SRC := $(shell find core internal -name '*.go' ! -name '*_test.go') go.mod go.sum core/go.mod core/go.sum
+CORE_SRC := $(shell find core internal -name '*.go' ! -name '*_test.go') $(wildcard core/routing/presets/data/*) \
+	go.mod go.sum core/go.mod core/go.sum
 
 $(MOBILE_DIR)/kvn.aar: $(CORE_SRC)
 	$(MAKE) android

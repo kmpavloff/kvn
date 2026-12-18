@@ -448,3 +448,60 @@ func TestForwardUpstream(t *testing.T) {
 		}
 	}
 }
+
+// No list decides where the engine's own traffic goes (docs/M5.md, 17.7):
+// whatever a list says about our service names (.invalid), the tunnel's
+// DNS address or the DoH resolvers, the service rules come first — DNS
+// in the TUN to the engine, DoT to the TUN DNS refused, the DNS client's
+// queries by their tags — and the app's own requests to the node go by
+// a forced outbound (engine.DialContext, TestDialContextIgnoresRouting).
+func TestListsCannotRouteServiceTraffic(t *testing.T) {
+	hostile := []string{"domain:invalid", "domain:kvn.invalid", "full:api.kvn.invalid", "domain:cloudflare-dns.com", "domain:dns.google"}
+	nets := []string{"1.1.1.1/32", "8.8.8.8/32", "172.19.0.2/32", "0.0.0.0/1", "128.0.0.0/1"}
+	for _, action := range []string{profile.ActionDirect, profile.ActionProxy, profile.ActionBlock} {
+		p := testProfile(t)
+		p.Routing = profile.Routing{Default: profile.ActionDirect, Rules: []profile.Rule{{Action: action, Domains: hostile, CIDRs: nets}}}
+		c, _ := build(t, p, Options{Mode: ModeTUN, TunDNS: "172.19.0.2"})
+		r := c.Routing.Rules
+		first := -1
+		for i, x := range r {
+			if len(x.Domain) > 0 && x.Domain[0] == hostile[0] || len(x.IP) > 0 && x.IP[0] == nets[0] {
+				first = i
+				break
+			}
+		}
+		if first < 0 {
+			t.Fatalf("%s: the list's rules are missing", action)
+		}
+		var dnsHijack, dot, dnsProxy, dnsDirect bool
+		for _, x := range r[:first] {
+			switch {
+			case x.Port == "53" && x.OutboundTag == TagDNSOut:
+				dnsHijack = true
+			case x.Port == "853" && x.OutboundTag == TagBlock:
+				dot = true
+			case slicesContain(x.InboundTag, TagDNSProxy) && x.OutboundTag == TagProxy:
+				dnsProxy = true
+			case slicesContain(x.InboundTag, TagDNSDirect) && x.OutboundTag == TagDirect:
+				dnsDirect = true
+			}
+		}
+		if !dnsHijack || !dot || !dnsProxy || !dnsDirect {
+			t.Fatalf("%s: service rules before the list: hijack %v, DoT %v, dns-proxy %v, dns-direct %v", action, dnsHijack, dot, dnsProxy, dnsDirect)
+		}
+		// The DoH upstreams the DNS client uses for the tunnel stay those
+		// of the profile, whatever the list says about their addresses.
+		if action == profile.ActionProxy && !strings.Contains(fmt.Sprint(c.DNS.Servers), "https://1.1.1.1/dns-query") {
+			t.Fatalf("%s: DNS servers %v", action, c.DNS.Servers)
+		}
+	}
+}
+
+func slicesContain(s []string, v string) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}

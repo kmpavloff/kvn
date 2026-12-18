@@ -21,10 +21,12 @@ type CheckResult struct {
 	Action string `json:"action"`
 	// Via: ViaLAN, ViaDeviceRule, ViaDeviceList, ViaNetworkList or
 	// ViaDefault; List and Name name the list, Entry the matching entry.
-	Via   string `json:"via"`
-	List  string `json:"list,omitempty"`
-	Name  string `json:"name,omitempty"`
-	Entry string `json:"entry,omitempty"`
+	Via  string `json:"via"`
+	List string `json:"list,omitempty"`
+	Name string `json:"name,omitempty"`
+	// Preset is the preset's ID when a list of the catalogue decided.
+	Preset string `json:"preset,omitempty"`
+	Entry  string `json:"entry,omitempty"`
 	// ByName: a domain entry decided (the engine sees the name only when
 	// it can sniff it: TLS, HTTP, QUIC). False for a name with Via
 	// ViaDefault: no entry matches the name, and for connections without a
@@ -99,7 +101,7 @@ func (c *Compiled) check(name string, ip netip.Addr) *CheckResult {
 		if i < len(c.Origins) {
 			o = c.Origins[i]
 		}
-		r.Action, r.Via, r.List, r.Name, r.Entry, r.ByName = c.Routing.Rules[i].Action, o.Via, o.List, o.Name, entry, byName
+		r.Action, r.Via, r.List, r.Name, r.Preset, r.Entry, r.ByName = c.Routing.Rules[i].Action, o.Via, o.List, o.Name, o.Preset, entry, byName
 		return r
 	}
 	r.Action, r.Via = c.Routing.DefaultAction(), ViaDefault

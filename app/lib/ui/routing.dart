@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:intl/intl.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../core/kvn_core.dart';
@@ -13,12 +16,105 @@ import 'theme.dart';
 
 // Split tunnelling by address (docs/M5.md, 11): the row on the connection
 // screen and the screen "What goes through the VPN" of one connection —
-// the mode, "my sites", imported lists, export and "check a site". The
-// core keeps the settings on this device only, checks entries and limits,
-// and restarts its engine in the same TUN when they change. On Android the
-// screen leads to the per-app choice (apps.dart). Presets, lists by link
-// and the network's rules are later steps of M5.
-// Nothing here logs or reports the user's sites.
+// the mode, ready-made lists (presets), "my sites", lists by link,
+// imported lists, export, "update the lists" and "check a site". The core
+// keeps the settings on this device only, checks entries and limits,
+// downloads lists through the tunnel only, and restarts its engine in the
+// same TUN when they change. On Android the screen leads to the per-app
+// choice (apps.dart). The network's rules are a later step of M5.
+// Nothing here logs or reports the user's sites or links.
+
+/// The presets in the order the screen shows them (the core applies them
+/// in its own order: blocked before direct).
+const _presetOrder = ['ru-direct', 'ru-direct-ip', 'ru-blocked', 'ru-blocked-full'];
+
+/// A preset's title ([id] for one this app does not know).
+String presetTitle(AppLocalizations l, String id) => switch (id) {
+  'ru-direct' => l.routingPresetRuDirect,
+  'ru-direct-ip' => l.routingPresetRuDirectIp,
+  'ru-blocked' => l.routingPresetRuBlocked,
+  'ru-blocked-full' => l.routingPresetRuBlockedFull,
+  _ => id,
+};
+
+String _presetText(AppLocalizations l, String id) => switch (id) {
+  'ru-direct' => l.routingPresetRuDirectText,
+  'ru-direct-ip' => l.routingPresetRuDirectIpText,
+  'ru-blocked' => l.routingPresetRuBlockedText,
+  'ru-blocked-full' => l.routingPresetRuBlockedFullText,
+  _ => '',
+};
+
+/// What a preset costs, always in view (null: nothing to say).
+String? _presetNote(AppLocalizations l, RoutingPreset p) => switch (p.id) {
+  'ru-direct-ip' => l.routingPresetRuDirectIpNote,
+  _ when p.heavy => l.routingPresetHeavyNote,
+  _ => null,
+};
+
+String _number(AppLocalizations l, int n) => NumberFormat.decimalPattern(l.localeName).format(n);
+
+/// Why the last update of a downloaded list failed, in a few words.
+String listFailureReason(AppLocalizations l, ListFailure f) {
+  final lim = f.limit;
+  return switch (f.code) {
+    'server_unreachable' => l.routingFailNoServer,
+    'url_refused' => l.routingFailUrl,
+    'fetch_failed' => l.routingFailFetch,
+    'list_invalid' => l.routingFailInvalid,
+    'cancelled' => l.routingFailCancelled,
+    'limit_exceeded' when lim?.what == 'file_bytes' => l.routingFailTooBig(formatBytes(l, lim!.max)),
+    'limit_exceeded' when lim?.what == 'gzip_ratio' => l.routingFailRatio,
+    'limit_exceeded' when lim != null => l.routingFailLimit(_number(l, lim.value), _number(l, lim.max)),
+    _ => l.routingFailOther,
+  };
+}
+
+/// Why an enabled list does not apply (null: it applies, or it is off,
+/// or it is downloading).
+String? _listProblem(AppLocalizations l, RoutingList x) {
+  if (!x.enabled || x.active || x.error.isEmpty) return null;
+  final lim = x.limit;
+  final fail = x.updateError;
+  return switch (x.error) {
+    'limit_exceeded' when lim?.what == 'domains' => l.routingListTooBigSites(
+      _number(l, lim!.value),
+      _number(l, lim.max),
+    ),
+    'limit_exceeded' when lim?.what == 'cidrs' => l.routingListTooBigAddresses(
+      _number(l, lim!.value),
+      _number(l, lim.max),
+    ),
+    'limit_exceeded' when fail != null => l.routingListNotLoadedReason(listFailureReason(l, fail)),
+    'limit_exceeded' => l.routingListTooBig,
+    'not_loaded' when x.loading => null,
+    'not_loaded' when fail != null => l.routingListNotLoadedReason(listFailureReason(l, fail)),
+    'not_loaded' => l.routingListNotLoaded,
+    'unknown_preset' => l.routingListUnknownPreset,
+    _ => l.routingListUnreadable,
+  };
+}
+
+/// When a downloaded list's content was current, and whether its last
+/// update failed (null for a file or nothing to say).
+List<(String, Tone?)> _listState(AppLocalizations l, RoutingList x) {
+  final out = <(String, Tone?)>[];
+  if (x.loading) out.add((l.routingListLoading, null));
+  final at = x.updatedAt;
+  if (at != null && (x.active || !x.enabled || x.error.isEmpty)) {
+    final date = formatDate(l, at);
+    if (x.stale) {
+      out.add((l.routingListStale(date), Tone.warn));
+    } else {
+      out.add((x.snapshot ? l.routingListSnapshot(date) : l.routingListUpdated(date), null));
+    }
+  }
+  final fail = x.updateError;
+  if (fail != null && x.enabled && x.active && !x.loading) {
+    out.add((l.routingListUpdateFailed(listFailureReason(l, fail)), Tone.warn));
+  }
+  return out;
+}
 
 /// The short name of an effective mode for the connection screen.
 String routingModeShort(AppLocalizations l, String mode) => switch (mode) {
@@ -88,12 +184,27 @@ class _RoutingScreenState extends State<RoutingScreen> with Loading<RoutingScree
   RoutingCheck? _check;
   Object? _checkError;
   bool _checking = false;
+  StreamSubscription<CoreEvent>? _events;
 
   @override
   Future<RoutingInfo> load() => AppScope.read(context).loadRouting(widget.accessId);
 
   @override
+  void initState() {
+    super.initState();
+    // Downloads of lists start and end in the background: their state
+    // (and maybe the rules in force) follows.
+    _events = AppScope.read(context).core.events.listen((e) {
+      if (e.type != 'routing.updating' && e.type != 'routing.updated') return;
+      final id = e.data['id'];
+      if (!mounted || _saving || (id is String && data != null && id != data!.id)) return;
+      reload();
+    });
+  }
+
+  @override
   void dispose() {
+    _events?.cancel();
     _checkCtl.dispose();
     super.dispose();
   }
@@ -171,10 +282,11 @@ class _RoutingScreenState extends State<RoutingScreen> with Loading<RoutingScree
 
   Future<void> _deleteList(RoutingInfo info, int index) async {
     final l = context.l;
+    final x = info.lists[index];
     final ok = await confirm(
       context,
-      title: l.routingListDeleteTitle(info.lists[index].name),
-      text: l.routingListDeleteText,
+      title: l.routingListDeleteTitle(x.name.isNotEmpty ? x.name : x.host),
+      text: x.isUrl ? l.routingUrlDeleteText : l.routingListDeleteText,
       action: l.remove,
       destructive: true,
     );
@@ -183,13 +295,92 @@ class _RoutingScreenState extends State<RoutingScreen> with Loading<RoutingScree
   }
 
   /// A list ID not used by the connection yet.
-  String _newListId(RoutingInfo info) {
+  String _newListId(RoutingInfo info, [String prefix = 'file']) {
     final used = {for (final x in info.lists) x.id};
-    var n = info.lists.length + 1;
-    while (used.contains('file-$n')) {
+    var n = info.lists.where((x) => x.id.startsWith('$prefix-')).length + 1;
+    while (used.contains('$prefix-$n')) {
       n++;
     }
-    return 'file-$n';
+    return '$prefix-$n';
+  }
+
+  // --- presets and lists by link ---
+
+  /// Turns a preset on (added to the lists if it is not there) or off
+  /// (kept with its copy).
+  Future<void> _setPreset(RoutingInfo info, String id, bool on) async {
+    final lists = info.listsToSet();
+    final i = info.lists.indexWhere((x) => x.isPreset && x.preset == id);
+    if (i >= 0) {
+      lists[i] = info.lists[i].toSet(enabled: on);
+    } else if (on) {
+      lists.add({'preset': id, 'enabled': true});
+    } else {
+      return;
+    }
+    await _save(lists: lists);
+  }
+
+  Future<void> _showNotice() async {
+    final app = AppScope.read(context);
+    final l = context.l;
+    final String? text = await runBusy(context, app.presetsNotice);
+    if (text == null || !mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialog) => AlertDialog(
+        title: Text(l.routingPresetsNotice),
+        content: SingleChildScrollView(
+          child: SelectableText(
+            text,
+            key: const Key('routing.notice.text'),
+            style: Theme.of(context).textTheme.bodySmall?.copyWith(fontFamily: 'monospace'),
+          ),
+        ),
+        actions: [TextButton(onPressed: () => Navigator.pop(dialog), child: Text(l.close))],
+      ),
+    );
+  }
+
+  Future<void> _addUrl(RoutingInfo info) async {
+    final l = context.l;
+    final id = _newListId(info, 'url');
+    String? added;
+    await showDialog<void>(
+      context: context,
+      builder: (_) => _UrlDialog(
+        defaultAction: info.shownMode == 'only' ? 'proxy' : 'direct',
+        onSave: (name, url, action) async {
+          final err = await _save(
+            lists: [
+              ...info.listsToSet(),
+              {'id': id, 'name': ?name, 'url': url, 'action': action, 'enabled': true},
+            ],
+            quiet: true,
+          );
+          if (err == null) added = name ?? Uri.tryParse(url)?.host ?? url;
+          return err;
+        },
+      ),
+    );
+    if (added != null && mounted) showMessage(context, l.routingUrlAdded(added!));
+  }
+
+  Future<void> _updateLists() async {
+    final app = AppScope.read(context);
+    final l = context.l;
+    final res = await runBusy(context, () => app.updateLists(widget.accessId));
+    if (res == null || !mounted) return;
+    final failed = res.where((r) => r.error != null).toList();
+    showMessage(
+      context,
+      res.isEmpty
+          ? l.routingUpdateNothing
+          : failed.isEmpty
+          ? l.routingUpdateDone
+          : l.routingUpdateSomeFailed(failed.length, res.length, listFailureReason(l, failed.first.error!)),
+    );
+    await reload();
   }
 
   Future<void> _import(RoutingInfo info) async {
@@ -321,9 +512,17 @@ class _RoutingScreenState extends State<RoutingScreen> with Loading<RoutingScree
             PopupMenuButton<String>(
               key: const Key('routing.menu'),
               enabled: !_saving,
-              onSelected: (v) => v == 'import' ? _import(info) : _export(info),
+              onSelected: (v) => switch (v) {
+                'import' => _import(info),
+                'url' => _addUrl(info),
+                'update' => _updateLists(),
+                _ => _export(info),
+              },
               itemBuilder: (_) => [
                 PopupMenuItem(key: const Key('routing.import'), value: 'import', child: Text(l.routingImport)),
+                PopupMenuItem(key: const Key('routing.addUrl'), value: 'url', child: Text(l.routingUrlAdd)),
+                if (info.presets.isNotEmpty || info.lists.any((x) => !x.isFile))
+                  PopupMenuItem(key: const Key('routing.update'), value: 'update', child: Text(l.routingUpdate)),
                 PopupMenuItem(key: const Key('routing.export'), value: 'export', child: Text(l.routingExport)),
               ],
             ),
@@ -391,8 +590,33 @@ class _RoutingScreenState extends State<RoutingScreen> with Loading<RoutingScree
                   padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
                   child: Text(l.routingAllNote, key: const Key('routing.allNote'), style: muted),
                 ),
+              // A mode with nothing to do says what would make it work.
+              if (info.actionsKnown && (mode == 'except' && !info.actionDirect || mode == 'only' && !info.actionProxy))
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                  child: Text(
+                    mode == 'except' ? l.routingHintExcept : l.routingHintOnly,
+                    key: const Key('routing.hint'),
+                    style: theme.textTheme.bodyMedium?.copyWith(color: p.warn),
+                  ),
+                ),
               // Per app (Android): one setting for the whole phone.
               const AppsRow(),
+              if (info.presets.isNotEmpty) ...[
+                SectionTitle(l.routingPresets),
+                for (final preset in _shownPresets(info)) _presetTile(context, info, preset, mode),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: TextButton(
+                      key: const Key('routing.notice'),
+                      onPressed: _showNotice,
+                      child: Text(l.routingPresetsNotice),
+                    ),
+                  ),
+                ),
+              ],
               SectionTitle(l.routingMySites),
               if (info.rules.isEmpty)
                 Padding(
@@ -433,9 +657,30 @@ class _RoutingScreenState extends State<RoutingScreen> with Loading<RoutingScree
                   ),
                 ),
               ),
-              if (info.lists.isNotEmpty) ...[
+              SectionTitle(l.routingUrlLists),
+              if (!info.lists.any((x) => x.isUrl))
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                  child: Text(l.routingUrlListsEmpty, style: muted),
+                ),
+              for (final (i, x) in info.lists.indexed)
+                if (x.isUrl) _listTile(context, info, i, x),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: OutlinedButton.icon(
+                    key: const Key('routing.url.add'),
+                    onPressed: _saving ? null : () => _addUrl(info),
+                    icon: const Icon(Icons.link),
+                    label: Text(l.routingUrlAdd),
+                  ),
+                ),
+              ),
+              if (info.lists.any((x) => x.isFile)) ...[
                 SectionTitle(l.routingLists),
-                for (final (i, x) in info.lists.indexed) _listTile(context, info, i, x),
+                for (final (i, x) in info.lists.indexed)
+                  if (x.isFile) _listTile(context, info, i, x),
               ],
               SectionTitle(l.routingCheck),
               Padding(
@@ -476,25 +721,100 @@ class _RoutingScreenState extends State<RoutingScreen> with Loading<RoutingScree
     );
   }
 
+  /// The presets of the catalogue in the screen's order (any this app
+  /// does not know at the end).
+  List<RoutingPreset> _shownPresets(RoutingInfo info) {
+    int rank(RoutingPreset p) {
+      final i = _presetOrder.indexOf(p.id);
+      return i < 0 ? _presetOrder.length : i;
+    }
+
+    return [...info.presets]..sort((a, b) => rank(a) - rank(b));
+  }
+
+  Widget _stateLines(BuildContext context, List<(String, Tone?)> lines, String? problem) {
+    final theme = Theme.of(context);
+    final p = KvnTokens.of(context).palette;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final (text, tone) in lines) Text(text, style: TextStyle(color: tone == Tone.warn ? p.warn : p.muted)),
+        if (problem != null) Text(problem, style: TextStyle(color: theme.colorScheme.error)),
+      ],
+    );
+  }
+
+  Widget _presetTile(BuildContext context, RoutingInfo info, RoutingPreset preset, String mode) {
+    final l = context.l;
+    final p = KvnTokens.of(context).palette;
+    final x = info.presetList(preset.id);
+    final on = x?.enabled ?? false;
+    final domains = x != null && (x.domains + x.cidrs > 0) ? x.domains : preset.domains;
+    final cidrs = x != null && (x.domains + x.cidrs > 0) ? x.cidrs : preset.cidrs;
+    // The explanation says where it goes; the counts only what it holds.
+    final counts = [
+      if (domains > 0) l.routingListSites(domains),
+      if (cidrs > 0) l.routingListAddresses(cidrs),
+    ].join(' · ');
+    final lines = <(String, Tone?)>[];
+    if (x != null) {
+      lines.addAll(_listState(l, x));
+    } else if (preset.snapshotAt != null) {
+      lines.add((l.routingListSnapshot(formatDate(l, preset.snapshotAt!)), null));
+    }
+    final text = _presetText(l, preset.id);
+    final note = _presetNote(l, preset);
+    return ListTile(
+      key: Key('routing.preset.${preset.id}'),
+      isThreeLine: true,
+      title: Text(presetTitle(l, preset.id)),
+      subtitle: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (text.isNotEmpty) Text(text),
+          if (counts.isNotEmpty) Text(counts, style: TextStyle(color: p.muted)),
+          if (note != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                note,
+                key: Key('routing.preset.${preset.id}.note'),
+                style: TextStyle(color: preset.heavy ? p.warn : p.muted),
+              ),
+            ),
+          if (on || lines.isNotEmpty)
+            _stateLines(context, on ? lines : const [], x == null ? null : _listProblem(l, x)),
+        ],
+      ),
+      trailing: Switch(
+        key: Key('routing.preset.${preset.id}.switch'),
+        value: on,
+        onChanged: _saving ? null : (v) => _setPreset(info, preset.id, v),
+      ),
+    );
+  }
+
   Widget _listTile(BuildContext context, RoutingInfo info, int i, RoutingList x) {
     final l = context.l;
-    final theme = Theme.of(context);
     final counts = [
       routingActionWord(l, x.action),
       if (x.domains > 0) l.routingListSites(x.domains),
       if (x.cidrs > 0) l.routingListAddresses(x.cidrs),
     ].join(' · ');
-    final problem = x.enabled && !x.active && x.error.isNotEmpty
-        ? (x.error.startsWith('limit_exceeded') ? l.routingListTooBig : l.routingListUnreadable)
-        : null;
+    final problem = _listProblem(l, x);
+    final title = x.name.isNotEmpty ? x.name : (x.isUrl ? x.host : x.id);
     return ListTile(
       key: Key('routing.list.$i'),
-      title: Text(x.name.isNotEmpty ? x.name : x.id, overflow: TextOverflow.ellipsis),
+      title: Text(title, overflow: TextOverflow.ellipsis),
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (x.isUrl && x.host != title) Text(x.host, overflow: TextOverflow.ellipsis),
           Text(counts),
-          if (problem != null) Text(problem, style: TextStyle(color: theme.colorScheme.error)),
+          if (x.isUrl && x.enabled)
+            _stateLines(context, _listState(l, x), problem)
+          else if (problem != null)
+            _stateLines(context, const [], problem),
         ],
       ),
       trailing: Row(
@@ -593,10 +913,13 @@ class _CheckAnswer extends StatelessWidget {
     };
     final entry = c.entry.startsWith('domain:') ? c.entry.substring('domain:'.length) : c.entry;
     final list = c.name.isNotEmpty ? c.name : c.list;
+    final preset = presetTitle(l, c.preset);
     final lines = <String>[
       switch (c.via) {
         'lan' => l.routingCheckLan,
         'device_rule' => c.byName ? l.routingCheckRuleName(entry) : l.routingCheckRuleAddress(entry),
+        'device_list' when c.preset.isNotEmpty =>
+          c.byName ? l.routingCheckPresetName(preset) : l.routingCheckPresetAddress(preset),
         'device_list' => c.byName ? l.routingCheckListName(list) : l.routingCheckListAddress(list),
         'network_list' => c.byName ? l.routingCheckNetworkListName(list) : l.routingCheckNetworkListAddress(list),
         _ when mode == 'all' => l.routingCheckAll,
@@ -811,6 +1134,119 @@ class _ImportDialogState extends State<_ImportDialog> {
       actions: [
         TextButton(onPressed: () => Navigator.pop(context), child: Text(l.cancel)),
         FilledButton(key: const Key('routing.import.save'), onPressed: _submit, child: Text(l.routingImportSave)),
+      ],
+    );
+  }
+}
+
+/// Adds a list by link: its link, an optional name and what to do with
+/// it. [onSave] saves through the core and returns its error (a link that
+/// will not do, a limit) or null; the dialog stays open with the error.
+class _UrlDialog extends StatefulWidget {
+  const _UrlDialog({required this.defaultAction, required this.onSave});
+
+  final String defaultAction;
+  final Future<Object?> Function(String? name, String url, String action) onSave;
+
+  @override
+  State<_UrlDialog> createState() => _UrlDialogState();
+}
+
+class _UrlDialogState extends State<_UrlDialog> {
+  final _url = TextEditingController();
+  final _name = TextEditingController();
+  late String _action = widget.defaultAction;
+  Object? _error;
+  bool _saving = false;
+
+  @override
+  void dispose() {
+    _url.dispose();
+    _name.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    var url = _url.text.trim();
+    if (url.isEmpty || _saving) return;
+    // A link typed without its scheme: https is the only one allowed.
+    if (!url.contains('://')) url = 'https://$url';
+    final name = _name.text.trim();
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    final err = await widget.onSave(name.isEmpty ? null : name, url, _action);
+    if (!mounted) return;
+    if (err == null) {
+      Navigator.pop(context);
+      return;
+    }
+    setState(() {
+      _saving = false;
+      _error = err;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final l = context.l;
+    final e = _error;
+    final message = e == null ? null : errorText(l, e);
+    return AlertDialog(
+      title: Text(l.routingUrlAdd),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              key: const Key('routing.url'),
+              controller: _url,
+              autofocus: true,
+              autocorrect: false,
+              keyboardType: TextInputType.url,
+              decoration: InputDecoration(
+                labelText: l.routingUrlLabel,
+                hintText: l.routingUrlHint,
+                helperText: l.routingUrlHelp,
+                helperMaxLines: 4,
+                errorText: message,
+                errorMaxLines: 4,
+              ),
+              onChanged: (_) {
+                if (_error != null) setState(() => _error = null);
+              },
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('routing.url.name'),
+              controller: _name,
+              textCapitalization: TextCapitalization.sentences,
+              maxLength: 100,
+              decoration: InputDecoration(labelText: l.routingUrlName),
+            ),
+            Text(l.routingImportAction, style: Theme.of(context).textTheme.labelLarge),
+            const SizedBox(height: 8),
+            SegmentedButton<String>(
+              key: const Key('routing.url.action'),
+              segments: [
+                ButtonSegment(value: 'proxy', label: Text(l.routingActionProxy)),
+                ButtonSegment(value: 'direct', label: Text(l.routingActionDirect)),
+              ],
+              selected: {_action},
+              onSelectionChanged: _saving ? null : (s) => setState(() => _action = s.first),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(onPressed: _saving ? null : () => Navigator.pop(context), child: Text(l.cancel)),
+        FilledButton(
+          key: const Key('routing.url.save'),
+          onPressed: _saving ? null : _submit,
+          child: _saving ? const ButtonSpinner() : Text(l.routingImportSave),
+        ),
       ],
     );
   }

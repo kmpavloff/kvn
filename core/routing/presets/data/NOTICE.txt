@@ -1,0 +1,97 @@
+Sources of the kvn presets (docs/M5.md, 7)
+
+The presets ru-direct and ru-blocked are built into the app as snapshots
+(ru-direct.txt, ru-blocked.txt in this directory, made by core/cmd/presets);
+the app updates them, and downloads ru-blocked-full and ru-direct-ip, from
+the same sources through the VPN tunnel. The lists are data about domains
+and networks; kvn does not change their entries other than leaving out
+duplicates, entries a parent domain of the same preset already covers,
+special-use names and special-purpose networks, and (ru-direct) networks
+outside Russia's address space.
+
+ru-direct
+  lib4u/amnezia-tunneling-ru: amnezia.json (domains) and
+  amnezia-ip-lite.json (networks, kept only inside amnezia-ip.json)
+  https://github.com/lib4u/amnezia-tunneling-ru
+  Licence: the repository has NO licence file (checked 2026-12-18), so
+  no licence is stated for the files as such (docs/M5.md, 17.7). What the files are made of:
+  - the domains: lists of v2fly domain-list-community
+    (https://github.com/v2fly/domain-list-community), MIT (below);
+  - the networks: addresses its build resolved for those domains, widened
+    to the prefixes of v2fly/geoip's ru.txt (https://github.com/v2fly/geoip,
+    CC BY-SA 4.0, https://creativecommons.org/licenses/by-sa/4.0/; built
+    from IP geolocation data by DB-IP, https://db-ip.com, CC BY 4.0) and of
+    the ip2asn table of iptoasn.com (public domain, PDDL 1.0). The networks
+    of ru-direct.txt are an adaptation of that data and are shared under
+    CC BY-SA 4.0.
+
+ru-direct-ip (not built into the app; downloaded when enabled)
+  lib4u/amnezia-tunneling-ru: amnezia-ip.json, the IPv4 networks of
+  v2fly/geoip's ru.txt (CC BY-SA 4.0; IP geolocation data by DB-IP,
+  CC BY 4.0). Licence of the repository: see ru-direct.
+
+ru-blocked
+  antifilter.download community edition: list/domains.lst and
+  list/community.lst
+  https://community.antifilter.download/
+  re:filter (1andrevich/Re-filter-lists): community.lst
+  https://github.com/1andrevich/Re-filter-lists
+  Licence: antifilter.download has no formal licence; its site invites
+  everyone to copy the files by their direct links and "do with them
+  whatever you want" ("копировать эти файлы к себе по прямым ссылкам ...
+  и делать на основе их всё, что захотите", https://antifilter.download/).
+  re:filter: MIT (below).
+
+ru-blocked-full (not built into the app; downloaded when enabled)
+  re:filter domains_all.lst; antifilter.download list/allyouneed.lst
+  Licences as above.
+
+-------------------------------------------------------------------------
+v2fly domain-list-community
+
+MIT License
+
+Copyright (c) 2018-2019 V2Ray
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+-------------------------------------------------------------------------
+re:filter (Re-filter-lists)
+
+MIT License
+
+Copyright (c) 2024 Andrevich
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

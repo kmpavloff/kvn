@@ -122,6 +122,9 @@ type Core struct {
 	// started with: its refreshes update the running VPN, and the link
 	// monitor checks through it.
 	vpnAccess string
+
+	// listNudge makes the schedule of list updates look now (lists.go).
+	listNudge chan struct{}
 }
 
 // openError is an Open failure; its message is the error JSON.
@@ -200,6 +203,7 @@ func open(cfg config, storageKey []byte, deliver func(string)) (*Core, error) {
 	c.vpn.Register(c.d, c.vpnProfile)
 	c.register()
 	c.registerRouting()
+	c.registerLists()
 	return c, nil
 }
 

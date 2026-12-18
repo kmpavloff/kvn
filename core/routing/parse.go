@@ -47,7 +47,7 @@ func (p *Parsed) Counts() profile.Counts {
 // text or the list is larger than the limits.
 func Parse(text, format string) (*Parsed, error) {
 	if len(text) > MaxFileBytes {
-		return nil, &LimitError{What: "bytes", N: len(text), Max: MaxFileBytes}
+		return nil, &LimitError{What: "bytes", N: len(text), Max: MaxFileBytes, Key: profile.LimitFileBytes}
 	}
 	text = strings.TrimPrefix(text, "\uFEFF")
 	if format == "" || format == FormatAuto {

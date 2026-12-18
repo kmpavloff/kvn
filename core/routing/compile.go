@@ -34,15 +34,36 @@ type Rule struct {
 
 // List is a list enabled (or kept disabled) on the device. Exactly one
 // source: File (an imported file, stored by the SHA-256 of its text under
-// client/lists/), Preset or URL (later steps of M5; not compiled yet).
+// client/lists/), Preset (a preset of the app's catalogue,
+// kvn/core/routing/presets; the list's ID is the preset's) or URL (a list
+// the app downloads through the tunnel, in Format).
 type List struct {
 	ID      string `json:"id"`
 	Name    string `json:"name,omitempty"`
 	File    string `json:"file,omitempty"`
 	Preset  string `json:"preset,omitempty"`
 	URL     string `json:"url,omitempty"`
+	Format  string `json:"format,omitempty"`
 	Action  string `json:"action"`
 	Enabled bool   `json:"enabled"`
+}
+
+// Source kinds of a list (List.Source).
+const (
+	SourceFile   = "file"
+	SourcePreset = "preset"
+	SourceURL    = "url"
+)
+
+// Source is where the list's content comes from.
+func (l List) Source() string {
+	switch {
+	case l.Preset != "":
+		return SourcePreset
+	case l.URL != "":
+		return SourceURL
+	}
+	return SourceFile
 }
 
 // DefaultSettings are the settings of an access that has none stored.
@@ -69,8 +90,9 @@ func (s *Settings) Normalize() {
 
 // Validate checks settings to be stored: the mode, actions (proxy or
 // direct: block is not offered on the device), entries that parse, list
-// IDs and sources, and the device's limits (*LimitError). Lists from
-// presets and links are not supported yet.
+// IDs and sources (a URL as CheckListURL; whether a preset exists is the
+// caller's: the catalogue is the app's), and the device's limits
+// (*LimitError).
 func (s *Settings) Validate() error {
 	switch s.Mode {
 	case ModeNetwork, ModeAll, ModeExcept, ModeOnly:
@@ -78,10 +100,10 @@ func (s *Settings) Validate() error {
 		return fmt.Errorf("unknown mode %q", s.Mode)
 	}
 	if len(s.Rules) > MaxRules {
-		return &LimitError{What: "entries in my sites", N: len(s.Rules), Max: MaxRules}
+		return &LimitError{What: "entries in my sites", N: len(s.Rules), Max: MaxRules, Key: profile.LimitRules}
 	}
 	if len(s.Lists) > MaxLists {
-		return &LimitError{What: "lists", N: len(s.Lists), Max: MaxLists}
+		return &LimitError{What: "lists", N: len(s.Lists), Max: MaxLists, Key: profile.LimitLists}
 	}
 	var c profile.Counts
 	for i, r := range s.Rules {
@@ -97,8 +119,14 @@ func (s *Settings) Validate() error {
 	if err := c.Check(); err != nil {
 		return err
 	}
-	ids := map[string]bool{}
+	ids, urls := map[string]bool{}, map[string]bool{}
 	for i, l := range s.Lists {
+		sources := 0
+		for _, v := range []string{l.File, l.Preset, l.URL} {
+			if v != "" {
+				sources++
+			}
+		}
 		switch {
 		case l.ID == "" || len(l.ID) > maxIDLen:
 			return fmt.Errorf("list %d: bad id", i+1)
@@ -106,10 +134,28 @@ func (s *Settings) Validate() error {
 			return fmt.Errorf("list %d: duplicate id", i+1)
 		case len(l.Name) > maxNameLen:
 			return fmt.Errorf("list %d: name too long", i+1)
-		case l.Preset != "" || l.URL != "":
-			return fmt.Errorf("list %d: lists from presets and links are not supported yet", i+1)
-		case !validFileID(l.File):
+		case sources != 1:
+			return fmt.Errorf("list %d: needs exactly one source (file, preset or url)", i+1)
+		case l.File != "" && !validFileID(l.File):
 			return fmt.Errorf("list %d: no file", i+1)
+		case l.Preset != "" && l.ID != l.Preset:
+			return fmt.Errorf("list %d: a preset's list has the preset's id", i+1)
+		case l.Format != "" && l.URL == "":
+			return fmt.Errorf("list %d: a format is only for lists by URL", i+1)
+		}
+		if l.URL != "" {
+			if err := CheckListURL(l.URL); err != nil {
+				return fmt.Errorf("list %d: %w", i+1, err)
+			}
+			if urls[l.URL] {
+				return fmt.Errorf("list %d: the same URL twice", i+1)
+			}
+			urls[l.URL] = true
+			switch l.Format {
+			case "", FormatAuto, FormatDomains, FormatCIDRs, FormatAmnezia, FormatV2fly:
+			default:
+				return fmt.Errorf("list %d: unknown format %q", i+1, l.Format)
+			}
 		}
 		ids[l.ID] = true
 		if err := deviceAction(l.Action); err != nil {
@@ -172,17 +218,44 @@ type Content struct {
 	CIDRs   []string
 }
 
-// FileFunc returns the content of a stored list file.
-type FileFunc func(id string) (*Content, error)
+// ContentFunc returns the content of a list of the device's settings; an
+// error that is a *ListError or a *LimitError says why it is not
+// available.
+type ContentFunc func(l List) (*Content, error)
 
 // ErrFileMissing: a list's file is gone or cannot be read.
-var ErrFileMissing = errors.New("routing: list file missing")
+var ErrFileMissing = &ListError{Code: ListFileMissing, Err: errors.New("routing: list file missing")}
+
+// Why a list does not apply (ListState.Code, ListError.Code).
+const (
+	// ListLimitExceeded: the list (alone, or with the lists before it)
+	// exceeds a limit of the format; ListState.Limit says which.
+	ListLimitExceeded = "limit_exceeded"
+	// ListFileMissing: an imported list's file cannot be read.
+	ListFileMissing = "file_missing"
+	// ListNotLoaded: a list by URL (or a preset without a snapshot) has
+	// not been downloaded yet, or every download failed.
+	ListNotLoaded = "not_loaded"
+	// ListUnknownPreset: the preset is not in this app's catalogue.
+	ListUnknownPreset = "unknown_preset"
+)
+
+// ListError is why a list's content is not available.
+type ListError struct {
+	Code string
+	Err  error
+}
+
+func (e *ListError) Error() string { return e.Err.Error() }
+func (e *ListError) Unwrap() error { return e.Err }
 
 // Origin says where a compiled rule comes from.
 type Origin struct {
 	Via  string `json:"via"`
 	List string `json:"list,omitempty"`
 	Name string `json:"name,omitempty"`
+	// Preset is the preset's ID for a list from the catalogue.
+	Preset string `json:"preset,omitempty"`
 }
 
 // ListState is what became of a list in the compilation.
@@ -193,8 +266,11 @@ type ListState struct {
 	// Active: the list's rules are in the compiled set (enabled, the mode
 	// applies lists, content available, within the limits).
 	Active bool `json:"active"`
-	// Error explains why an enabled list is not applied.
-	Error string `json:"error,omitempty"`
+	// Error explains why an enabled list is not applied (English); Code
+	// is the same as a List* constant, and Limit the limit it exceeds.
+	Error string      `json:"error,omitempty"`
+	Code  string      `json:"code,omitempty"`
+	Limit *LimitError `json:"-"`
 }
 
 // Compiled is the result for the engine (Routing) with what a check, the
@@ -231,11 +307,11 @@ func EffectiveMode(device string, net *Network) string {
 // Compile builds the engine's routing from the device's settings and the
 // network's layer (nil: none), in the order of docs/M5.md 3.1: "my sites"
 // (consecutive entries with the same action form one rule), the device's
-// enabled lists, the network's lists, then the default of the mode. In
-// ModeAll there are no rules (M2). A list whose content is missing or
-// would exceed a limit of the format is left out as a whole, with the
-// reason in its ListState; files gives the content of file lists.
-func Compile(s *Settings, net *Network, files FileFunc) *Compiled {
+// enabled lists in their order, the network's lists, then the default of
+// the mode. In ModeAll there are no rules (M2). A list whose content is
+// missing or would exceed a limit of the format is left out as a whole,
+// with the reason in its ListState; content gives the content of a list.
+func Compile(s *Settings, net *Network, content ContentFunc) *Compiled {
 	if s == nil {
 		s = DefaultSettings()
 	}
@@ -248,25 +324,25 @@ func Compile(s *Settings, net *Network, files FileFunc) *Compiled {
 		c.Routing.Default = profile.ActionDirect
 	}
 	var totals profile.Counts
-	add := func(rule profile.Rule, o Origin) bool {
+	add := func(rule profile.Rule, o Origin) *LimitError {
 		next := totals
 		next.Add(rule.Domains, rule.CIDRs)
-		if next.Check() != nil {
-			return false
+		if err := next.Check(); err != nil {
+			return err.(*LimitError)
 		}
 		totals = next
 		if len(rule.Domains)+len(rule.CIDRs) > 0 {
 			c.Routing.Rules = append(c.Routing.Rules, rule)
 			c.Origins = append(c.Origins, o)
 		}
-		return true
+		return nil
 	}
 
 	if apply {
 		var cur *profile.Rule
 		flush := func() {
 			if cur != nil {
-				add(*cur, Origin{Via: ViaDeviceRule})
+				add(*cur, Origin{Via: ViaDeviceRule}) // within the limits: Validate
 				cur = nil
 			}
 		}
@@ -292,27 +368,37 @@ func Compile(s *Settings, net *Network, files FileFunc) *Compiled {
 
 	for _, l := range s.Lists {
 		st := ListState{ID: l.ID}
-		var content *Content
-		var err error
-		switch {
-		case l.File != "" && files != nil:
-			content, err = files(l.File)
-		default:
-			err = errors.New("not available in this version")
+		var cont *Content
+		err := errors.New("no content")
+		if content != nil {
+			cont, err = content(l)
 		}
 		if err != nil {
 			if l.Enabled {
-				st.Error = err.Error()
+				st.Error, st.Code = err.Error(), ListNotLoaded
+				var le *ListError
+				var lim *LimitError
+				switch {
+				case errors.As(err, &lim):
+					st.Code, st.Limit = ListLimitExceeded, lim
+				case errors.As(err, &le):
+					st.Code = le.Code
+				}
 			}
 			c.Lists = append(c.Lists, st)
 			continue
 		}
-		st.Domains, st.CIDRs = len(content.Domains), len(content.CIDRs)
+		cidrs := cont.CIDRs
+		if l.Action == profile.ActionDirect {
+			cidrs, _ = WithoutResolvers(cidrs)
+		}
+		st.Domains, st.CIDRs = len(cont.Domains), len(cidrs)
 		if l.Enabled && apply && deviceAction(l.Action) == nil {
-			if add(profile.Rule{Action: l.Action, Domains: content.Domains, CIDRs: content.CIDRs}, Origin{Via: ViaDeviceList, List: l.ID, Name: l.Name}) {
+			o := Origin{Via: ViaDeviceList, List: l.ID, Name: l.Name, Preset: l.Preset}
+			if lim := add(profile.Rule{Action: l.Action, Domains: cont.Domains, CIDRs: cidrs}, o); lim == nil {
 				st.Active = true
 			} else {
-				st.Error = "limit_exceeded: the lists together exceed the limits"
+				st.Error, st.Code, st.Limit = "the lists together exceed the limits: "+lim.Error(), ListLimitExceeded, lim
 			}
 		}
 		c.Lists = append(c.Lists, st)
@@ -320,14 +406,18 @@ func Compile(s *Settings, net *Network, files FileFunc) *Compiled {
 
 	if net != nil {
 		for _, l := range net.Lists {
-			st := ListState{ID: l.ID, Domains: len(l.Domains), CIDRs: len(l.CIDRs), Error: l.Error}
+			cidrs := l.CIDRs
+			if l.Action == profile.ActionDirect {
+				cidrs, _ = WithoutResolvers(cidrs)
+			}
+			st := ListState{ID: l.ID, Domains: len(l.Domains), CIDRs: len(cidrs), Error: l.Error}
 			if apply && l.Error == "" {
 				switch l.Action {
 				case profile.ActionProxy, profile.ActionDirect, profile.ActionBlock:
-					if add(profile.Rule{Action: l.Action, Domains: l.Domains, CIDRs: l.CIDRs}, Origin{Via: ViaNetworkList, List: l.ID, Name: l.Name}) {
+					if lim := add(profile.Rule{Action: l.Action, Domains: l.Domains, CIDRs: cidrs}, Origin{Via: ViaNetworkList, List: l.ID, Name: l.Name}); lim == nil {
 						st.Active = true
 					} else {
-						st.Error = "limit_exceeded: the lists together exceed the limits"
+						st.Error, st.Code, st.Limit = "the lists together exceed the limits: "+lim.Error(), ListLimitExceeded, lim
 					}
 				default:
 					st.Error = "unknown action"

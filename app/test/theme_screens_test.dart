@@ -352,6 +352,30 @@ FakeRouting _routing() => FakeRouting(
   ],
 );
 
+/// Presets and a list by link (step M5.3): everything except Russian
+/// sites, with the blocked list and the user's own list by link.
+FakeRouting _routingLists() {
+  final r = FakeRouting(
+    mode: 'except',
+    rules: [
+      {'entry': 'bank.example.ru', 'action': 'direct'},
+    ],
+  );
+  r.lists = [
+    {
+      'id': 'url-1',
+      'name': 'Мой список',
+      'action': 'proxy',
+      'enabled': true,
+      'url': 'https://lists.example.org/blocked.txt',
+    },
+    {'id': 'ru-blocked', 'action': 'proxy', 'enabled': true, 'preset': 'ru-blocked'},
+    {'id': 'ru-direct', 'action': 'direct', 'enabled': true, 'preset': 'ru-direct'},
+  ];
+  r.downloaded['https://lists.example.org/blocked.txt'] = (1180, 24);
+  return r;
+}
+
 final _screens = <(String, Future<void> Function(WidgetTester))>[
   ('01-connection-off', (tester) async => _pump(tester, _client())),
   (
@@ -404,6 +428,34 @@ final _screens = <(String, Future<void> Function(WidgetTester))>[
       await tester.ensureVisible(find.byKey(const Key('connection.routing')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+    },
+  ),
+  (
+    '04j-routing-presets',
+    (tester) async {
+      await _pump(tester, {..._client(), ..._routingLists().methods()});
+      await tester.ensureVisible(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+      // The ready-made lists and the list by link at the top.
+      final top = tester.getTopLeft(find.byKey(const Key('routing.preset.ru-direct'))).dy;
+      await tester.drag(find.byType(ListView).last, Offset(0, 140 - top));
+      await tester.pumpAndSettle();
+    },
+  ),
+  (
+    '04k-routing-links',
+    (tester) async {
+      await _pump(tester, {..._client(), ..._routingLists().methods()});
+      await tester.ensureVisible(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+      // Further down: my sites and the list by link.
+      final top = tester.getTopLeft(find.byKey(const Key('routing.preset.ru-direct'))).dy;
+      await tester.drag(find.byType(ListView).last, Offset(0, 140 - top - 700));
       await tester.pumpAndSettle();
     },
   ),

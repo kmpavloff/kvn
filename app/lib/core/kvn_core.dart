@@ -295,6 +295,7 @@ class KvnCore {
               err['message'] as String? ?? '',
               network: ev.data['network'] as String? ?? '',
               clusterId: ev.data['cluster_id'] as String? ?? '',
+              limit: ErrorLimit.fromJson(err['limit']),
             );
             if (!_failures.isClosed) _failures.add(e);
             op._finish(null, e);
@@ -329,6 +330,7 @@ CallResult decodeEnvelope(String raw) {
       log: log,
       network: network,
       clusterId: clusterId,
+      limit: ErrorLimit.fromJson(err['limit']),
     );
   }
   final result = decoded['result'];

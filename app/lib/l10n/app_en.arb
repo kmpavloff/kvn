@@ -2257,7 +2257,7 @@
   "routingEntryHint": "example.com or 192.0.2.1",
   "routingEntryHelp": "A site includes its subdomains: example.com also means www.example.com.",
   "routingEntryInvalid": "This does not look like a site or an address. Write it like example.com or 192.0.2.1.",
-  "routingLists": "Lists",
+  "routingLists": "Lists from files",
   "routingListSites": "sites: {count}",
   "@routingListSites": {
     "placeholders": {
@@ -2548,6 +2548,163 @@
   "@limitApps": {
     "placeholders": {
       "max": {
+        "type": "String"
+      }
+    }
+  },
+  "errUrlRefused": "This link will not do: it must be an https link to a site on the Internet, not an address of a home network or localhost.",
+  "errFetchFailed": "The list did not download: the source did not answer or answered with an error.",
+  "limitGzipRatio": "The file is compressed suspiciously well: it does not look like a list.",
+  "routingPresets": "Ready-made lists",
+  "routingPresetRuDirect": "Russian sites and services",
+  "routingPresetRuDirectText": "Direct. Banks, government services, shops, media and other Russian services — if they do not open through the VPN.",
+  "routingPresetRuBlocked": "Blocked in Russia and closed to it",
+  "routingPresetRuBlockedText": "Through the VPN. Sites blocked in Russia and foreign services closed to Russian addresses.",
+  "routingPresetRuBlockedFull": "Blocked: the full list",
+  "routingPresetRuBlockedFullText": "Through the VPN. Everything from the register of blocked sites — for the mode “Only selected” when the short list is not enough.",
+  "routingPresetRuDirectIp": "Russian networks: all addresses",
+  "routingPresetRuDirectIpText": "Direct. Everything hosted in Russia, by address: for apps that connect without a site’s name.",
+  "routingPresetRuDirectIpNote": "About 13 thousand networks, a few MB of memory while the VPN is on; downloaded when you turn it on. Sites from the “blocked” lists below still go through the VPN.",
+  "routingPresetHeavyNote": "Large: about 75 thousand sites and 12 thousand networks. While the VPN is on it takes about 40 MB of the phone’s memory, briefly more when the VPN starts. It is downloaded when you turn it on.",
+  "routingPresetsNotice": "Sources and licences",
+  "routingListSnapshot": "Built-in copy of {date}",
+  "@routingListSnapshot": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "routingListUpdated": "Updated {date}",
+  "@routingListUpdated": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "routingListStale": "Not updated for a long time (last on {date}), but it applies.",
+  "@routingListStale": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "routingListLoading": "Downloading…",
+  "routingListNotLoaded": "Not downloaded yet.",
+  "routingListNotLoadedReason": "Not downloaded: {reason}.",
+  "@routingListNotLoadedReason": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "routingListUpdateFailed": "Not updated: {reason}. The previous copy applies.",
+  "@routingListUpdateFailed": {
+    "placeholders": {
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "routingListUnknownPreset": "Does not apply: this version of the app does not know this list.",
+  "routingListTooBigSites": "Does not apply: with the other lists that is {value} sites, and at most {max} are allowed.",
+  "@routingListTooBigSites": {
+    "placeholders": {
+      "value": {
+        "type": "String"
+      },
+      "max": {
+        "type": "String"
+      }
+    }
+  },
+  "routingListTooBigAddresses": "Does not apply: with the other lists that is {value} addresses and networks, and at most {max} are allowed.",
+  "@routingListTooBigAddresses": {
+    "placeholders": {
+      "value": {
+        "type": "String"
+      },
+      "max": {
+        "type": "String"
+      }
+    }
+  },
+  "routingFailNoServer": "no connection to the VPN server",
+  "routingFailUrl": "the link will not do",
+  "routingFailFetch": "the source did not answer",
+  "routingFailTooBig": "the file is larger than {size}",
+  "@routingFailTooBig": {
+    "placeholders": {
+      "size": {
+        "type": "String"
+      }
+    }
+  },
+  "routingFailRatio": "the file is compressed suspiciously well",
+  "routingFailLimit": "it has {value} entries, and at most {max} are allowed",
+  "@routingFailLimit": {
+    "placeholders": {
+      "value": {
+        "type": "String"
+      },
+      "max": {
+        "type": "String"
+      }
+    }
+  },
+  "routingFailInvalid": "it is not a list of sites or addresses",
+  "routingFailCancelled": "the download was interrupted",
+  "routingFailOther": "an error",
+  "routingUrlLists": "Lists by link",
+  "routingUrlListsEmpty": "A list of sites or addresses on the Internet: the app downloads it only through the VPN and updates it once a day.",
+  "routingUrlAdd": "Add a list by link",
+  "routingUrlLabel": "Link",
+  "routingUrlHint": "https://example.org/list.txt",
+  "routingUrlHelp": "A file with a list of sites or addresses: one per line, AmneziaVPN’s or v2fly’s format. It is downloaded only through the VPN.",
+  "routingUrlName": "Name (optional)",
+  "routingUrlAdded": "List “{name}” added",
+  "@routingUrlAdded": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "routingUrlDeleteText": "Its sites stop applying; the downloaded copy is deleted.",
+  "routingUpdate": "Update the lists",
+  "routingUpdateNothing": "Nothing to update: turn on a ready-made list or add a list by link.",
+  "routingUpdateDone": "The lists are up to date",
+  "routingUpdateSomeFailed": "{failed} of {total} were not updated: {reason}. The previous copies apply.",
+  "@routingUpdateSomeFailed": {
+    "placeholders": {
+      "failed": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      },
+      "reason": {
+        "type": "String"
+      }
+    }
+  },
+  "routingHintExcept": "Right now everything goes through the VPN: turn on “Russian sites and services” or add sites that go direct.",
+  "routingHintOnly": "Right now everything goes direct, around the VPN: turn on “Blocked in Russia and closed to it” or add sites that go through the VPN.",
+  "routingCheckPresetName": "By its name: the list “{name}”.",
+  "@routingCheckPresetName": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "routingCheckPresetAddress": "By its address: the list “{name}”.",
+  "@routingCheckPresetAddress": {
+    "placeholders": {
+      "name": {
         "type": "String"
       }
     }

@@ -52,6 +52,23 @@ const (
 type Error struct {
 	Code    string `json:"code"`
 	Message string `json:"message"`
+	// Limit names the limit an error exceeded (limit_exceeded), so that a
+	// screen need not parse the message.
+	Limit *Limit `json:"limit,omitempty"`
+}
+
+// Limit is a size limit an error exceeded: which one (a stable key such as
+// "domains"), the value that exceeded it and the limit.
+type Limit struct {
+	What  string `json:"what"`
+	Value int    `json:"value"`
+	Max   int    `json:"max"`
+}
+
+// LimitInfo is implemented by errors that exceed a size limit; Error
+// objects made from them carry it.
+type LimitInfo interface {
+	LimitInfo() (what string, value, max int)
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -479,7 +496,13 @@ func (d *Dispatcher) toError(err error) *Error {
 			code = CodeFailed
 		}
 	}
-	return &Error{Code: code, Message: err.Error()}
+	out := &Error{Code: code, Message: err.Error()}
+	var li LimitInfo
+	if errors.As(err, &li) {
+		w, v, m := li.LimitInfo()
+		out.Limit = &Limit{What: w, Value: v, Max: m}
+	}
+	return out
 }
 
 func envelope(result any, log []string, e *Error, tags map[string]string) string {

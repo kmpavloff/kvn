@@ -1,6 +1,8 @@
 // Typed views of the core's responses (docs/CORE-API.md, section 5).
 // Only what the UI draws; unknown fields are ignored.
 
+import 'errors.dart';
+
 DateTime? _time(Object? v) => v is String && v.isNotEmpty ? DateTime.tryParse(v) : null;
 int _int(Object? v) => v is num ? v.toInt() : 0;
 String _str(Object? v) => v is String ? v : '';
@@ -789,48 +791,170 @@ class RoutingRule {
   Map<String, Object?> toJson() => {'entry': entry, 'action': action};
 }
 
+/// A size limit a list exceeded (as in errors: `limit`).
+typedef RoutingLimit = ErrorLimit;
+
+/// Why the last update of a downloaded list failed (its last good copy,
+/// if any, still applies): `server_unreachable`, `url_refused`,
+/// `fetch_failed`, `limit_exceeded` (with [limit]), `list_invalid`,
+/// `cancelled`.
+class ListFailure {
+  const ListFailure({required this.code, this.message = '', this.limit, this.at});
+
+  static ListFailure? fromJson(Object? j) {
+    if (j is! Map) return null;
+    final m = j.cast<String, dynamic>();
+    return ListFailure(
+      code: _str(m['code']),
+      message: _str(m['message']),
+      limit: ErrorLimit.fromJson(m['limit']),
+      at: _time(m['at']),
+    );
+  }
+
+  final String code;
+  final String message;
+  final RoutingLimit? limit;
+  final DateTime? at;
+}
+
 /// A list enabled (or kept off) on the device (`routing.get`
-/// device.lists); for now only imported files.
+/// device.lists): an imported file, a preset or a list by URL.
 class RoutingList {
   RoutingList.fromJson(Map<String, dynamic> j)
     : id = _str(j['id']),
       name = _str(j['name']),
       action = _str(j['action']),
       enabled = j['enabled'] == true,
-      source = _str(j['source']),
+      source = switch (_str(j['source'])) {
+        'preset' => 'preset',
+        'url' => 'url',
+        _ => 'file',
+      },
       file = _str(j['file']),
+      preset = _str(j['preset']),
+      url = _str(j['url']),
+      format = _str(j['format']),
       domains = _int(j['domains']),
       cidrs = _int(j['cidrs']),
       active = j['active'] == true,
-      error = _str(j['error']);
+      error = _errorCode(_str(j['error'])),
+      errorMessage = _str(j['error_message']),
+      limit = ErrorLimit.fromJson(j['limit']),
+      updatedAt = _time(j['updated_at']),
+      snapshot = j['snapshot'] == true,
+      stale = j['stale'] == true,
+      loading = j['loading'] == true,
+      updateError = ListFailure.fromJson(j['update_error']);
+
+  /// An older core sent English text ("limit_exceeded: ..."): its code.
+  static String _errorCode(String e) {
+    if (e.isEmpty || RegExp(r'^[a-z_]+$').hasMatch(e)) return e;
+    return e.startsWith('limit_exceeded') ? 'limit_exceeded' : 'file_missing';
+  }
 
   final String id;
   final String name;
   final String action;
   final bool enabled;
 
-  /// `file` (presets and links come later).
+  /// `file`, `preset` or `url`.
   final String source;
 
   /// The stored file's ID (the SHA-256 of its text).
   final String file;
+
+  /// The preset's ID (`ru-direct`, `ru-blocked`, `ru-blocked-full`).
+  final String preset;
+
+  /// The list's URL and format (lists by URL).
+  final String url;
+  final String format;
   final int domains;
   final int cidrs;
 
   /// Its rules apply now (on, the mode applies lists, within the limits).
   final bool active;
 
-  /// Why an enabled list does not apply (English, from the core).
+  /// Why an enabled list does not apply: `limit_exceeded` (with [limit]),
+  /// `not_loaded`, `file_missing`, `unknown_preset`.
   final String error;
 
-  /// The list as `routing.set` keeps it (the stored file), with changes.
+  /// The same in English, from the core.
+  final String errorMessage;
+  final RoutingLimit? limit;
+
+  /// Presets and lists by URL: the content in use was current then (the
+  /// last download or the snapshot's date); it is the app's snapshot; not
+  /// updated for 14 days; downloading now; the last update failed.
+  final DateTime? updatedAt;
+  final bool snapshot;
+  final bool stale;
+  final bool loading;
+  final ListFailure? updateError;
+
+  bool get isFile => source == 'file';
+  bool get isPreset => source == 'preset';
+  bool get isUrl => source == 'url';
+
+  /// The host of a list by URL.
+  String get host => Uri.tryParse(url)?.host ?? url;
+
+  /// The list as `routing.set` keeps it (its source), with changes.
   Map<String, Object?> toSet({bool? enabled, String? action}) => {
     'id': id,
-    'name': name,
+    if (!isPreset) 'name': name,
     'action': action ?? this.action,
     'enabled': enabled ?? this.enabled,
-    'file': file,
+    if (isFile) 'file': file,
+    if (isPreset) 'preset': preset,
+    if (isUrl) 'url': url,
+    if (isUrl && format.isNotEmpty) 'format': format,
   };
+}
+
+/// A preset of the app's catalogue (`routing.get` presets,
+/// `routing.presets`).
+class RoutingPreset {
+  RoutingPreset.fromJson(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      action = _str(j['action']),
+      heavy = j['heavy'] == true,
+      snapshotAt = _time(j['snapshot_at']),
+      domains = _int(j['domains']),
+      cidrs = _int(j['cidrs']),
+      everyHours = _int(j['every_hours']),
+      hosts = (j['hosts'] as List?)?.whereType<String>().toList() ?? const [];
+
+  final String id;
+  final String action;
+
+  /// Large (tens of MB of the engine's memory), downloaded when enabled.
+  final bool heavy;
+
+  /// The snapshot built into the app (none for a heavy preset) and its
+  /// size.
+  final DateTime? snapshotAt;
+  final int domains;
+  final int cidrs;
+  final int everyHours;
+  final List<String> hosts;
+}
+
+/// How the update of one list went (`routing.update`, `routing.updated`).
+class ListUpdate {
+  ListUpdate.fromJson(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      updated = j['updated'] == true,
+      error = ListFailure.fromJson(j['error']);
+
+  static List<ListUpdate> listFrom(Object? v) => _list(v).map(ListUpdate.fromJson).toList();
+
+  final String id;
+
+  /// The content changed.
+  final bool updated;
+  final ListFailure? error;
 }
 
 /// Split tunnelling settings of a connection and what they compile to
@@ -842,7 +966,11 @@ class RoutingInfo {
       modeEffective = _str(j['mode_effective']),
       rules = _list((j['device'] as Map?)?['rules']).map(RoutingRule.fromJson).toList(),
       lists = _list((j['device'] as Map?)?['lists']).map(RoutingList.fromJson).toList(),
+      presets = _list(j['presets']).map(RoutingPreset.fromJson).toList(),
       direct = j['direct'] == true,
+      actionsKnown = j['actions'] is Map,
+      actionProxy = (j['actions'] as Map?)?['proxy'] == true,
+      actionDirect = (j['actions'] as Map?)?['direct'] == true,
       maxRules = _int((j['limits'] as Map?)?['rules']),
       maxLists = _int((j['limits'] as Map?)?['lists']),
       maxFileBytes = _int((j['limits'] as Map?)?['file_bytes']),
@@ -858,11 +986,23 @@ class RoutingInfo {
   /// rules is `all`).
   final String modeEffective;
   final List<RoutingRule> rules;
+
+  /// Every list in the order they apply (files and lists by URL, then
+  /// presets).
   final List<RoutingList> lists;
+
+  /// The app's catalogue of presets (empty with an older core).
+  final List<RoutingPreset> presets;
 
   /// Some traffic besides the local network goes direct: the status and
   /// the notification say so.
   final bool direct;
+
+  /// Whether a rule in force sends something through the VPN / direct
+  /// ([actionsKnown]: the core says so; an older core does not).
+  final bool actionsKnown;
+  final bool actionProxy;
+  final bool actionDirect;
   final int maxRules;
   final int maxLists;
   final int maxFileBytes;
@@ -875,6 +1015,9 @@ class RoutingInfo {
     'except' || 'only' => modeEffective,
     _ => 'all',
   };
+
+  /// The device's list of preset [id], if it has one.
+  RoutingList? presetList(String id) => lists.where((l) => l.isPreset && l.preset == id).firstOrNull;
 
   List<Map<String, Object?>> listsToSet() => [for (final l in lists) l.toSet()];
 }
@@ -943,6 +1086,7 @@ class RoutingCheck {
       via = _str(j['via']),
       list = _str(j['list']),
       name = _str(j['name']),
+      preset = _str(j['preset']),
       entry = _str(j['entry']),
       byName = j['by_name'] == true;
 
@@ -961,6 +1105,9 @@ class RoutingCheck {
   /// The list's ID and name, the matching entry.
   final String list;
   final String name;
+
+  /// The preset's ID when a preset decided.
+  final String preset;
   final String entry;
 
   /// A domain entry decided.

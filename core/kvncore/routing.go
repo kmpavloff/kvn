@@ -3,21 +3,29 @@ package kvncore
 import (
 	"context"
 	"errors"
+	"net/url"
+	"slices"
 	"strings"
+	"time"
 
 	"kvn/core/client"
 	"kvn/core/internal/callapi"
 	"kvn/core/internal/vpnhost"
 	"kvn/core/profile"
 	"kvn/core/routing"
+	"kvn/core/routing/fetch"
+	"kvn/core/routing/presets"
 )
 
 // Split tunnelling by address (docs/M5.md, 12.1): routing.get, routing.set,
 // routing.parse, routing.export, routing.check and the event
-// routing.changed. The settings are each access's own (client/routing.go)
-// and never leave the device; nothing here logs entries. Per app
-// (Android, 10.1): routing.apps_get, routing.apps_set and the event
-// routing.apps_changed, one setting for the device (client/apps.go).
+// routing.changed; presets and lists by URL with their downloads
+// (lists.go): routing.presets, routing.update, the events
+// routing.updating and routing.updated. The settings are each access's
+// own (client/routing.go) and never leave the device; nothing here logs
+// entries or URLs. Per app (Android, 10.1): routing.apps_get,
+// routing.apps_set and the event routing.apps_changed, one setting for
+// the device (client/apps.go).
 
 // Error codes of the routing methods.
 const (
@@ -30,6 +38,12 @@ const (
 	// CodeAppsEmpty: routing.apps_set with the mode "only" and no app
 	// (the VPN would carry nothing).
 	CodeAppsEmpty = "apps_empty"
+	// CodeURLRefused: a list's URL is not allowed (not https, a private or
+	// local host, longer than 512 bytes); as a list's update error, also a
+	// redirect that is not allowed.
+	CodeURLRefused = fetch.CodeRefused
+	// CodeFetchFailed: a list's download failed (a list's update error).
+	CodeFetchFailed = fetch.CodeFailed
 )
 
 // appsSetReq is routing.apps_set: absent fields keep their value.
@@ -57,15 +71,18 @@ type routingReq struct {
 	ID string `json:"id,omitempty"`
 }
 
-// routingListReq is a list in routing.set: an existing file (file), or a
-// new import (text, format).
+// routingListReq is a list in routing.set: an existing file (file), a new
+// import (text, format), a preset (preset) or a list by URL (url,
+// format).
 type routingListReq struct {
-	ID      string `json:"id"`
+	ID      string `json:"id,omitempty"`
 	Name    string `json:"name,omitempty"`
-	Action  string `json:"action"`
+	Action  string `json:"action,omitempty"`
 	Enabled bool   `json:"enabled"`
 	File    string `json:"file,omitempty"`
 	Text    string `json:"text,omitempty"`
+	Preset  string `json:"preset,omitempty"`
+	URL     string `json:"url,omitempty"`
 	Format  string `json:"format,omitempty"`
 }
 
@@ -92,12 +109,28 @@ type routingList struct {
 	Name    string `json:"name,omitempty"`
 	Action  string `json:"action"`
 	Enabled bool   `json:"enabled"`
-	Source  string `json:"source"` // "file" (presets and links: later)
+	Source  string `json:"source"` // "file", "preset" or "url"
 	File    string `json:"file,omitempty"`
+	Preset  string `json:"preset,omitempty"`
+	URL     string `json:"url,omitempty"`
+	Format  string `json:"format,omitempty"`
 	Domains int    `json:"domains"`
 	CIDRs   int    `json:"cidrs"`
 	Active  bool   `json:"active"`
-	Error   string `json:"error,omitempty"`
+	// Error is why an enabled list does not apply (a routing.List* code),
+	// ErrorMessage the same in English, Limit the limit it exceeds.
+	Error        string         `json:"error,omitempty"`
+	ErrorMessage string         `json:"error_message,omitempty"`
+	Limit        *callapi.Limit `json:"limit,omitempty"`
+	// Presets and lists by URL: when the content in use was current
+	// (the last successful download, or the snapshot's date), whether it
+	// is the app's snapshot, stale (not updated for 14 days), a download
+	// running now, and the last update's failure (the copy stays).
+	UpdatedAt   *time.Time          `json:"updated_at,omitempty"`
+	Snapshot    bool                `json:"snapshot,omitempty"`
+	Stale       bool                `json:"stale,omitempty"`
+	Loading     bool                `json:"loading,omitempty"`
+	UpdateError *client.ListFailure `json:"update_error,omitempty"`
 }
 
 // routingInfo is the result of routing.get and routing.set.
@@ -111,11 +144,20 @@ type routingInfo struct {
 		Rules []routing.Rule `json:"rules"`
 		Lists []routingList  `json:"lists"`
 	} `json:"device"`
-	Totals profile.Counts `json:"totals"`
-	Limits routing.Limits `json:"limits"`
+	// Presets is the app's catalogue (routing.presets, without the
+	// notice).
+	Presets []presetInfo   `json:"presets"`
+	Totals  profile.Counts `json:"totals"`
+	Limits  routing.Limits `json:"limits"`
 	// Direct: some traffic other than the local network goes direct (the
 	// status and the notification say so).
 	Direct bool `json:"direct"`
+	// Actions: whether a rule in force sends something through the VPN
+	// (proxy) or direct; the screen hints when a mode has nothing to do.
+	Actions struct {
+		Proxy  bool `json:"proxy"`
+		Direct bool `json:"direct"`
+	} `json:"actions"`
 	// Summary is what diagnostics may show: the modes and counts, no
 	// entries.
 	Summary routingSummary `json:"summary"`
@@ -129,6 +171,10 @@ type routingSummary struct {
 	ListsActive   int    `json:"lists_active"`
 	Domains       int    `json:"domains"`
 	CIDRs         int    `json:"cidrs"`
+	// Presets are the enabled presets' IDs, ListHosts the hosts of the
+	// enabled lists by URL (docs/M5.md, 13.1: sources, not entries).
+	Presets   []string `json:"presets"`
+	ListHosts []string `json:"list_hosts"`
 }
 
 func (c *Core) registerRouting() {
@@ -150,7 +196,11 @@ func (c *Core) registerRouting() {
 		}
 		c.d.Emit("routing.changed", map[string]string{"id": id})
 		c.routingChanged(id, cl)
-		return c.routingInfo(cl, id)
+		info, err := c.routingInfo(cl, id)
+		if err == nil {
+			c.fetchNew(cl, id, info)
+		}
+		return info, err
 	}))
 	d.Register("routing.parse", method(c, func(ctx context.Context, r *routingParseReq) (any, error) {
 		p, err := routing.Parse(r.Text, r.Format)
@@ -232,25 +282,58 @@ func (c *Core) routingInfo(cl *client.Client, id string) (*routingInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	comp := routing.Compile(s, nil, cl.List)
+	comp := routing.Compile(s, nil, cl.Content)
 	out := &routingInfo{ID: id, Mode: comp.Mode, ModeEffective: comp.ModeEffective, Totals: comp.Totals,
-		Limits: routing.AllLimits, Direct: comp.Direct()}
+		Limits: routing.AllLimits, Direct: comp.Direct(), Presets: catalogue()}
+	for _, r := range comp.Routing.Rules {
+		switch r.Action {
+		case profile.ActionProxy:
+			out.Actions.Proxy = true
+		case profile.ActionDirect:
+			out.Actions.Direct = true
+		}
+	}
 	out.Device.Rules = s.Rules
 	out.Device.Lists = []routingList{}
 	active := 0
+	sum := routingSummary{Mode: comp.Mode, ModeEffective: comp.ModeEffective, Rules: len(s.Rules), Lists: len(s.Lists),
+		Domains: comp.Totals.Domains, CIDRs: comp.Totals.CIDRs, Presets: []string{}, ListHosts: []string{}}
 	for i, l := range s.Lists {
-		rl := routingList{ID: l.ID, Name: l.Name, Action: l.Action, Enabled: l.Enabled, Source: "file", File: l.File}
+		rl := routingList{ID: l.ID, Name: l.Name, Action: l.Action, Enabled: l.Enabled, Source: l.Source(), File: l.File,
+			Preset: l.Preset, URL: l.URL, Format: l.Format}
 		if i < len(comp.Lists) {
 			st := comp.Lists[i]
-			rl.Domains, rl.CIDRs, rl.Active, rl.Error = st.Domains, st.CIDRs, st.Active, st.Error
+			rl.Domains, rl.CIDRs, rl.Active, rl.Error, rl.ErrorMessage = st.Domains, st.CIDRs, st.Active, st.Code, st.Error
+			if st.Limit != nil {
+				w, v, m := st.Limit.LimitInfo()
+				rl.Limit = &callapi.Limit{What: w, Value: v, Max: m}
+			}
 			if st.Active {
 				active++
 			}
 		}
+		if l.Source() != routing.SourceFile {
+			info := c.accesses.ListInfo(cl, l)
+			if !info.UpdatedAt.IsZero() {
+				at := info.UpdatedAt.UTC()
+				rl.UpdatedAt = &at
+			}
+			rl.Snapshot, rl.Stale, rl.Loading, rl.UpdateError = info.Snapshot, info.Stale, info.Loading, info.Failure
+		}
+		if l.Enabled {
+			switch l.Source() {
+			case routing.SourcePreset:
+				sum.Presets = append(sum.Presets, l.Preset)
+			case routing.SourceURL:
+				if u, err := url.Parse(l.URL); err == nil {
+					sum.ListHosts = append(sum.ListHosts, u.Hostname())
+				}
+			}
+		}
 		out.Device.Lists = append(out.Device.Lists, rl)
 	}
-	out.Summary = routingSummary{Mode: comp.Mode, ModeEffective: comp.ModeEffective, Rules: len(s.Rules), Lists: len(s.Lists),
-		ListsActive: active, Domains: comp.Totals.Domains, CIDRs: comp.Totals.CIDRs}
+	sum.ListsActive = active
+	out.Summary = sum
 	return out, nil
 }
 
@@ -276,14 +359,22 @@ func (c *Core) setRouting(cl *client.Client, r *routingSetReq) error {
 	var imports []pending
 	if r.Lists != nil {
 		if len(*r.Lists) > routing.MaxLists {
-			return &routing.LimitError{What: "lists", N: len(*r.Lists), Max: routing.MaxLists}
+			return &routing.LimitError{What: "lists", N: len(*r.Lists), Max: routing.MaxLists, Key: profile.LimitLists}
 		}
 		next.Lists = []routing.List{}
 		for i, l := range *r.Lists {
 			nl := routing.List{ID: l.ID, Name: strings.TrimSpace(l.Name), Action: l.Action, Enabled: l.Enabled, File: l.File}
+			sources := 0
+			for _, v := range []string{l.File, l.Text, l.Preset, l.URL} {
+				if v != "" {
+					sources++
+				}
+			}
 			switch {
-			case l.Text != "" && l.File != "":
-				return callapi.Errorf(callapi.CodeBadRequest, "list %d: text and file together", i+1)
+			case sources != 1:
+				return callapi.Errorf(callapi.CodeBadRequest, "list %d: needs exactly one of file, text, preset and url", i+1)
+			case l.Format != "" && l.Text == "" && l.URL == "":
+				return callapi.Errorf(callapi.CodeBadRequest, "list %d: a format is for text or url", i+1)
 			case l.Text != "":
 				p, err := routing.Parse(l.Text, l.Format)
 				if err != nil {
@@ -291,18 +382,58 @@ func (c *Core) setRouting(cl *client.Client, r *routingSetReq) error {
 				}
 				imports = append(imports, pending{l.Text, p})
 				nl.File = "" // set when stored
+			case l.Preset != "":
+				p := presets.Get(l.Preset)
+				if p == nil {
+					return callapi.Errorf(callapi.CodeBadRequest, "list %d: no preset %q in this version", i+1, l.Preset)
+				}
+				if nl.ID == "" {
+					nl.ID = p.ID
+				}
+				if nl.Action == "" {
+					nl.Action = p.Action
+				}
+				if nl.Action != p.Action {
+					return callapi.Errorf(callapi.CodeBadRequest, "list %d: the preset's action is %s", i+1, p.Action)
+				}
+				nl.Preset = p.ID
+			case l.URL != "":
+				nl.URL = strings.TrimSpace(l.URL)
+				if err := routing.CheckListURL(nl.URL); err != nil {
+					return callapi.Errorf(CodeURLRefused, "list %d: %v", i+1, err)
+				}
+				if l.Format != routing.FormatAuto {
+					nl.Format = l.Format
+				}
+				if nl.Name == "" {
+					u, _ := url.Parse(nl.URL)
+					nl.Name = u.Hostname()
+				}
 			case !cl.HasList(l.File):
 				return callapi.Errorf(callapi.CodeBadRequest, "list %d: no stored file %q (import it with text)", i+1, l.File)
 			}
 			next.Lists = append(next.Lists, nl)
 		}
+		// Presets after the device's own lists, in the catalogue's order
+		// (docs/M5.md, 17.6): a blocked site in .ru goes through the VPN
+		// although ru-direct sends .ru direct.
+		slices.SortStableFunc(next.Lists, func(a, b routing.List) int {
+			ra, rb := -1, -1
+			if a.Preset != "" {
+				ra = presets.Rank(a.Preset)
+			}
+			if b.Preset != "" {
+				rb = presets.Rank(b.Preset)
+			}
+			return ra - rb
+		})
 	}
 	next.Normalize()
 	// Validate with placeholders for the files about to be stored.
 	check := next
 	check.Lists = append([]routing.List{}, next.Lists...)
 	for i := range check.Lists {
-		if check.Lists[i].File == "" {
+		if check.Lists[i].Source() == routing.SourceFile && check.Lists[i].File == "" {
 			check.Lists[i].File = strings.Repeat("0", 64)
 		}
 	}
@@ -310,12 +441,15 @@ func (c *Core) setRouting(cl *client.Client, r *routingSetReq) error {
 		if _, ok := err.(*routing.LimitError); ok {
 			return err
 		}
+		if errors.Is(err, routing.ErrURLRefused) {
+			return callapi.Errorf(CodeURLRefused, "%v", err)
+		}
 		return callapi.Errorf(callapi.CodeBadRequest, "%v", err)
 	}
 	return c.accesses.WithLists(func() error {
 		k := 0
 		for i := range next.Lists {
-			if next.Lists[i].File != "" {
+			if next.Lists[i].Source() != routing.SourceFile || next.Lists[i].File != "" {
 				continue
 			}
 			fid, err := cl.SaveList(imports[k].text, imports[k].parsed)
@@ -336,11 +470,15 @@ func (c *Core) setRouting(cl *client.Client, r *routingSetReq) error {
 			if !l.Enabled {
 				continue
 			}
-			content, err := cl.List(l.File)
-			if err != nil {
+			content, err := cl.Content(l)
+			switch {
+			case err == nil:
+				cnt.Add(content.Domains, content.CIDRs)
+			case l.Source() == routing.SourceFile:
 				return callapi.Errorf(callapi.CodeBadRequest, "list %q: stored file cannot be read", l.ID)
 			}
-			cnt.Add(content.Domains, content.CIDRs)
+			// A list not downloaded yet is checked when it is (it is
+			// then left out as a whole if it does not fit).
 		}
 		if err := cnt.Check(); err != nil {
 			return err

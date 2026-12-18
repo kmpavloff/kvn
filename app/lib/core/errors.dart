@@ -61,6 +61,8 @@ enum ErrorCode {
   limitExceeded('limit_exceeded'),
   listInvalid('list_invalid'),
   appsEmpty('apps_empty'),
+  urlRefused('url_refused'),
+  fetchFailed('fetch_failed'),
 
   /// Bridge: the platform could not provide the storage key.
   storageKeyUnavailable('storage_key_unavailable'),
@@ -95,7 +97,7 @@ enum ErrorCode {
 
 /// A failed call or operation of the core.
 class CoreException implements Exception {
-  CoreException(this.rawCode, this.message, {this.log = const [], this.network = '', this.clusterId = ''})
+  CoreException(this.rawCode, this.message, {this.log = const [], this.network = '', this.clusterId = '', this.limit})
     : code = ErrorCode.fromWire(rawCode);
 
   final ErrorCode code;
@@ -115,6 +117,28 @@ class CoreException implements Exception {
   final String network;
   final String clusterId;
 
+  /// The limit a `limit_exceeded` exceeded (null from an older core: the
+  /// message says it in words).
+  final ErrorLimit? limit;
+
   @override
   String toString() => 'CoreException($rawCode: $message)';
+}
+
+/// `limit` of an error object: which limit (`domains`, `cidrs`,
+/// `keywords`, `regexps`, `rules`, `lists`, `file_bytes`, `gzip_ratio`,
+/// `packages`), the value and the limit.
+class ErrorLimit {
+  const ErrorLimit(this.what, this.value, this.max);
+
+  static ErrorLimit? fromJson(Object? j) {
+    if (j is! Map) return null;
+    final what = j['what'];
+    if (what is! String || what.isEmpty) return null;
+    return ErrorLimit(what, (j['value'] as num?)?.toInt() ?? 0, (j['max'] as num?)?.toInt() ?? 0);
+  }
+
+  final String what;
+  final int value;
+  final int max;
 }

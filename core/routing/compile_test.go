@@ -15,12 +15,16 @@ const (
 	fileC = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 )
 
-func files(m map[string]*Content) FileFunc {
-	return func(id string) (*Content, error) {
-		if c, ok := m[id]; ok {
+// files gives the content of lists by their file, preset or URL.
+func files(m map[string]*Content) ContentFunc {
+	return func(l List) (*Content, error) {
+		if c, ok := m[l.File+l.Preset+l.URL]; ok {
 			return c, nil
 		}
-		return nil, ErrFileMissing
+		if l.File != "" {
+			return nil, ErrFileMissing
+		}
+		return nil, &ListError{Code: ListNotLoaded, Err: errors.New("not downloaded")}
 	}
 }
 
@@ -140,8 +144,11 @@ func TestCompileLimits(t *testing.T) {
 		{ID: "small", File: fileB, Action: profile.ActionDirect, Enabled: true},
 		{ID: "tiny", File: fileC, Action: profile.ActionDirect, Enabled: true},
 	}}, nil, fs)
-	if !c.Lists[0].Active || c.Lists[1].Active || !strings.HasPrefix(c.Lists[1].Error, "limit_exceeded") || !c.Lists[2].Active {
+	if !c.Lists[0].Active || c.Lists[1].Active || c.Lists[1].Code != ListLimitExceeded || !c.Lists[2].Active {
 		t.Fatalf("lists %+v", c.Lists)
+	}
+	if lim := c.Lists[1].Limit; lim == nil || lim.Key != profile.LimitDomains || lim.N != profile.MaxDomains+1 || lim.Max != profile.MaxDomains {
+		t.Fatalf("limit %+v", lim)
 	}
 	if c.Totals.Domains != profile.MaxDomains-9 || len(c.Routing.Rules) != 2 {
 		t.Fatalf("totals %+v, %d rules", c.Totals, len(c.Routing.Rules))
@@ -169,9 +176,19 @@ func TestSettingsValidate(t *testing.T) {
 		"dup id":       {func(s *Settings) { s.Lists = append(s.Lists, s.Lists[0]) }, false},
 		"no file":      {func(s *Settings) { s.Lists[0].File = "" }, false},
 		"bad file":     {func(s *Settings) { s.Lists[0].File = "../../etc/passwd" }, false},
-		"preset":       {func(s *Settings) { s.Lists[0].File, s.Lists[0].Preset = "", "ru-direct" }, false},
-		"url":          {func(s *Settings) { s.Lists[0].File, s.Lists[0].URL = "", "https://lists.example/x.txt" }, false},
-		"rules":        {func(s *Settings) { s.Rules = make([]Rule, MaxRules+1) }, true},
+		"two sources":  {func(s *Settings) { s.Lists[0].URL = "https://lists.example/x.txt" }, false},
+		"preset id":    {func(s *Settings) { s.Lists[0].File, s.Lists[0].Preset = "", "ru-direct" }, false},
+		"http url":     {func(s *Settings) { s.Lists[0].File, s.Lists[0].URL = "", "http://lists.example/x.txt" }, false},
+		"local url":    {func(s *Settings) { s.Lists[0].File, s.Lists[0].URL = "", "https://api.kvn.invalid/x" }, false},
+		"file format":  {func(s *Settings) { s.Lists[0].Format = FormatDomains }, false},
+		"url format": {func(s *Settings) {
+			s.Lists[0].File, s.Lists[0].URL, s.Lists[0].Format = "", "https://lists.example/x.txt", "geosite"
+		}, false},
+		"same url": {func(s *Settings) {
+			s.Lists[0].File, s.Lists[0].URL = "", "https://lists.example/x.txt"
+			s.Lists = append(s.Lists, List{ID: "y", URL: "https://lists.example/x.txt", Action: profile.ActionProxy})
+		}, false},
+		"rules": {func(s *Settings) { s.Rules = make([]Rule, MaxRules+1) }, true},
 		"lists": {func(s *Settings) {
 			for i := range MaxLists {
 				s.Lists = append(s.Lists, List{ID: "l" + strconv.Itoa(i), File: fileB, Action: profile.ActionProxy})
@@ -192,9 +209,71 @@ func TestSettingsValidate(t *testing.T) {
 			t.Errorf("%s: limit error %v: %v", name, c.limit, err)
 		}
 	}
+	ok := good()
+	ok.Lists = append(ok.Lists, List{ID: "ru-direct", Preset: "ru-direct", Action: profile.ActionDirect, Enabled: true},
+		List{ID: "u", URL: "https://lists.example/x.txt", Format: FormatV2fly, Action: profile.ActionProxy})
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("presets and URLs: %v", err)
+	}
 	s := &Settings{}
 	s.Normalize()
 	if s.Mode != ModeNetwork || s.Version != SettingsVersion || s.Validate() != nil {
 		t.Fatalf("normalized %+v", s)
+	}
+}
+
+// Lists by URL and presets compile like files; a list without content
+// says why (not downloaded, unknown preset), a list over a limit names it.
+func TestCompileSources(t *testing.T) {
+	fs := files(map[string]*Content{
+		"ru-blocked":                  {Domains: []string{"domain:blocked.example"}, CIDRs: []string{"192.0.2.0/24"}},
+		"https://lists.example/a.txt": {Domains: []string{"domain:a.example"}},
+	})
+	c := Compile(&Settings{Mode: ModeExcept, Lists: []List{
+		{ID: "u", Name: "U", URL: "https://lists.example/a.txt", Action: profile.ActionDirect, Enabled: true},
+		{ID: "v", URL: "https://lists.example/b.txt", Action: profile.ActionDirect, Enabled: true},
+		{ID: "ru-blocked", Preset: "ru-blocked", Action: profile.ActionProxy, Enabled: true},
+	}}, nil, fs)
+	if got := rulesOf(c); got != "direct:domain:a.example|@device_list/u proxy:domain:blocked.example|192.0.2.0/24@device_list/ru-blocked" {
+		t.Fatalf("rules %s", got)
+	}
+	if c.Lists[1].Active || c.Lists[1].Code != ListNotLoaded || !c.Lists[2].Active {
+		t.Fatalf("lists %+v", c.Lists)
+	}
+	if c.Origins[1].Preset != "ru-blocked" || c.Origins[0].Preset != "" {
+		t.Fatalf("origins %+v", c.Origins)
+	}
+	r, err := c.Check("www.blocked.example")
+	if err != nil || r.Preset != "ru-blocked" || r.List != "ru-blocked" || r.Action != profile.ActionProxy {
+		t.Fatalf("check %+v %v", r, err)
+	}
+	// A list over a limit on its own (a download): the limit, structured.
+	over := func(List) (*Content, error) {
+		return nil, &LimitError{What: "domains", N: 120000, Max: profile.MaxDomains, Key: profile.LimitDomains}
+	}
+	c = Compile(&Settings{Mode: ModeExcept, Lists: []List{{ID: "u", URL: "https://lists.example/a.txt", Action: profile.ActionDirect, Enabled: true}}}, nil, over)
+	if st := c.Lists[0]; st.Active || st.Code != ListLimitExceeded || st.Limit == nil || st.Limit.N != 120000 {
+		t.Fatalf("over the limit: %+v", st)
+	}
+}
+
+func TestCheckListURL(t *testing.T) {
+	for _, u := range []string{"https://lists.example/x.txt", "https://raw.githubusercontent.com/a/b/main/c.lst",
+		"https://203.0.113.7/l.txt", "https://[2001:db8::1]:8443/l", "https://xn--e1afmkfd.xn--p1ai/x"} {
+		if err := CheckListURL(u); err != nil {
+			t.Errorf("%s: %v", u, err)
+		}
+	}
+	for _, u := range []string{"http://lists.example/x", "ftp://lists.example/x", "https://user:pw@lists.example/x",
+		"https://localhost/x", "https://a.localhost/x", "https://api.kvn.invalid/x", "https://printer.local/x",
+		"https://LOCALHOST./x", "https://intranet/x", "https://127.0.0.1/x", "https://10.1.2.3/x", "https://192.168.1.1/x",
+		"https://172.16.0.1/x", "https://100.64.0.1/x", "https://169.254.1.1/x", "https://0.0.0.0/x", "https://[::1]/x",
+		"https://[fd00::1]/x", "https://[fe80::1]/x", "https://[::ffff:192.168.1.1]/x", "https://224.0.0.1/x",
+		"https:///x", "https://" + strings.Repeat("a", 510) + ".example/"} {
+		if err := CheckListURL(u); !errors.Is(err, ErrURLRefused) {
+			t.Errorf("%s accepted: %v", u, err)
+		} else if strings.Contains(err.Error(), "example") || strings.Contains(err.Error(), "localhost/") {
+			t.Errorf("the error names the URL: %v", err)
+		}
 	}
 }

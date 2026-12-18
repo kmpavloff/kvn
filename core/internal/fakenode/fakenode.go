@@ -173,6 +173,10 @@ type Node struct {
 	Block bool
 	// Started is closed when a blocked Provision is waiting.
 	Started chan struct{}
+	// Internet, if set, carries a device tunnel's connections to other
+	// addresses than the client API (the node's way out; set before the
+	// tunnels open).
+	Internet func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	mu     sync.Mutex
 	agent  *agent.Agent
@@ -450,8 +454,12 @@ func (n *Node) Tunnel(profileJSON string) (func(ctx context.Context, network, ad
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		handler.ServeHTTP(w, r)
 	}))
+	internet := n.Internet
 	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if addr != clientapi.ServiceAddr {
+			if internet != nil && email != model.EnrollmentUserID {
+				return internet(ctx, network, addr)
+			}
 			return nil, errors.New("blocked")
 		}
 		var d net.Dialer

@@ -8,11 +8,14 @@ import 'package:kvn_app/platform.dart';
 /// An error a fake method returns ([network]: the managed network the
 /// call was about, as the core tags it).
 class FakeError implements Exception {
-  FakeError(this.code, [this.message = '', this.network = '']);
+  FakeError(this.code, [this.message = '', this.network = '', this.limit]);
 
   final String code;
   final String message;
   final String network;
+
+  /// `limit` of a `limit_exceeded`.
+  final Map<String, Object?>? limit;
 }
 
 /// A result tagged with the managed network it is about (`network`,
@@ -80,7 +83,7 @@ class FakeTransport implements CoreTransport {
       return jsonEncode({'result': r ?? {}});
     } on FakeError catch (e) {
       return jsonEncode({
-        'error': {'code': e.code, 'message': e.message},
+        'error': {'code': e.code, 'message': e.message, 'limit': ?e.limit},
         if (e.network.isNotEmpty) 'network': e.network,
       });
     }
@@ -454,9 +457,14 @@ Map<String, Object?> otherProfile(String id, String name, {String state = 'activ
 
 /// The core's split tunnelling of one connection (docs/CORE-API.md,
 /// «Раздельное туннелирование») for fakes: routing.get, routing.set,
-/// routing.parse, routing.export and routing.check with the core's codes
-/// (`bad_request` for an entry that does not parse, `limit_exceeded` with
-/// the core's message, `list_invalid`) and the event routing.changed.
+/// routing.parse, routing.export, routing.check, routing.presets and
+/// routing.update with the core's codes (`bad_request` for an entry that
+/// does not parse, `limit_exceeded` with the core's message and `limit`,
+/// `list_invalid`, `url_refused`) and the events routing.changed,
+/// routing.updating and routing.updated. Presets come from a snapshot
+/// (ru-direct, ru-blocked) or after a download (ru-blocked-full,
+/// ru-direct-ip); a list by
+/// URL is "loading" until [finishDownloads].
 class FakeRouting {
   FakeRouting({this.mode = 'network', this.id = 'a-000000000001', List<Map<String, Object?>>? rules})
     : rules = rules ?? [];
@@ -477,13 +485,143 @@ class FakeRouting {
   /// routing.get answers this code instead (e.g. `storage_corrupt`).
   String? getError;
 
+  /// Older cores have no presets and no `actions`.
+  bool presetsSupported = true;
+
+  /// Downloaded content by preset ID or URL: (domains, cidrs); a URL in
+  /// [failing] fails with that code.
+  final Map<String, (int, int)> downloaded = {};
+  final Map<String, String> failing = {};
+
+  /// Lists (by ID) downloading now; lists marked stale.
+  final Set<String> loading = {};
+  final Set<String> stale = {};
+
+  /// What the next routing.update reports per list (default: updated).
+  Map<String, Map<String, Object?>> updateErrors = {};
+
+  /// Fields routing.get shows for a list (by ID) over what it computes.
+  final Map<String, Map<String, Object?>> overrides = {};
+
+  static const snapshotAt = '2026-12-18T18:24:23Z';
+
+  static final catalogue = <Map<String, Object?>>[
+    {
+      'id': 'ru-blocked',
+      'action': 'proxy',
+      'heavy': false,
+      'snapshot_at': snapshotAt,
+      'domains': 771,
+      'cidrs': 929,
+      'every_hours': 24,
+      'hosts': ['community.antifilter.download', 'raw.githubusercontent.com'],
+    },
+    {
+      'id': 'ru-blocked-full',
+      'action': 'proxy',
+      'heavy': true,
+      'domains': 0,
+      'cidrs': 0,
+      'every_hours': 24,
+      'hosts': ['raw.githubusercontent.com', 'antifilter.download'],
+    },
+    {
+      'id': 'ru-direct',
+      'action': 'direct',
+      'heavy': false,
+      'snapshot_at': snapshotAt,
+      'domains': 930,
+      'cidrs': 1130,
+      'every_hours': 24,
+      'hosts': ['raw.githubusercontent.com'],
+    },
+    {
+      'id': 'ru-direct-ip',
+      'action': 'direct',
+      'heavy': false,
+      'domains': 0,
+      'cidrs': 0,
+      'every_hours': 24,
+      'hosts': ['raw.githubusercontent.com'],
+    },
+  ];
+
+  static Map<String, Object?>? preset(String id) => catalogue.where((p) => p['id'] == id).firstOrNull;
+
+  /// The content of a list: (domains, cidrs, snapshot) or null.
+  (int, int, bool)? _content(Map<String, Object?> l) {
+    final p = l['preset'] as String?;
+    if (p != null) {
+      if (downloaded[p] case (final d, final c)) return (d, c, false);
+      final cat = preset(p)!;
+      if (cat['snapshot_at'] != null) return (cat['domains'] as int, cat['cidrs'] as int, true);
+      return null;
+    }
+    final u = l['url'] as String?;
+    if (u != null) {
+      if (downloaded[u] case (final d, final c)) return (d, c, false);
+      return null;
+    }
+    final (d, c) = files[l['file']] ?? (0, 0);
+    return (d, c, false);
+  }
+
+  Map<String, Object?> _listJson(Map<String, Object?> l) {
+    final source = l['preset'] != null ? 'preset' : (l['url'] != null ? 'url' : 'file');
+    final cont = _content(l);
+    final enabled = l['enabled'] == true;
+    final active = enabled && cont != null && effective != 'all';
+    final fail = failing[l['url'] ?? l['preset']];
+    return {
+      ...l,
+      'source': source,
+      'domains': cont?.$1 ?? 0,
+      'cidrs': cont?.$2 ?? 0,
+      'active': active,
+      if (enabled && cont == null) 'error': 'not_loaded',
+      if (source != 'file' && cont != null) 'updated_at': cont.$3 ? snapshotAt : '2026-12-19T10:00:00Z',
+      if (cont != null && cont.$3) 'snapshot': true,
+      if (stale.contains(l['id'])) 'stale': true,
+      if (loading.contains(l['id'])) 'loading': true,
+      if (fail != null) 'update_error': {'code': fail, 'message': 'x', 'at': '2026-12-19T11:00:00Z'},
+      ...?overrides[l['id']],
+    };
+  }
+
+  bool _hasAction(String action) =>
+      effective != 'all' &&
+      (rules.any((r) => r['action'] == action) ||
+          lists.any((l) => l['enabled'] == true && l['action'] == action && _content(l) != null));
+
+  /// Ends the downloads under way: their content arrives (or their
+  /// failure), routing.updated.
+  void finishDownloads({int domains = 3, int cidrs = 1}) {
+    final res = <Map<String, Object?>>[];
+    for (final l in lists) {
+      if (!loading.contains(l['id'])) continue;
+      final key = (l['url'] ?? l['preset']) as String;
+      if (failing[key] case final code?) {
+        res.add({
+          'id': l['id'],
+          'updated': false,
+          'error': {'code': code, 'message': 'x'},
+        });
+      } else {
+        downloaded[key] = (domains, cidrs);
+        res.add({'id': l['id'], 'updated': true});
+      }
+    }
+    loading.clear();
+    t?.emit('routing.updated', {'id': id, 'lists': res});
+  }
+
   String get effective => mode == 'network' ? 'all' : mode;
 
   bool get direct =>
       effective == 'only' ||
       (effective == 'except' &&
           (rules.any((r) => r['action'] == 'direct') ||
-              lists.any((l) => l['enabled'] == true && l['action'] == 'direct')));
+              lists.any((l) => l['enabled'] == true && l['action'] == 'direct' && _content(l) != null)));
 
   Map<String, Object?> info() => {
     'id': id,
@@ -492,11 +630,10 @@ class FakeRouting {
     'network': null,
     'device': {
       'rules': rules,
-      'lists': [
-        for (final l in lists)
-          {...l, 'source': 'file', 'active': l['enabled'] == true && effective != 'all', 'error': ''},
-      ],
+      'lists': [for (final l in lists) _listJson(l)],
     },
+    if (presetsSupported) 'presets': catalogue,
+    if (presetsSupported) 'actions': {'proxy': _hasAction('proxy'), 'direct': _hasAction('direct')},
     'totals': {'domains': rules.length, 'cidrs': 0, 'keywords': 0, 'regexps': 0},
     'limits': {
       'domains': 100000,
@@ -562,13 +699,44 @@ class FakeRouting {
         if (!_validEntry('${x['entry']}')) throw FakeError('bad_request', 'entry ${i + 1}: bad name in entry');
       }
       if (nextRules.length > maxRules) {
-        throw FakeError('limit_exceeded', '${nextRules.length} entries in my sites, more than the limit of $maxRules');
+        throw FakeError(
+          'limit_exceeded',
+          '${nextRules.length} entries in my sites, more than the limit of $maxRules',
+          '',
+          {'what': 'rules', 'value': nextRules.length, 'max': maxRules},
+        );
       }
       var nextLists = lists;
       if (r['lists'] != null) {
         nextLists = [];
         for (final x in r['lists'] as List) {
           final l = (x as Map).cast<String, Object?>();
+          if (l['preset'] != null) {
+            final cat = preset(l['preset'] as String);
+            if (cat == null) throw FakeError('bad_request', 'no such preset');
+            nextLists.add({
+              'id': l['id'] ?? l['preset'],
+              'action': l['action'] ?? cat['action'],
+              'enabled': l['enabled'] == true,
+              'preset': l['preset'],
+            });
+            continue;
+          }
+          if (l['url'] != null) {
+            final u = l['url'] as String;
+            if (!u.startsWith('https://') || u.contains('192.168.') || u.contains('localhost')) {
+              throw FakeError('url_refused', 'list 1: URL not allowed: not https');
+            }
+            nextLists.add({
+              'id': l['id'],
+              'name': l['name'] ?? Uri.parse(u).host,
+              'action': l['action'],
+              'enabled': l['enabled'] == true,
+              'url': u,
+              'format': ?l['format'],
+            });
+            continue;
+          }
           var file = l['file'] as String? ?? '';
           if (l['text'] != null) {
             final (d, c, _) = _parse(l['text'] as String);
@@ -593,7 +761,35 @@ class FakeRouting {
       rules = nextRules;
       lists = nextLists;
       t?.emit('routing.changed', {'id': id});
+      // Enabled lists without content start downloading.
+      final fresh = [
+        for (final l in lists)
+          if (l['enabled'] == true && l['file'] == null && _content(l) == null && !loading.contains(l['id']))
+            l['id'] as String,
+      ];
+      if (fresh.isNotEmpty) {
+        loading.addAll(fresh);
+        t?.emit('routing.updating', {'id': id, 'lists': fresh});
+      }
       return info();
+    },
+    'routing.presets': (_) => {'presets': catalogue, 'notice': 'Sources of the kvn presets\n\nMIT License'},
+    'routing.update': (r) {
+      final op = r['operation_id'] as String;
+      final res = [
+        for (final l in lists)
+          if (l['enabled'] == true && l['file'] == null)
+            {'id': l['id'], 'updated': updateErrors[l['id']] == null, 'error': ?updateErrors[l['id']]},
+      ];
+      scheduleMicrotask(() {
+        t?.emit('operation.done', {
+          'operation_id': op,
+          'method': 'routing.update',
+          'result': {'id': id, 'lists': res},
+        });
+        if (res.isNotEmpty) t?.emit('routing.updated', {'id': id, 'lists': res});
+      });
+      return {'operation_id': op};
     },
     'routing.parse': (r) {
       final (d, c, skipped) = _parse(r['text'] as String);
@@ -635,6 +831,35 @@ class FakeRouting {
         };
       }
       if (effective != 'all') {
+        // A preset decides "rutracker.org" (by name) and 203.0.113.9 (by
+        // address) when it is on.
+        for (final l in lists) {
+          if (l['preset'] == null || l['enabled'] != true) continue;
+          if (q == '77.88.55.60' && l['preset'] == 'ru-direct-ip') {
+            return {
+              'query': q,
+              'kind': 'ip',
+              'action': 'direct',
+              'via': 'device_list',
+              'list': l['id'],
+              'preset': l['preset'],
+              'entry': '77.88.0.0/18',
+              'by_name': false,
+            };
+          }
+          if (q == 'rutracker.org' && (l['preset'] as String).startsWith('ru-blocked')) {
+            return {
+              'query': q,
+              'kind': 'domain',
+              'action': 'proxy',
+              'via': 'device_list',
+              'list': l['id'],
+              'preset': l['preset'],
+              'entry': 'domain:rutracker.org',
+              'by_name': true,
+            };
+          }
+        }
         for (final x in rules) {
           if (x['entry'] == q) {
             return {

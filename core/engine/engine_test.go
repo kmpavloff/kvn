@@ -420,3 +420,42 @@ func TestStopReleasesMemory(t *testing.T) {
 		}
 	}
 }
+
+// DialContext goes through the tunnel whatever the routing rules say
+// (downloads of lists, health checks, the client API: docs/M5.md 8.4):
+// with "direct" as the default and a direct rule for the name, the
+// connection still reaches the server through the proxy, for every mode.
+func TestDialContextIgnoresRouting(t *testing.T) {
+	srv := xraytest.Start(t)
+	p, err := profile.FromLinks(srv.Link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Routing = profile.Routing{Default: profile.ActionDirect, Rules: []profile.Rule{
+		{Action: profile.ActionDirect, Domains: []string{"domain:lists.example.org", "domain:invalid"}, CIDRs: []string{"0.0.0.0/1", "128.0.0.0/1"}}}}
+	b, _ := p.JSON()
+	for _, opts := range []*Options{{Mode: ModeDial}, {Mode: ModeProxy, SocksListen: freePort(t)}} {
+		e := New(nil)
+		if err := e.Start(string(b), opts); err != nil {
+			t.Fatal(err)
+		}
+		before := srv.Requests()
+		hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DialContext: e.DialContext, DisableKeepAlives: true}}
+		var n int64
+		// A list's host and our own service name (the node's client API).
+		for _, u := range []string{"http://lists.example.org/bytes?n=100", "http://api.kvn.invalid/bytes?n=100"} {
+			resp, err := hc.Get(u)
+			if err != nil {
+				e.Stop()
+				t.Fatalf("mode %d: %v", opts.Mode, err)
+			}
+			k, _ := io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			n += k
+		}
+		e.Stop()
+		if n != 200 || srv.Requests() != before+2 {
+			t.Fatalf("mode %d: %d bytes, %d requests at the server", opts.Mode, n, srv.Requests()-before)
+		}
+	}
+}

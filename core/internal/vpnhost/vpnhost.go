@@ -162,6 +162,9 @@ type Host struct {
 	// is in the foreground (vpn.monitor).
 	mon        atomic.Pointer[monitor]
 	foreground atomic.Bool
+	// onForeground is told each vpn.monitor (the full core schedules list
+	// updates while the UI is visible).
+	onForeground atomic.Pointer[func(bool)]
 	// switching: the engine is being restarted with another server; its
 	// stop and start are not reported as vpn.state.
 	switching atomic.Bool
@@ -227,7 +230,16 @@ func (h *Host) SetForeground(fg bool) {
 	if m := h.mon.Load(); m != nil {
 		m.setForeground(fg)
 	}
+	if fn := h.onForeground.Load(); fn != nil {
+		(*fn)(fg)
+	}
 }
+
+// Foreground reports whether the UI said it is visible (vpn.monitor).
+func (h *Host) Foreground() bool { return h.foreground.Load() }
+
+// OnForeground sets a function told of each vpn.monitor.
+func (h *Host) OnForeground(fn func(fg bool)) { h.onForeground.Store(&fn) }
 
 // Check probes the server now (or joins a probe under way) and returns
 // the state. Without a monitor it returns the state at once.

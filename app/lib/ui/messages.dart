@@ -67,16 +67,37 @@ String errorText(AppLocalizations l, Object error) {
     ErrorCode.vpnUnavailable => l.errVpnUnavailable,
     ErrorCode.accessDenied => l.errAccessDenied,
     ErrorCode.closed => l.errClosed,
-    ErrorCode.limitExceeded => routingLimitText(l, error.message),
+    ErrorCode.limitExceeded => error.limit != null ? limitText(l, error.limit!) : routingLimitText(l, error.message),
     ErrorCode.listInvalid => l.errListInvalid,
     ErrorCode.appsEmpty => l.errAppsEmpty,
+    ErrorCode.urlRefused => l.errUrlRefused,
+    ErrorCode.fetchFailed => l.errFetchFailed,
     _ => l.errFailed,
   };
 }
 
-/// A split tunnelling limit (`limit_exceeded`) in plain words. The core's
-/// message names the limit as "N what, more than the limit of M"
-/// (profile.LimitError); an unknown one gets the general sentence.
+/// A split tunnelling limit (`limit_exceeded` with its `limit`) in plain
+/// words.
+String limitText(AppLocalizations l, ErrorLimit limit) {
+  final n = NumberFormat.decimalPattern(l.localeName).format(limit.max);
+  return switch (limit.what) {
+    'domains' => l.limitDomains(n),
+    'cidrs' => l.limitCidrs(n),
+    'keywords' => l.limitKeywords(n),
+    'regexps' => l.limitRegexps(n),
+    'rules' => l.limitRules(n),
+    'lists' => l.limitLists(n),
+    'file_bytes' => l.limitFile(formatBytes(l, limit.max)),
+    'gzip_ratio' => l.limitGzipRatio,
+    'packages' => l.limitApps(n),
+    _ => l.errLimitExceeded,
+  };
+}
+
+/// A split tunnelling limit (`limit_exceeded`) of an older core (no
+/// `limit`) in plain words. Its message names the limit as "N what, more
+/// than the limit of M" (profile.LimitError); an unknown one gets the
+/// general sentence.
 String routingLimitText(AppLocalizations l, String message) {
   final m = RegExp(r'(\d+) ([a-z ]+), more than the limit of (\d+)').firstMatch(message);
   if (m == null) return l.errLimitExceeded;

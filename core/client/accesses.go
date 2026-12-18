@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -102,7 +103,19 @@ type Accesses struct {
 	// before mu): a file saved for settings not yet written is not pruned.
 	listMu sync.Mutex
 	tunnel tunnelFunc // nil: each client's default
+
+	// updMu: one update of downloaded lists at a time (lists.go); loading
+	// counts the downloads under way by cache key.
+	updMu   sync.Mutex
+	loadMu  sync.Mutex
+	loading map[string]int
+	// roots replaces the system's roots for list downloads (tests).
+	roots *x509.CertPool
 }
+
+// SetListRoots replaces the system's certificate roots for list downloads
+// (tests: a source with its own CA).
+func (a *Accesses) SetListRoots(p *x509.CertPool) { a.roots = p }
 
 // OpenAccesses opens the access list in dir (the store data keeps the
 // index and the state files, keys(accessDir) the device key of each
@@ -362,7 +375,7 @@ func (a *Accesses) pruneListsLocked(x *index) {
 			return
 		}
 		for _, l := range s.Lists {
-			used[l.File] = true
+			used[listFileName(l)] = true
 		}
 	}
 	for _, e := range ents {

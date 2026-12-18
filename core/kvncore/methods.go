@@ -70,6 +70,7 @@ func (x reporter) Overwritten(o adminops.Overwrite) {
 }
 
 func (c *Core) withReporter(ctx context.Context, r *callapi.Reporter) context.Context {
+	ctx = context.WithValue(ctx, reporterKey{}, r)
 	return adminops.WithReporter(ctx, reporter{r: r, emit: c.d.Emit})
 }
 
@@ -1119,6 +1120,8 @@ func (c *Core) vpnProfile(req *vpnhost.StartRequest) (string, string, error) {
 	c.vpnMu.Lock()
 	c.vpnAccess = id
 	c.vpnMu.Unlock()
+	// Lists due are updated through the tunnel once it runs.
+	time.AfterFunc(5*time.Second, c.nudgeLists)
 	return p, vpnhost.SourceEnrolled, nil
 }
 

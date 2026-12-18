@@ -710,6 +710,19 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     return r;
   }
 
+  /// Downloads every enabled preset and list by URL of connection [id]
+  /// ('': the one in use) now, through the tunnel (`routing.update` with
+  /// `force`); the result says how each went. The core's events
+  /// (`routing.updated`) refresh the settings.
+  Future<List<ListUpdate>> updateLists(String id) async {
+    final op = core.start('routing.update', {if (id.isNotEmpty) 'id': id, 'force': true});
+    final r = await op.result;
+    return ListUpdate.listFrom(r['lists']);
+  }
+
+  /// The sources of the presets and their licences (`routing.presets`).
+  Future<String> presetsNotice() async => (await core.call('routing.presets'))['notice'] as String? ?? '';
+
   /// The device's per-app setting.
   Future<void> _loadApps() async {
     if (!appsOffered) {
@@ -850,7 +863,9 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         }
       case 'profile.list_changed':
         unawaited(reloadAccesses());
-      case 'routing.changed':
+      case 'routing.changed' || 'routing.updating' || 'routing.updated':
+        // Settings changed, or downloaded lists start or finished
+        // downloading (their state and, maybe, the rules in force).
         final id = e.data['id'];
         if (id is! String || id.isEmpty || id == routing?.id || id == activeAccess) unawaited(reloadRouting());
       case 'routing.apps_changed':

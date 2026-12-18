@@ -4,7 +4,8 @@
 // import with a preview, lists, export, check a site), the controller
 // following routing.changed, a damaged settings file, the entry from the
 // networks list, the diagnostics summary without sites, and macOS (not
-// offered in this step).
+// offered in this step); presets, lists by link, updating the lists and
+// the hints of a mode with nothing to do (step M5.3).
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kvn_app/app.dart';
 import 'package:kvn_app/core/kvn_core.dart';
@@ -207,7 +208,10 @@ void main() {
     await tester.tap(find.byKey(const Key('routing.entry.save')));
     await tester.pumpAndSettle();
     expect(w.routing.rules.single, {'entry': 'bank.example.ru', 'action': 'proxy'});
-    expect(find.text('through VPN'), findsOneWidget);
+    expect(
+      find.descendant(of: find.byKey(const Key('routing.rule.0')), matching: find.text('through VPN')),
+      findsOneWidget,
+    );
 
     await _tap(tester, 'routing.rule.0.menu');
     await tester.tap(find.byKey(const Key('routing.rule.0.delete')));
@@ -253,7 +257,7 @@ void main() {
       {'id': 'file-1', 'name': 'Blocked', 'action': 'proxy', 'enabled': true, 'text': text},
     ]);
     expect(find.text('List “Blocked” added'), findsOneWidget);
-    expect(find.text('Lists'), findsOneWidget);
+    expect(find.text('Lists from files'), findsOneWidget);
     expect(find.text('Blocked'), findsOneWidget);
     expect(find.text('through VPN · sites: 2 · addresses and networks: 1'), findsOneWidget);
 
@@ -272,7 +276,7 @@ void main() {
     await tester.tap(find.widgetWithText(FilledButton, 'Remove'));
     await tester.pumpAndSettle();
     expect(w.routing.lists, isEmpty);
-    expect(find.text('Lists'), findsNothing);
+    expect(find.text('Lists from files'), findsNothing);
   });
 
   testWidgets('export my sites: share or save the core\'s text', (tester) async {
@@ -394,6 +398,245 @@ void main() {
     expect(app.recentEvents.where((e) => e.type == 'routing.changed').single.data, {'id': w.routing.id});
   });
 
+  testWidgets('presets: the snapshot at once, on and off, the full list downloads with its note, sources', (
+    tester,
+  ) async {
+    final w = _World(routing: FakeRouting(mode: 'except'));
+    await _start(tester, w);
+    await _openScreen(tester);
+    expect(find.text('Ready-made lists'), findsOneWidget);
+    expect(find.text('Russian sites and services'), findsOneWidget);
+    expect(find.text('Russian networks: all addresses'), findsOneWidget);
+    expect(find.text('Blocked in Russia and closed to it'), findsOneWidget);
+    expect(find.text('Blocked: the full list'), findsOneWidget);
+    // The display order: Russian sites, their networks, then the blocked.
+    final ys = [
+      for (final id in ['ru-direct', 'ru-direct-ip', 'ru-blocked', 'ru-blocked-full'])
+        tester.getTopLeft(find.byKey(Key('routing.preset.$id'))).dy,
+    ];
+    expect(ys, orderedEquals([...ys]..sort()));
+    expect(
+      tester.getTopLeft(find.byKey(const Key('routing.preset.ru-direct'))).dy,
+      lessThan(tester.getTopLeft(find.byKey(const Key('routing.preset.ru-blocked-full'))).dy),
+    );
+    expect(find.byKey(const Key('routing.preset.ru-blocked-full.note')), findsOneWidget);
+    expect(find.byKey(const Key('routing.preset.ru-direct-ip.note')), findsOneWidget);
+    expect(find.textContaining('About 13 thousand networks'), findsOneWidget);
+    expect(find.textContaining('about 40 MB of the phone’s memory'), findsOneWidget);
+    // "Everything except" with nothing direct: the hint.
+    expect(find.byKey(const Key('routing.hint')), findsOneWidget);
+    expect(find.textContaining('Right now everything goes through the VPN'), findsOneWidget);
+
+    await _tap(tester, 'routing.preset.ru-direct.switch');
+    expect(w.t.requestsOf('routing.set').last, {
+      'lists': [
+        {'preset': 'ru-direct', 'enabled': true},
+      ],
+    });
+    expect(
+      find.descendant(
+        of: find.byKey(const Key('routing.preset.ru-direct')),
+        matching: find.textContaining('Built-in copy of'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.byKey(const Key('routing.hint')), findsNothing);
+
+    // Off: kept with its source, sent with the preset's ID.
+    await _tap(tester, 'routing.preset.ru-direct.switch');
+    expect(w.t.requestsOf('routing.set').last, {
+      'lists': [
+        {'id': 'ru-direct', 'action': 'direct', 'enabled': false, 'preset': 'ru-direct'},
+      ],
+    });
+    expect(find.byKey(const Key('routing.hint')), findsOneWidget);
+
+    // The full list: downloaded when turned on.
+    await _tap(tester, 'routing.preset.ru-blocked-full.switch');
+    final full = find.byKey(const Key('routing.preset.ru-blocked-full'));
+    expect(find.descendant(of: full, matching: find.text('Downloading…')), findsOneWidget);
+    w.routing.finishDownloads(domains: 75000, cidrs: 12000);
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: full, matching: find.text('Downloading…')), findsNothing);
+    expect(find.descendant(of: full, matching: find.textContaining('Updated ')), findsOneWidget);
+    expect(find.descendant(of: full, matching: find.textContaining('sites: 75000')), findsOneWidget);
+
+    await _tap(tester, 'routing.notice');
+    expect(find.byKey(const Key('routing.notice.text')), findsOneWidget);
+    expect(find.textContaining('MIT License'), findsOneWidget);
+  });
+
+  testWidgets('lists by link: a link that will not do, add, downloading, a failed update, stale, remove', (
+    tester,
+  ) async {
+    final w = _World(routing: FakeRouting(mode: 'only'));
+    await _start(tester, w);
+    await _openScreen(tester);
+    expect(find.text('Lists by link'), findsOneWidget);
+    // "Only selected" with nothing through the VPN: the hint.
+    expect(find.textContaining('Right now everything goes direct'), findsOneWidget);
+
+    await _tap(tester, 'routing.url.add');
+    await tester.enterText(find.byKey(const Key('routing.url')), 'https://192.168.1.1/list.txt');
+    await tester.tap(find.byKey(const Key('routing.url.save')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('it must be an https link to a site on the Internet'), findsOneWidget);
+    expect(w.routing.lists, isEmpty);
+
+    // Without the scheme: https.
+    await tester.enterText(find.byKey(const Key('routing.url')), 'lists.example.org/blocked.txt');
+    await tester.tap(find.byKey(const Key('routing.url.save')));
+    await tester.pumpAndSettle();
+    expect(w.t.requestsOf('routing.set').last, {
+      'lists': [
+        // "Only selected": a list goes through the VPN by default.
+        {'id': 'url-1', 'url': 'https://lists.example.org/blocked.txt', 'action': 'proxy', 'enabled': true},
+      ],
+    });
+    expect(find.text('List “lists.example.org” added'), findsOneWidget);
+    final tile = find.byKey(const Key('routing.list.0'));
+    expect(find.descendant(of: tile, matching: find.text('lists.example.org')), findsOneWidget);
+    expect(find.descendant(of: tile, matching: find.text('Downloading…')), findsOneWidget);
+
+    w.routing.finishDownloads();
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(of: tile, matching: find.text('through VPN · sites: 3 · addresses and networks: 1')),
+      findsOneWidget,
+    );
+    expect(find.descendant(of: tile, matching: find.textContaining('Updated ')), findsOneWidget);
+    expect(find.byKey(const Key('routing.hint')), findsNothing);
+
+    // A later update fails, and the copy is old: the copy still applies.
+    w.routing.failing['https://lists.example.org/blocked.txt'] = 'fetch_failed';
+    w.routing.stale.add('url-1');
+    w.t.emit('routing.updated', {'id': w.routing.id, 'lists': []});
+    await tester.pumpAndSettle();
+    expect(
+      find.descendant(
+        of: tile,
+        matching: find.text('Not updated: the source did not answer. The previous copy applies.'),
+      ),
+      findsOneWidget,
+    );
+    expect(find.descendant(of: tile, matching: find.textContaining('Not updated for a long time')), findsOneWidget);
+
+    // Off: sent by its link, never as text.
+    await _tap(tester, 'routing.list.0.switch');
+    final off = (w.t.requestsOf('routing.set').last['lists'] as List).single as Map;
+    expect(off, {
+      'id': 'url-1',
+      'name': 'lists.example.org',
+      'action': 'proxy',
+      'enabled': false,
+      'url': 'https://lists.example.org/blocked.txt',
+    });
+
+    await _tap(tester, 'routing.list.0.menu');
+    await tester.tap(find.byKey(const Key('routing.list.0.delete')));
+    await tester.pumpAndSettle();
+    expect(find.text('Its sites stop applying; the downloaded copy is deleted.'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Remove'));
+    await tester.pumpAndSettle();
+    expect(w.routing.lists, isEmpty);
+  });
+
+  testWidgets('a list that did not download names why; a list over a limit names the limit', (tester) async {
+    final w = _World(routing: FakeRouting(mode: 'only'));
+    w.routing.lists = [
+      {'id': 'url-1', 'name': 'Big', 'action': 'proxy', 'enabled': true, 'url': 'https://lists.example.org/big.txt'},
+      {'id': 'file-1', 'name': 'Mine', 'action': 'proxy', 'enabled': true, 'file': 'f1'.padRight(64, '0')},
+    ];
+    w.routing.files['f1'.padRight(64, '0')] = (90000, 0);
+    w.routing.failing['https://lists.example.org/big.txt'] = 'server_unreachable';
+    w.routing.overrides['file-1'] = {
+      'active': false,
+      'error': 'limit_exceeded',
+      'limit': {'what': 'domains', 'value': 100500, 'max': 100000},
+    };
+    await _start(tester, w);
+    await _openScreen(tester);
+    expect(find.text('Not downloaded: no connection to the VPN server.'), findsOneWidget);
+    expect(
+      find.text('Does not apply: with the other lists that is 100,500 sites, and at most 100,000 are allowed.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('update the lists: routing.update, and what happened in plain words', (tester) async {
+    final w = _World(routing: FakeRouting(mode: 'except'));
+    await _start(tester, w);
+    await _openScreen(tester);
+    await _tap(tester, 'routing.menu');
+    await tester.tap(find.byKey(const Key('routing.update')));
+    await tester.pumpAndSettle();
+    expect(w.t.requestsOf('routing.update').single['force'], true);
+    expect(find.text('Nothing to update: turn on a ready-made list or add a list by link.'), findsOneWidget);
+    await tester.pumpAndSettle(const Duration(seconds: 5));
+
+    await _tap(tester, 'routing.preset.ru-direct.switch');
+    await _tap(tester, 'routing.menu');
+    await tester.tap(find.byKey(const Key('routing.update')));
+    await tester.pumpAndSettle();
+    expect(find.text('The lists are up to date'), findsOneWidget);
+    await tester.pumpAndSettle(const Duration(seconds: 5));
+
+    w.routing.updateErrors['ru-direct'] = {'code': 'server_unreachable', 'message': 'no node'};
+    await _tap(tester, 'routing.menu');
+    await tester.tap(find.byKey(const Key('routing.update')));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('1 of 1 were not updated: no connection to the VPN server. The previous copies apply.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('everything through the VPN: presets and lists kept but not in force, no hint', (tester) async {
+    final w = _World(routing: FakeRouting(mode: 'all'));
+    w.routing.lists = [
+      {'id': 'ru-direct', 'action': 'direct', 'enabled': true, 'preset': 'ru-direct'},
+    ];
+    await _start(tester, w);
+    await _openScreen(tester);
+    expect(find.byKey(const Key('routing.allNote')), findsOneWidget);
+    expect(find.byKey(const Key('routing.hint')), findsNothing);
+    expect(tester.widget<Switch>(find.byKey(const Key('routing.preset.ru-direct.switch'))).value, isTrue);
+  });
+
+  testWidgets('check a site: the preset that decided by its title', (tester) async {
+    final w = _World(routing: FakeRouting(mode: 'only'));
+    w.routing.lists = [
+      {'id': 'ru-blocked', 'action': 'proxy', 'enabled': true, 'preset': 'ru-blocked'},
+    ];
+    await _start(tester, w);
+    await _openScreen(tester);
+    await tester.enterText(find.byKey(const Key('routing.check.query')), 'rutracker.org');
+    await _tap(tester, 'routing.check.run');
+    expect(find.text('rutracker.org goes through the VPN'), findsOneWidget);
+    expect(find.text('By its name: the list “Blocked in Russia and closed to it”.'), findsOneWidget);
+  });
+
+  testWidgets('Russian networks: downloaded when turned on, and the check names it', (tester) async {
+    final w = _World(routing: FakeRouting(mode: 'except'));
+    await _start(tester, w);
+    await _openScreen(tester);
+    await _tap(tester, 'routing.preset.ru-direct-ip.switch');
+    expect(w.t.requestsOf('routing.set').last, {
+      'lists': [
+        {'preset': 'ru-direct-ip', 'enabled': true},
+      ],
+    });
+    final tile = find.byKey(const Key('routing.preset.ru-direct-ip'));
+    expect(find.descendant(of: tile, matching: find.text('Downloading…')), findsOneWidget);
+    w.routing.finishDownloads(domains: 0, cidrs: 13000);
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: tile, matching: find.text('addresses and networks: 13000')), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('routing.check.query')), '77.88.55.60');
+    await _tap(tester, 'routing.check.run');
+    expect(find.text('77.88.55.60 goes direct'), findsOneWidget);
+    expect(find.text('By its address: the list “Russian networks: all addresses”.'), findsOneWidget);
+  });
+
   test('limit and list errors of the core in plain words', () {
     final l = lookupAppLocalizations(const Locale('en'));
     String text(String code, String message) => errorText(l, CoreException(code, message));
@@ -409,6 +652,16 @@ void main() {
     expect(text('limit_exceeded', '9000000 bytes, more than the limit of 8388608'), 'The file is larger than 8.4 MB.');
     expect(text('limit_exceeded', 'something new'), 'This is over a size limit of the lists. Nothing was changed.');
     expect(text('list_invalid', 'routing: list not recognised'), startsWith('No list of sites or addresses'));
+    // The structured limit wins over the message.
+    expect(
+      errorText(l, CoreException('limit_exceeded', 'anything', limit: const ErrorLimit('cidrs', 30001, 30000))),
+      'Too many addresses and networks in all lists together: at most 30,000. Nothing was changed.',
+    );
+    expect(
+      errorText(l, CoreException('limit_exceeded', '', limit: const ErrorLimit('file_bytes', 9000000, 8388608))),
+      'The file is larger than 8.4 MB.',
+    );
+    expect(text('url_refused', 'list 1: URL not allowed'), startsWith('This link will not do'));
     final ru = lookupAppLocalizations(const Locale('ru'));
     expect(
       // Grouped with a no-break space.
