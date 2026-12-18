@@ -2,6 +2,7 @@ package kvncore
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"kvn/core/client"
@@ -14,7 +15,9 @@ import (
 // Split tunnelling by address (docs/M5.md, 12.1): routing.get, routing.set,
 // routing.parse, routing.export, routing.check and the event
 // routing.changed. The settings are each access's own (client/routing.go)
-// and never leave the device; nothing here logs entries.
+// and never leave the device; nothing here logs entries. Per app
+// (Android, 10.1): routing.apps_get, routing.apps_set and the event
+// routing.apps_changed, one setting for the device (client/apps.go).
 
 // Error codes of the routing methods.
 const (
@@ -24,7 +27,31 @@ const (
 	// CodeListInvalid: a list is in no format the core reads (more than
 	// half of its lines do not parse) or has no entries.
 	CodeListInvalid = "list_invalid"
+	// CodeAppsEmpty: routing.apps_set with the mode "only" and no app
+	// (the VPN would carry nothing).
+	CodeAppsEmpty = "apps_empty"
 )
+
+// appsSetReq is routing.apps_set: absent fields keep their value.
+type appsSetReq struct {
+	Mode     *string   `json:"mode,omitempty"`
+	Packages *[]string `json:"packages,omitempty"`
+}
+
+// appsInfo is the result of routing.apps_get and routing.apps_set.
+type appsInfo struct {
+	Mode     string   `json:"mode"`
+	Packages []string `json:"packages"`
+	Limits   struct {
+		Packages int `json:"packages"`
+	} `json:"limits"`
+}
+
+func newAppsInfo(s *client.Apps) *appsInfo {
+	out := &appsInfo{Mode: s.Mode, Packages: s.Packages}
+	out.Limits.Packages = client.MaxApps
+	return out
+}
 
 type routingReq struct {
 	ID string `json:"id,omitempty"`
@@ -161,6 +188,42 @@ func (c *Core) registerRouting() {
 			return nil, callapi.Errorf(callapi.CodeBadRequest, "query: %v", err)
 		}
 		return res, nil
+	}))
+
+	// Per app (Android, docs/M5.md 10.1): one setting for the device. The
+	// core only keeps it; the platform reads it whenever it builds its TUN
+	// and on routing.apps_changed builds a new one. Nothing logs packages.
+	d.Register("routing.apps_get", method(c, func(ctx context.Context, _ *struct{}) (any, error) {
+		s, err := c.accesses.Apps()
+		if err != nil {
+			return nil, err
+		}
+		return newAppsInfo(s), nil
+	}))
+	d.Register("routing.apps_set", method(c, func(ctx context.Context, r *appsSetReq) (any, error) {
+		cur, err := c.accesses.Apps()
+		if err != nil {
+			cur = client.DefaultApps() // a damaged file is replaced by an explicit save
+		}
+		next := *cur
+		if r.Mode != nil {
+			next.Mode = *r.Mode
+		}
+		if r.Packages != nil {
+			next.Packages = append([]string{}, *r.Packages...)
+		}
+		next.Normalize()
+		if err := next.Validate(); err != nil {
+			if errors.Is(err, client.ErrAppsEmpty) || errors.As(err, new(*profile.LimitError)) {
+				return nil, err
+			}
+			return nil, callapi.Errorf(callapi.CodeBadRequest, "%v", err)
+		}
+		if err := c.accesses.SetApps(&next); err != nil {
+			return nil, err
+		}
+		c.d.Emit("routing.apps_changed", map[string]string{"mode": next.Mode})
+		return newAppsInfo(&next), nil
 	}))
 }
 

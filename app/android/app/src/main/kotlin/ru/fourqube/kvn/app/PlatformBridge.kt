@@ -2,12 +2,15 @@ package ru.fourqube.kvn.app
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.util.LruCache
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -21,13 +24,16 @@ import com.journeyapps.barcodescanner.ScanOptions
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
+import java.text.Collator
 import java.util.concurrent.Executors
 
 /**
  * "kvn/platform": what the UI needs from the system besides the core —
  * app info, picking a file (text or a QR image), scanning a QR code with
  * the camera, sharing and saving text, kvn:// links opened by the
- * system, and the app's language for native texts (AppLocale).
+ * system, the app's language for native texts (AppLocale), and the apps
+ * the user can send around the VPN or through it (docs/M5.md, 10.1).
  */
 internal class PlatformBridge(private val activity: Activity, messenger: BinaryMessenger) {
     private val main = Handler(Looper.getMainLooper())
@@ -50,6 +56,30 @@ internal class PlatformBridge(private val activity: Activity, messenger: BinaryM
                 AppLocale.set(activity, call.argument<String>("code") ?: "")
                 KvnVpnService.languageChanged(activity.applicationContext)
                 result.success(null)
+            }
+            // Apps with a home screen icon (the manifest's <queries>), without
+            // icons: label and package, off the main thread.
+            "installedApps" -> io.execute {
+                val out = try {
+                    installedApps()
+                } catch (e: Exception) {
+                    emptyList()
+                }
+                main.post { result.success(out) }
+            }
+            // One app's icon as PNG, at most [size] pixels square; asked per
+            // visible row, drawn off the main thread, cached.
+            "appIcon" -> {
+                val pkg = call.argument<String>("package") ?: ""
+                val size = (call.argument<Int>("size") ?: ICON_DEFAULT).coerceIn(ICON_MIN, ICON_MAX)
+                icons.execute {
+                    val png = try {
+                        appIcon(pkg, size)
+                    } catch (e: Exception) {
+                        null
+                    }
+                    main.post { result.success(png) }
+                }
             }
             "takeLink" -> {
                 result.success(pendingLink)
@@ -224,6 +254,49 @@ internal class PlatformBridge(private val activity: Activity, messenger: BinaryM
         )
     }
 
+    private fun installedApps(): List<Map<String, String>> {
+        val pm = activity.packageManager
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        @Suppress("DEPRECATION")
+        val found = pm.queryIntentActivities(launcher, 0)
+        val seen = HashSet<String>()
+        val out = ArrayList<Map<String, String>>()
+        for (ri in found) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            if (pkg == activity.packageName || !seen.add(pkg)) continue
+            val label = try {
+                ri.activityInfo.applicationInfo.loadLabel(pm).toString()
+            } catch (e: Exception) {
+                pkg
+            }
+            out.add(mapOf("package" to pkg, "label" to label.ifBlank { pkg }))
+        }
+        val collator = Collator.getInstance()
+        out.sortWith { a, b -> collator.compare(a["label"], b["label"]) }
+        return out
+    }
+
+    private fun appIcon(pkg: String, size: Int): ByteArray? {
+        val key = "$pkg@$size"
+        iconCache.get(key)?.let { return it }
+        val pm = activity.packageManager
+        val drawable = try {
+            pm.getApplicationIcon(pkg)
+        } catch (e: PackageManager.NameNotFoundException) {
+            return null
+        }
+        val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        drawable.setBounds(0, 0, size, size)
+        drawable.draw(Canvas(bitmap))
+        val png = ByteArrayOutputStream().use { out ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+            out.toByteArray()
+        }
+        bitmap.recycle()
+        iconCache.put(key, png)
+        return png
+    }
+
     fun dispose() {
         channel.setMethodCallHandler(null)
     }
@@ -238,5 +311,16 @@ internal class PlatformBridge(private val activity: Activity, messenger: BinaryM
         // up to 8 MiB, docs/M5.md 6.3).
         private const val MAX_TEXT_CAP = 8 * 1024 * 1024
         private val io = Executors.newSingleThreadExecutor()
+
+        // App icons: drawn on their own small pool (a long list scrolls
+        // without waiting for file work), at most ICON_MAX pixels, kept in
+        // a cache bounded by bytes.
+        private const val ICON_MIN = 16
+        private const val ICON_MAX = 192
+        private const val ICON_DEFAULT = 96
+        private val icons = Executors.newFixedThreadPool(2)
+        private val iconCache = object : LruCache<String, ByteArray>(4 * 1024 * 1024) {
+            override fun sizeOf(key: String, value: ByteArray) = value.size
+        }
     }
 }

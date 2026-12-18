@@ -322,6 +322,8 @@ func classify(err error) string {
 		return CodeLimitExceeded
 	case errors.Is(err, routing.ErrInvalid):
 		return CodeListInvalid
+	case errors.Is(err, client.ErrAppsEmpty):
+		return CodeAppsEmpty
 	case errors.Is(err, client.ErrNotEnrolled):
 		return CodeNotEnrolled
 	case errors.Is(err, client.ErrNoAccess):

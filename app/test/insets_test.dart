@@ -186,6 +186,34 @@ void main() {
         await _check(tester, device, 'what goes through the VPN');
       });
 
+      testWidgets('apps (Android), with the apply bar', (tester) async {
+        final apps = FakeApps(mode: 'exclude', packages: ['org.example.bank']);
+        await _pump(
+          tester,
+          device,
+          {
+            ..._client(vpn: {'state': 'running', 'mode': 'tun', 'link': 'up'}),
+            ...FakeRouting().methods(),
+            ...apps.methods(),
+          },
+          platform: FakePlatform(systemVpn: true, platformName: 'android')..lockdown = true,
+        );
+        await tester.ensureVisible(find.byKey(const Key('connection.routing')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('connection.routing')));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.byKey(const Key('routing.apps')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('routing.apps')));
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(find.byKey(const Key('apps.mode.only')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('apps.mode.only')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('apps.reconnect')), findsOneWidget);
+        await _check(tester, device, 'apps');
+      });
+
       testWidgets('admin screens', (tester) async {
         await _pump(tester, device, _admin());
         await _check(tester, device, 'connection tab');

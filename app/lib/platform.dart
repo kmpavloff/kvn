@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 /// App and system information from the platform.
@@ -150,7 +151,36 @@ abstract interface class VpnServerSelector {
   Future<String?> vpnSelect(String server);
 }
 
-class ChannelPlatformServices implements PlatformServices, VpnServerSelector {
+/// An app installed on the device that the user can send around the VPN
+/// or through it (Android: apps with a home screen icon).
+@immutable
+class InstalledApp {
+  const InstalledApp({required this.package, required this.label});
+
+  final String package;
+  final String label;
+}
+
+/// Per-app split tunnelling from the platform (Android, docs/M5.md 10.1):
+/// the apps to choose from, their icons, and whether the system blocks
+/// connections without VPN. Separate from [PlatformServices], so platforms
+/// without it (macOS) and test stand-ins need not implement it.
+abstract interface class AppSelector {
+  /// The apps with a home screen icon, sorted by name (not the app
+  /// itself); without icons.
+  Future<List<InstalledApp>> installedApps();
+
+  /// The icon of [package] as PNG, about [size] pixels square; null if
+  /// there is none (e.g. uninstalled). Drawn by the platform off the UI
+  /// thread.
+  Future<Uint8List?> appIcon(String package, int size);
+
+  /// Whether "Block connections without VPN" is on for this VPN; null
+  /// while not known (the VPN has not run yet).
+  Future<bool?> vpnLockdown();
+}
+
+class ChannelPlatformServices implements PlatformServices, VpnServerSelector, AppSelector {
   ChannelPlatformServices([
     this._channel = const MethodChannel('kvn/platform'),
     this._vpn = const MethodChannel('kvn/vpn'),
@@ -240,6 +270,28 @@ class ChannelPlatformServices implements PlatformServices, VpnServerSelector {
 
   @override
   Stream<Map<String, dynamic>> get vpnStatus => _status.stream;
+
+  @override
+  Future<List<InstalledApp>> installedApps() async {
+    final list = await _channel.invokeMethod<List<Object?>>('installedApps') ?? const [];
+    return [
+      for (final x in list.whereType<Map<Object?, Object?>>())
+        InstalledApp(package: x['package'] as String? ?? '', label: x['label'] as String? ?? ''),
+    ]..removeWhere((a) => a.package.isEmpty);
+  }
+
+  @override
+  Future<Uint8List?> appIcon(String package, int size) =>
+      _channel.invokeMethod<Uint8List>('appIcon', {'package': package, 'size': size});
+
+  @override
+  Future<bool?> vpnLockdown() async {
+    try {
+      return await _vpn.invokeMethod<bool>('lockdown');
+    } on MissingPluginException {
+      return null;
+    }
+  }
 
   @override
   Future<String?> appLanguage() async {

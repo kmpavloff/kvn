@@ -90,7 +90,7 @@ class FakeTransport implements CoreTransport {
   Stream<String> get events => _events.stream;
 }
 
-class FakePlatform implements PlatformServices, VpnServerSelector {
+class FakePlatform implements PlatformServices, VpnServerSelector, AppSelector {
   FakePlatform({this.systemVpn = false, this.settingsDir = '', this.platformName = 'test'});
 
   /// [AppInfo.platform]: `android`, `macos`, or `test`.
@@ -220,6 +220,32 @@ class FakePlatform implements PlatformServices, VpnServerSelector {
 
   @override
   Stream<void> get linkAvailable => _links.stream;
+
+  /// The apps installedApps lists (Android, per app).
+  List<InstalledApp> apps = const [
+    InstalledApp(package: 'org.example.bank', label: 'Bank'),
+    InstalledApp(package: 'org.example.browser', label: 'Browser'),
+    InstalledApp(package: 'org.example.chat', label: 'Chat'),
+    InstalledApp(package: 'org.example.maps', label: 'Maps'),
+  ];
+
+  /// The packages appIcon was asked for, in order.
+  final List<String> iconRequests = [];
+
+  /// What vpnLockdown answers.
+  bool? lockdown;
+
+  @override
+  Future<List<InstalledApp>> installedApps() async => apps;
+
+  @override
+  Future<Uint8List?> appIcon(String package, int size) async {
+    iconRequests.add(package);
+    return null;
+  }
+
+  @override
+  Future<bool?> vpnLockdown() async => lockdown;
 }
 
 const testInvite = 'kvn://i/AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8w';
@@ -374,6 +400,47 @@ class FakeAccesses {
         t?.emit('profile.list_changed', {'active': active, 'ids': ids});
       }
       return list();
+    },
+  };
+}
+
+/// The core's per-app setting (routing.apps_get, routing.apps_set) with
+/// its checks (`bad_request`, `apps_empty`) and the event
+/// routing.apps_changed.
+class FakeApps {
+  FakeApps({this.mode = 'all', List<String>? packages}) : packages = packages ?? [];
+
+  String mode;
+  List<String> packages;
+  FakeTransport? t;
+
+  /// routing.apps_get answers this code instead (e.g. `storage_corrupt`).
+  String? getError;
+
+  Map<String, Object?> info() => {
+    'mode': mode,
+    'packages': packages,
+    'limits': {'packages': 1000},
+  };
+
+  Map<String, FakeMethod> methods() => {
+    'routing.apps_get': (_) {
+      if (getError != null) throw FakeError(getError!, 'client: apps.json cannot be read');
+      return info();
+    },
+    'routing.apps_set': (r) {
+      final nextMode = r['mode'] as String? ?? mode;
+      final next = r['packages'] == null ? packages : [for (final p in r['packages'] as List) '$p'];
+      if (!['all', 'exclude', 'only'].contains(nextMode)) throw FakeError('bad_request', 'unknown apps mode');
+      if (next.any((p) => !RegExp(r'^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$').hasMatch(p))) {
+        throw FakeError('bad_request', 'not a package name');
+      }
+      if (nextMode == 'only' && next.isEmpty) throw FakeError('apps_empty', 'the mode "only" needs at least one app');
+      mode = nextMode;
+      packages = ({...next}.toList()..sort());
+      getError = null;
+      t?.emit('routing.apps_changed', {'mode': mode});
+      return info();
     },
   };
 }

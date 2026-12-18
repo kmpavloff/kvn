@@ -5,6 +5,7 @@ import '../core/models.dart';
 import '../l10n/app_localizations.dart';
 import '../platform.dart';
 import '../state/app_controller.dart';
+import 'apps.dart';
 import 'common.dart';
 import 'format.dart';
 import 'messages.dart';
@@ -14,8 +15,9 @@ import 'theme.dart';
 // screen and the screen "What goes through the VPN" of one connection —
 // the mode, "my sites", imported lists, export and "check a site". The
 // core keeps the settings on this device only, checks entries and limits,
-// and restarts its engine in the same TUN when they change. Presets, lists
-// by link, per-app rules and the network's rules are later steps of M5.
+// and restarts its engine in the same TUN when they change. On Android the
+// screen leads to the per-app choice (apps.dart). Presets, lists by link
+// and the network's rules are later steps of M5.
 // Nothing here logs or reports the user's sites.
 
 /// The short name of an effective mode for the connection screen.
@@ -39,7 +41,9 @@ class RoutingRow extends StatelessWidget {
     if (!app.routingAvailable) return const SizedBox.shrink();
     final l = context.l;
     final p = KvnTokens.of(context).palette;
-    final summary = routingModeShort(l, app.routing?.shownMode ?? 'all');
+    final sites = routingModeShort(l, app.routing?.shownMode ?? 'all');
+    final apps = app.apps;
+    final summary = app.appsBypass && apps != null ? l.routingWithApps(sites, appsModeShort(l, apps)) : sites;
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: Card(
@@ -387,6 +391,8 @@ class _RoutingScreenState extends State<RoutingScreen> with Loading<RoutingScree
                   padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
                   child: Text(l.routingAllNote, key: const Key('routing.allNote'), style: muted),
                 ),
+              // Per app (Android): one setting for the whole phone.
+              const AppsRow(),
               SectionTitle(l.routingMySites),
               if (info.rules.isEmpty)
                 Padding(

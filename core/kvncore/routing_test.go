@@ -276,3 +276,66 @@ func TestRoutingPerAccess(t *testing.T) {
 	}
 	b.fails("routing.get", map[string]any{"id": first}, "not_found")
 }
+
+// Per app (docs/M5.md, 10.1): one setting for the device, before and
+// after enrolment; absent fields stay; errors change nothing; a damaged
+// file is storage_corrupt and a save replaces it.
+func TestRoutingApps(t *testing.T) {
+	n := newNetwork(t, "fam", "vps.fam.example")
+	_, link := n.invite("phone")
+	b := openCore(t, filepath.Join(t.TempDir(), "phone"), newKey(), n.node, "")
+	type apps struct {
+		Mode     string         `json:"mode"`
+		Packages []string       `json:"packages"`
+		Limits   map[string]int `json:"limits"`
+	}
+	var a apps
+	b.must("routing.apps_get", nil, &a)
+	if a.Mode != "all" || a.Packages == nil || len(a.Packages) != 0 || a.Limits["packages"] != client.MaxApps {
+		t.Fatalf("defaults: %+v", a)
+	}
+	b.rec.clear()
+	b.must("routing.apps_set", map[string]any{"mode": "exclude", "packages": []string{"org.example.bank", "com.example.Game_2", "org.example.bank"}}, &a)
+	if a.Mode != "exclude" || strings.Join(a.Packages, ",") != "com.example.Game_2,org.example.bank" {
+		t.Fatalf("set: %+v", a)
+	}
+	e := b.rec.wait(5*time.Second, func(e event) bool { return e.Type == "routing.apps_changed" })
+	if strings.Contains(string(e.Data), "org.example") {
+		t.Fatalf("the event names packages: %s", e.Data)
+	}
+	// One setting for the device: an access changes nothing.
+	b.must("profile.accept", map[string]any{"link": link}, nil)
+	b.must("routing.apps_set", map[string]any{"mode": "only"}, &a)
+	if a.Mode != "only" || len(a.Packages) != 2 {
+		t.Fatalf("mode only, packages kept: %+v", a)
+	}
+
+	many := make([]string, client.MaxApps+1)
+	for i := range many {
+		many[i] = "org.example.app" + strconv.Itoa(i)
+	}
+	b.fails("routing.apps_set", map[string]any{"packages": []string{}}, CodeAppsEmpty)
+	b.fails("routing.apps_set", map[string]any{"mode": "some"}, "bad_request")
+	b.fails("routing.apps_set", map[string]any{"packages": []string{"not a package"}}, "bad_request")
+	b.fails("routing.apps_set", map[string]any{"packages": many}, CodeLimitExceeded)
+	b.must("routing.apps_get", nil, &a)
+	if a.Mode != "only" || len(a.Packages) != 2 {
+		t.Fatalf("after errors: %+v", a)
+	}
+	b.must("routing.apps_set", map[string]any{"mode": "all"}, &a)
+	if a.Mode != "all" || len(a.Packages) != 2 {
+		t.Fatalf("all keeps the selection: %+v", a)
+	}
+
+	// A damaged file.
+	path := filepath.Join(b.dir, "client", client.AppsFile)
+	if err := os.WriteFile(path, []byte("not sealed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.fails("routing.apps_get", nil, CodeStorageCorrupt)
+	b.must("routing.apps_set", map[string]any{"mode": "exclude", "packages": []string{"org.example.bank"}}, &a)
+	b.must("routing.apps_get", nil, &a)
+	if a.Mode != "exclude" || len(a.Packages) != 1 {
+		t.Fatalf("after a save over the damage: %+v", a)
+	}
+}

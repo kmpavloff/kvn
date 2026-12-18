@@ -118,6 +118,7 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
                             vpn: app.vpn,
                             systemVpn: app.systemVpn,
                             split: app.splitRouting,
+                            appsBypass: app.appsBypass,
                             notice: app.vpnNotice,
                             active: p.state == 'active',
                             busy: _switching,
@@ -209,6 +210,7 @@ class _ConnectCard extends StatelessWidget {
     required this.vpn,
     required this.systemVpn,
     this.split = false,
+    this.appsBypass = false,
     required this.notice,
     required this.active,
     required this.busy,
@@ -225,6 +227,11 @@ class _ConnectCard extends StatelessWidget {
   /// Split tunnelling sends some traffic direct: the state and the
   /// traffic line say so.
   final bool split;
+
+  /// Some apps go around the VPN (Android, per app): the state line and
+  /// the text say "some traffic direct" too; the direct counter does not
+  /// see those apps (their traffic never reaches the engine).
+  final bool appsBypass;
   final VpnNotice? notice;
   final bool active;
   final bool busy;
@@ -262,7 +269,7 @@ class _ConnectCard extends StatelessWidget {
         : noLink
         ? (l.vpnNoLink, p.warn, p.warn)
         : on
-        ? (split ? l.vpnStateOnSplit : l.vpnStateOn, p.good, p.text)
+        ? (split || appsBypass ? l.vpnStateOnSplit : l.vpnStateOn, p.good, p.text)
         : (l.vpnStateOff, p.outline, p.muted);
     final error = TextStyle(color: theme.colorScheme.error);
     final count = servers.servers.isNotEmpty ? servers.servers.length : profileServers.length;
@@ -350,7 +357,9 @@ class _ConnectCard extends StatelessWidget {
             else
               Text(
                 systemVpn
-                    ? (on ? (split ? l.vpnOnSplitText : l.vpnOnText) : (split ? l.vpnSplitText : l.vpnText))
+                    ? (on
+                          ? (split || appsBypass ? l.vpnOnSplitText : l.vpnOnText)
+                          : (split || appsBypass ? l.vpnSplitText : l.vpnText))
                     : l.testModeText,
                 key: const Key('connection.text'),
                 textAlign: TextAlign.center,

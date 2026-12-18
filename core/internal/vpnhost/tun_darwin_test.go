@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -41,55 +42,8 @@ func TestSwitchKeepsTunFd(t *testing.T) {
 	}
 	pj, _ := p.JSON()
 
-	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_DGRAM, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, fd := range fds {
-		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4<<20)
-		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4<<20)
-	}
-	device := os.NewFile(uintptr(fds[0]), "device-side")
-	tunFd := fds[1]
-	defer device.Close()
-	defer syscall.Close(tunFd)
 	const mtu = 1500
-	dev, tnet, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("172.19.0.1")}, nil, mtu)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dev.Close()
-	go func() {
-		bufs, sizes := [][]byte{make([]byte, mtu+64)}, []int{0}
-		for {
-			n, err := dev.Read(bufs, sizes, 4)
-			if err != nil {
-				return
-			}
-			for i := range n {
-				b := bufs[i][:4+sizes[i]]
-				b[0], b[1], b[2], b[3] = 0, 0, 0, syscall.AF_INET
-				if _, err := device.Write(b); err != nil {
-					return
-				}
-			}
-		}
-	}()
-	go func() {
-		buf := make([]byte, mtu+64)
-		for {
-			n, err := device.Read(buf)
-			if err != nil {
-				return
-			}
-			if n > 4 {
-				dev.Write([][]byte{buf[:n]}, 4)
-			}
-		}
-	}()
-	// An IP literal: every proxied connection ends at the server's HTTP
-	// server, no DNS needed.
-	client := &http.Client{Transport: &http.Transport{DialContext: tnet.DialContext, DisableKeepAlives: true}, Timeout: 30 * time.Second}
+	tunFd, tnet, client := fakeTun(t, mtu)
 	get := func(want int) {
 		t.Helper()
 		before := [2]int64{srvs[0].Requests(), srvs[1].Requests()}
@@ -177,5 +131,167 @@ func TestSwitchKeepsTunFd(t *testing.T) {
 	if c, err := tnet.DialContext(ctx, "tcp", xraytest.FakeIP.String()+":80"); err == nil {
 		c.Close()
 		t.Fatal("connect through the TUN after stop")
+	}
+}
+
+// fakeTun is a stand-in for a TUN the platform hands over: one end of a
+// datagram socketpair carrying utun-framed packets (the descriptor, which
+// the test owns and closes at cleanup), the other end a userspace TCP/IP
+// stack standing in for the device's apps, and an HTTP client on it.
+func fakeTun(t *testing.T, mtu int) (int, *netstack.Net, *http.Client) {
+	t.Helper()
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range fds {
+		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, 4<<20)
+		syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4<<20)
+	}
+	device := os.NewFile(uintptr(fds[0]), "device-side")
+	tunFd := fds[1]
+	t.Cleanup(func() { device.Close(); syscall.Close(tunFd) })
+	dev, tnet, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("172.19.0.1")}, nil, mtu)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dev.Close() })
+	go func() {
+		bufs, sizes := [][]byte{make([]byte, mtu+64)}, []int{0}
+		for {
+			n, err := dev.Read(bufs, sizes, 4)
+			if err != nil {
+				return
+			}
+			for i := range n {
+				b := bufs[i][:4+sizes[i]]
+				b[0], b[1], b[2], b[3] = 0, 0, 0, syscall.AF_INET
+				if _, err := device.Write(b); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	go func() {
+		buf := make([]byte, mtu+64)
+		for {
+			n, err := device.Read(buf)
+			if err != nil {
+				return
+			}
+			if n > 4 {
+				dev.Write([][]byte{buf[:n]}, 4)
+			}
+		}
+	}()
+	// An IP literal: every proxied connection ends at the server's HTTP
+	// server, no DNS needed.
+	return tunFd, tnet, &http.Client{Transport: &http.Transport{DialContext: tnet.DialContext, DisableKeepAlives: true}, Timeout: 30 * time.Second}
+}
+
+// TestSwapTunFd moves a running TUN-mode engine to a new descriptor
+// (vpn.update tun_fd: Android established a new interface with other
+// per-app lists): traffic then goes through the new "TUN" only, with the
+// same server and counters, without vpn.state or vpn.server events; the
+// caller keeps both descriptors (it closes the old one), and swapping back
+// and forth leaves no descriptors behind.
+func TestSwapTunFd(t *testing.T) {
+	srv := xraytest.Start(t)
+	q, err := profile.FromLinks(srv.Link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.Servers[0].ID, q.Servers[0].Name = "vless:n0", "n0"
+	pj, _ := q.JSON()
+	const mtu = 1500
+	fdA, netA, clientA := fakeTun(t, mtu)
+	fdB, _, clientB := fakeTun(t, mtu)
+	get := func(c *http.Client, what string) {
+		t.Helper()
+		before := srv.Requests()
+		var lastErr error
+		for range 10 { // a fresh engine needs a moment for its first connection
+			resp, err := c.Get(fmt.Sprintf("http://%s/bytes?n=%d", xraytest.FakeIP, 64<<10))
+			if err == nil {
+				n, _ := io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+				if n == 64<<10 {
+					lastErr = nil
+					break
+				}
+				err = fmt.Errorf("%d bytes", n)
+			}
+			lastErr = err
+			time.Sleep(200 * time.Millisecond)
+		}
+		if lastErr != nil || srv.Requests() <= before {
+			t.Fatalf("download through %s: %v", what, lastErr)
+		}
+	}
+	var mu sync.Mutex
+	var events []string
+	h := New(func(typ string, _ any) { mu.Lock(); events = append(events, typ); mu.Unlock() })
+	h.SetPinStore(&memPins{})
+	if _, err := h.Start(StartRequest{Mode: "tun", TunFd: int32(fdA), MTU: mtu, StatsIntervalSec: -1}, string(pj), SourceRequest); err != nil {
+		t.Fatal(err)
+	}
+	defer h.Stop()
+	get(clientA, "the first TUN")
+	time.Sleep(100 * time.Millisecond)
+	mu.Lock()
+	events = nil
+	mu.Unlock()
+
+	if err := h.SetTunFd(int32(fdB)); err != nil {
+		t.Fatal(err)
+	}
+	get(clientB, "the new TUN")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if c, err := netA.DialContext(ctx, "tcp", xraytest.FakeIP.String()+":80"); err == nil {
+		c.Close()
+		t.Fatal("the old TUN still carries traffic")
+	}
+	cancel()
+	if _, err := syscall.Getsockname(fdA); err != nil {
+		t.Fatalf("the swap closed the caller's old descriptor: %v", err)
+	}
+	st := h.Status()
+	if st.State != "running" || st.Server.ID != "vless:n0" || st.Server.Reason != ReasonStart || st.Stats.Downlink < 2*(64<<10) {
+		t.Fatalf("status after the swap: %+v", st)
+	}
+	mu.Lock()
+	for _, e := range events {
+		if e == "vpn.state" || e == "vpn.server" {
+			t.Fatalf("event %s on a TUN swap", e)
+		}
+	}
+	mu.Unlock()
+	// The same descriptor again: nothing restarts.
+	run := func() int { h.mu.Lock(); defer h.mu.Unlock(); return h.sess.run }
+	r := run()
+	if err := h.SetTunFd(int32(fdB)); err != nil || run() != r {
+		t.Fatalf("same descriptor: run %d -> %d, %v", r, run(), err)
+	}
+
+	// Swaps leave no descriptors behind.
+	time.Sleep(200 * time.Millisecond)
+	ents, _ := os.ReadDir("/dev/fd")
+	baseline := len(ents)
+	for i := range 10 {
+		if err := h.SetTunFd(int32([]int{fdA, fdB}[i%2])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	if ents, _ := os.ReadDir("/dev/fd"); len(ents) > baseline+1 {
+		t.Fatalf("descriptors: %d before ten swaps, %d after", baseline, len(ents))
+	}
+	get(clientB, "the TUN after ten swaps")
+	if _, err := h.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	// Stopped: nothing to move.
+	if err := h.SetTunFd(int32(fdA)); err != nil {
+		t.Fatalf("stopped VPN: %v", err)
 	}
 }

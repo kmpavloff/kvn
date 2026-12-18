@@ -329,7 +329,8 @@ Future<void> renameNetwork(BuildContext context) async {
 /// VPN state, the split tunnelling summary (modes and counts), recent
 /// operations and events. Not included on purpose: vpn.config, device
 /// links and invites (credentials), device and client names beyond
-/// counts, the user's sites and list names (docs/M5.md, 13.1).
+/// counts, the user's sites and list names, the selected apps (only their
+/// mode and count; docs/M5.md, 13.1).
 Future<String> buildDiagnostics(AppController app) async {
   final core = app.core;
   Future<Object?> safe(String method, [Map<String, Object?>? params]) async {
@@ -362,6 +363,7 @@ Future<String> buildDiagnostics(AppController app) async {
     'profile': app.isClient ? await safe('profile.state') : null,
     'vpn': await safe('vpn.state'),
     if (app.isClient && app.routingOffered) 'routing': _routingSummary(await safe('routing.get')),
+    if (app.appsOffered) 'apps': _appsSummary(await safe('routing.apps_get')),
     'operations': await safe('operation.list'),
     'recent_events': [
       for (final e in app.recentEvents)
@@ -377,6 +379,14 @@ Object? _routingSummary(Object? r) {
   if (r is! Map) return null;
   if (r['error'] != null) return {'error': r['error']};
   return r['summary'];
+}
+
+/// Only the per-app mode and how many apps are selected (or the error
+/// code): never the packages (which apps are installed is personal).
+Object? _appsSummary(Object? r) {
+  if (r is! Map) return null;
+  if (r['error'] != null) return {'error': r['error']};
+  return {'mode': r['mode'], 'packages': r['packages'] is List ? (r['packages'] as List).length : 0};
 }
 
 /// cluster.state without the pending join's answer link (`kvn://r/`):

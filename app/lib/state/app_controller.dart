@@ -96,6 +96,23 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   /// Some traffic besides the local network goes direct.
   bool get splitRouting => routingAvailable && routing?.direct == true;
 
+  /// Per-app split tunnelling of this device (`routing.apps_get`); null
+  /// before it is loaded, with an older core, or where the app does not
+  /// offer it ([appsOffered]).
+  AppsInfo? apps;
+
+  /// The per-app setting cannot be read (`storage_corrupt`): every app
+  /// goes through the VPN, and the screen offers to start over.
+  bool appsDamaged = false;
+
+  /// The app offers the choice of apps: Android only (on macOS per-app VPN
+  /// needs device management, docs/M5.md 10.2).
+  bool get appsOffered => info?.platform == 'android' && platform is AppSelector;
+
+  /// Some apps go around the VPN: the status says "some traffic direct"
+  /// (the direct counter does not see them: they never reach the engine).
+  bool get appsBypass => appsOffered && apps?.bypass == true;
+
   /// The connect button starts the system VPN (Android; macOS builds with
   /// a usable packet tunnel extension); else the test proxy.
   bool get systemVpn => info?.systemVpn == true;
@@ -439,6 +456,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       bootError = null;
       await _loadServers();
       await _loadRouting();
+      await _loadApps();
       // Pending joins wait in the background, each for its own network.
       if (networksSupported) {
         for (final n in networks) {
@@ -692,6 +710,40 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     return r;
   }
 
+  /// The device's per-app setting.
+  Future<void> _loadApps() async {
+    if (!appsOffered) {
+      apps = null;
+      appsDamaged = false;
+      return;
+    }
+    try {
+      apps = AppsInfo.fromJson(await core.call('routing.apps_get'));
+      appsDamaged = false;
+    } on CoreException catch (e) {
+      apps = null;
+      appsDamaged = e.code == ErrorCode.storageCorrupt;
+    }
+  }
+
+  Future<void> reloadApps() async {
+    await _loadApps();
+    notifyListeners();
+  }
+
+  /// Changes which apps go through the VPN (only the fields given). The
+  /// core checks the packages, the limit and that "only" has an app
+  /// (`bad_request`, `limit_exceeded`, `apps_empty`; nothing is saved
+  /// then); with the VPN on, the VPN service builds a new TUN with the new
+  /// lists (open connections break).
+  Future<AppsInfo> setApps({String? mode, List<String>? packages}) async {
+    final r = AppsInfo.fromJson(await core.call('routing.apps_set', {'mode': ?mode, 'packages': ?packages}));
+    apps = r;
+    appsDamaged = false;
+    notifyListeners();
+    return r;
+  }
+
   /// The servers and the mode, without checking them.
   Future<void> _loadServers() async {
     if (profile == null) return;
@@ -801,6 +853,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       case 'routing.changed':
         final id = e.data['id'];
         if (id is! String || id.isEmpty || id == routing?.id || id == activeAccess) unawaited(reloadRouting());
+      case 'routing.apps_changed':
+        unawaited(reloadApps());
       case 'cluster.list_changed':
         unawaited(reloadCluster().catchError((Object _) {}));
       case 'vpn.state':

@@ -879,6 +879,38 @@ class RoutingInfo {
   List<Map<String, Object?>> listsToSet() => [for (final l in lists) l.toSet()];
 }
 
+/// `routing.apps_get`: which apps go through the VPN (Android, one
+/// setting for the device, docs/M5.md 10.1).
+class AppsInfo {
+  const AppsInfo({this.mode = 'all', this.packages = const [], this.maxPackages = 1000});
+
+  AppsInfo.fromJson(Map<String, dynamic> j)
+    : mode = switch (_str(j['mode'])) {
+        'exclude' => 'exclude',
+        'only' => 'only',
+        _ => 'all',
+      },
+      packages = [
+        for (final p in (j['packages'] is List ? j['packages'] as List : const []))
+          if (p is String) p,
+      ],
+      maxPackages = _int((j['limits'] as Map?)?['packages']);
+
+  /// `all` (every app through the VPN), `exclude` (all but [packages]),
+  /// `only` (only [packages]).
+  final String mode;
+
+  /// The selected packages (kept in `all` too, for when the mode comes
+  /// back).
+  final List<String> packages;
+  final int maxPackages;
+
+  /// Some apps go around the VPN (the status says so). In `only` that is
+  /// so unless none of the selected apps is installed (then every app goes
+  /// through the VPN; the apps screen says that).
+  bool get bypass => mode == 'only' || (mode == 'exclude' && packages.isNotEmpty);
+}
+
 /// `routing.parse`: a preview of an import.
 class RoutingParse {
   RoutingParse.fromJson(Map<String, dynamic> j)

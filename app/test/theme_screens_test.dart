@@ -408,6 +408,30 @@ final _screens = <(String, Future<void> Function(WidgetTester))>[
     },
   ),
   (
+    '04i-apps',
+    (tester) async {
+      final platform = FakePlatform(systemVpn: true, platformName: 'android')
+        ..vpnStateResponse = '{"result":{"state":"running","mode":"tun"}}';
+      await _pump(tester, {
+        ..._client(),
+        ..._routing().methods(),
+        ...FakeApps(mode: 'exclude', packages: ['org.example.bank']).methods(),
+      }, platform: platform);
+      await tester.ensureVisible(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('routing.apps')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('routing.apps')));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('apps.mode.only')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('apps.mode.only')));
+      await tester.pumpAndSettle();
+    },
+  ),
+  (
     '06-welcome',
     (tester) async => _pump(tester, {
       ..._base(),

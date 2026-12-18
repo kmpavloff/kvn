@@ -69,6 +69,7 @@ String errorText(AppLocalizations l, Object error) {
     ErrorCode.closed => l.errClosed,
     ErrorCode.limitExceeded => routingLimitText(l, error.message),
     ErrorCode.listInvalid => l.errListInvalid,
+    ErrorCode.appsEmpty => l.errAppsEmpty,
     _ => l.errFailed,
   };
 }
@@ -89,6 +90,7 @@ String routingLimitText(AppLocalizations l, String message) {
     'entries in my sites' => l.limitRules(n),
     'lists' => l.limitLists(n),
     'bytes' => l.limitFile(formatBytes(l, max)),
+    'apps' => l.limitApps(n),
     _ => l.errLimitExceeded,
   };
 }

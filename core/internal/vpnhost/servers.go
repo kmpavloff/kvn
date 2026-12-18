@@ -556,6 +556,35 @@ func (h *Host) SetDirectDNS(dd string) error {
 	return h.restartLocked(s, s.cur, reasonRules)
 }
 
+// SetTunFd moves a running TUN-mode engine to a new descriptor (vpn.update
+// tun_fd): the platform established a new interface (Android: other
+// per-app lists, which only a new interface can change) and the engine
+// restarts on it with the same server and profile, without vpn.server or
+// vpn.state events (for the platform and the UI the VPN never stopped).
+// The engine reads a duplicate: the caller keeps fd and closes the old
+// one afterwards. A stopped VPN is not an error (nothing to move); a
+// proxy-mode one is bad_request. If the engine does not start on fd, the
+// VPN is stopped and vpn.state says failed, as with a failed switch.
+func (h *Host) SetTunFd(fd int32) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := h.sess
+	if s == nil {
+		return nil
+	}
+	if s.opts.Mode != engine.ModeTUN {
+		return callapi.Errorf(callapi.CodeBadRequest, "tun_fd needs a VPN in tun mode")
+	}
+	if s.opts.TunFd == fd {
+		return nil
+	}
+	s.opts.TunFd = fd
+	if err := h.restartLocked(s, s.cur, reasonRules); err != nil {
+		return callapi.Errorf(CodeStart, "%v", err)
+	}
+	return nil
+}
+
 // UpdateRequestProfile is vpn.update: a new profile for a VPN started
 // with a profile from the request (the Apple extension, after the app
 // handed it a changed profile).

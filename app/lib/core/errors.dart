@@ -60,6 +60,7 @@ enum ErrorCode {
   vpnStartFailed('vpn_start_failed'),
   limitExceeded('limit_exceeded'),
   listInvalid('list_invalid'),
+  appsEmpty('apps_empty'),
 
   /// Bridge: the platform could not provide the storage key.
   storageKeyUnavailable('storage_key_unavailable'),

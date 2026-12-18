@@ -114,5 +114,13 @@
             <action android:name="android.intent.action.PROCESS_TEXT"/>
             <data android:mimeType="text/plain"/>
         </intent>
+        <!-- Split tunnelling by app (docs/M5.md, 10.1): the apps with an
+             icon on the home screen are what the user picks from, and the
+             VPN service can then apply them (VpnService.Builder checks
+             that a package is visible). No QUERY_ALL_PACKAGES. -->
+        <intent>
+            <action android:name="android.intent.action.MAIN"/>
+            <category android:name="android.intent.category.LAUNCHER"/>
+        </intent>
     </queries>
 </manifest>

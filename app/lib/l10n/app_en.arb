@@ -2481,5 +2481,75 @@
         "type": "String"
       }
     }
+  },
+  "routingWithApps": "{summary}; apps: {apps}",
+  "@routingWithApps": {
+    "placeholders": {
+      "summary": {
+        "type": "String"
+      },
+      "apps": {
+        "type": "String"
+      }
+    }
+  },
+  "appsRow": "Apps",
+  "appsRowNote": "For all networks on this phone · {mode}",
+  "@appsRowNote": {
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      }
+    }
+  },
+  "appsModeAllShort": "all through the VPN",
+  "appsModeExcludeShort": "all but selected ({count})",
+  "@appsModeExcludeShort": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appsModeOnlyShort": "only selected ({count})",
+  "@appsModeOnlyShort": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appsTitle": "Apps",
+  "appsFor": "For all networks on this phone.",
+  "appsModeAll": "All apps through the VPN",
+  "appsModeAllText": "The default. The site rules apply to every app.",
+  "appsModeExclude": "All apps except the selected",
+  "appsModeExcludeText": "The selected apps go around the VPN, the others through it.",
+  "appsModeOnly": "Only the selected apps",
+  "appsModeOnlyText": "Only the selected apps go through the VPN, the others around it.",
+  "appsOutsideNote": "Apps around the VPN work exactly as without a VPN: they do not see the tunnel, and the site rules do not apply to them.",
+  "appsLockdown": "\"Block connections without VPN\" is on for kvn in the Android settings: apps around the VPN will have no internet. It is turned off in the Android settings, under VPN.",
+  "appsNoneInstalled": "None of the selected apps is installed, so all apps go through the VPN.",
+  "appsSearch": "Find an app",
+  "appsSelected": "Selected",
+  "appsOthers": "Others",
+  "appsNotInstalled": "not installed",
+  "appsNoMatch": "Nothing found.",
+  "appsListEmpty": "No apps were found.",
+  "appsApply": "Apply",
+  "appsReconnect": "The VPN will reconnect: open connections will break.",
+  "appsPickOne": "Select at least one app.",
+  "appsDiscardTitle": "Discard the changes?",
+  "appsDiscardText": "The choice of apps is not saved.",
+  "appsDiscard": "Discard",
+  "appsDamaged": "The choice of apps on this device cannot be read. Until it is set again, all apps go through the VPN.",
+  "errAppsEmpty": "In the mode \"Only the selected apps\" at least one app must be selected.",
+  "limitApps": "At most {max} apps can be selected.",
+  "@limitApps": {
+    "placeholders": {
+      "max": {
+        "type": "String"
+      }
+    }
   }
 }

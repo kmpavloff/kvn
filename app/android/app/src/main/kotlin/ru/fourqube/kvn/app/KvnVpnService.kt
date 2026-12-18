@@ -8,6 +8,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.net.VpnService
@@ -47,6 +48,21 @@ import java.util.concurrent.Executors
  *   name and the temporary tunnels of profile refreshes use the
  *   underlying network, so there is no routing loop and no need for a
  *   socket protector. The app makes no user traffic of its own.
+ * - Per app (docs/M5.md, 10.1): the core keeps the device's choice
+ *   (routing.apps_get); every TUN build applies it — "all but the
+ *   selected": addDisallowedApplication for them and the app itself;
+ *   "only the selected": addAllowedApplication for them (the app is not
+ *   among them, so it stays outside its VPN as before). Packages that are
+ *   not installed (or not visible to the app) are skipped; if none of the
+ *   "only" ones is, every app goes through the VPN (the safe way; the
+ *   apps screen says so), as with a settings file that cannot be read.
+ *   Android changes the lists only with a new interface: on
+ *   routing.apps_changed the service establishes one with the new lists
+ *   (the old one is deactivated at that moment, so traffic goes by either
+ *   the old lists or the new ones, never elsewhere), hands it to the core
+ *   (vpn.update tun_fd: the engine restarts on it with the same server,
+ *   without vpn.state, so the UI stays "on"), then closes the old one.
+ *   Open connections break; the apps screen warns before applying.
  * - Kill switch: while the service runs, everything stays in the TUN even
  *   if the node is unreachable (connections fail, nothing leaks). When
  *   access is lost (paused, revoked, quota, expiry) or Android revokes the
@@ -92,6 +108,9 @@ class KvnVpnService : VpnService() {
     // the notification says so instead of "all traffic goes through".
     private var split = false
 
+    // The per-app lists of the current TUN.
+    private var apps = AppsPlan.ALL
+
     // The latest start ID (main thread writes). A stop passes the ID that
     // was current when it was asked for to stopSelf, so a connect that came
     // after it keeps the service.
@@ -115,6 +134,11 @@ class KvnVpnService : VpnService() {
             // Split tunnelling settings changed; the core restarts the
             // engine in the same TUN itself, the notification follows.
             "routing.changed" -> worker.execute { onRouting() }
+            // The per-app choice changed: a new TUN with the new lists.
+            "routing.apps_changed" -> {
+                val id = lastStartId
+                worker.execute { onApps(id) }
+            }
         }
     }
 
@@ -216,21 +240,8 @@ class KvnVpnService : VpnService() {
         }
         clusterName = profile.optString("cluster_name")
 
-        val pfd = try {
-            Builder()
-                .setSession(text(R.string.app_name))
-                .setMtu(MTU)
-                .addAddress(TUN_ADDRESS, TUN_PREFIX)
-                .addRoute("0.0.0.0", 0)
-                .addDnsServer(TUN_DNS)
-                .addDisallowedApplication(packageName)
-                .setConfigureIntent(openApp())
-                .apply { if (Build.VERSION.SDK_INT >= 29) setMetered(false) }
-                .establish()
-        } catch (e: Exception) {
-            Log.w(TAG, "establish: ${e.javaClass.simpleName}")
-            null
-        } ?: return fail(error(CODE_ESTABLISH, "Android did not create the VPN interface"), fromUi, startId)
+        val (pfd, plan) = establish(planApps())
+            ?: return fail(error(CODE_ESTABLISH, "Android did not create the VPN interface"), fromUi, startId)
 
         val req = JSONObject().put("mode", "tun").put("tun_fd", pfd.fd).put("mtu", MTU).put("tun_dns", TUN_DNS)
         out = CoreHolder.call("vpn.start", req.toString())
@@ -241,8 +252,10 @@ class KvnVpnService : VpnService() {
         tun = pfd
         running = true
         linkDown = false
+        apps = plan
         split = splitRouting()
-        Log.i(TAG, "running" + if (split) ", split" else "")
+        rememberLockdown()
+        Log.i(TAG, "running" + (if (split) ", split" else "") + ", apps: " + plan.describe())
         wantOn(this, true)
         main.post { armWatch() }
         notifyStatus(text(R.string.vpn_connected), connectedText())
@@ -293,6 +306,121 @@ class KvnVpnService : VpnService() {
         refreshTexts()
     }
 
+    /**
+     * The per-app choice (routing.apps_get) resolved against the installed
+     * packages. Everything through the VPN if the core cannot tell (an
+     * unreadable file, an older core).
+     */
+    private fun planApps(): AppsPlan {
+        val r = try {
+            JSONObject(CoreHolder.call("routing.apps_get", "{}")).optJSONObject("result")
+        } catch (e: Exception) {
+            null
+        } ?: return AppsPlan.ALL
+        val mode = r.optString("mode")
+        if (mode != APPS_EXCLUDE && mode != APPS_ONLY) return AppsPlan.ALL
+        val list = r.optJSONArray("packages")
+        val installed = (0 until (list?.length() ?: 0)).map { list!!.optString(it) }
+            .filter { it.isNotEmpty() && it != packageName && installed(it) }
+            .sorted()
+        return when {
+            mode == APPS_ONLY && installed.isEmpty() -> AppsPlan(APPS_ALL, emptyList(), fallback = true)
+            installed.isEmpty() -> AppsPlan.ALL
+            else -> AppsPlan(mode, installed)
+        }
+    }
+
+    private fun installed(pkg: String): Boolean = try {
+        @Suppress("DEPRECATION")
+        packageManager.getApplicationInfo(pkg, 0)
+        true
+    } catch (e: PackageManager.NameNotFoundException) {
+        false
+    }
+
+    /**
+     * A new TUN with [want]'s lists; returns it with the lists it really
+     * has (a package uninstalled meanwhile is skipped; "only" with none
+     * left becomes everything through the VPN), or null.
+     */
+    private fun establish(want: AppsPlan): Pair<ParcelFileDescriptor, AppsPlan>? {
+        return try {
+            val b = Builder()
+                .setSession(text(R.string.app_name))
+                .setMtu(MTU)
+                .addAddress(TUN_ADDRESS, TUN_PREFIX)
+                .addRoute("0.0.0.0", 0)
+                .addDnsServer(TUN_DNS)
+                .setConfigureIntent(openApp())
+                .apply { if (Build.VERSION.SDK_INT >= 29) setMetered(false) }
+            val added = mutableListOf<String>()
+            for (p in want.packages) {
+                try {
+                    if (want.mode == APPS_ONLY) b.addAllowedApplication(p) else b.addDisallowedApplication(p)
+                    added.add(p)
+                } catch (e: PackageManager.NameNotFoundException) {
+                    // uninstalled since planApps
+                }
+            }
+            val got = if (added.isEmpty()) AppsPlan(APPS_ALL, emptyList(), fallback = want.mode == APPS_ONLY) else AppsPlan(want.mode, added)
+            // The app itself never goes through its own VPN. With no
+            // allowed app the builder has no allowed list yet, so this is
+            // still possible (and needed: else the VPN would take every
+            // app, the engine included).
+            if (got.mode != APPS_ONLY) b.addDisallowedApplication(packageName)
+            val pfd = b.establish() ?: return null
+            pfd to got
+        } catch (e: Exception) {
+            Log.w(TAG, "establish: ${e.javaClass.simpleName}")
+            null
+        }
+    }
+
+    /**
+     * routing.apps_changed: if the lists differ from the current TUN's, a
+     * new TUN with them, the engine moved onto it, the old one closed.
+     */
+    private fun onApps(startId: Int) {
+        if (!running) return
+        val want = planApps()
+        if (want == apps) return
+        val old = tun ?: return
+        val (pfd, plan) = establish(want) ?: run {
+            // Android refused a new interface (e.g. the permission was
+            // just withdrawn: onRevoke follows); the old one stays.
+            Log.w(TAG, "apps: no new interface, the old lists stay")
+            return
+        }
+        val out = CoreHolder.call("vpn.update", JSONObject().put("tun_fd", pfd.fd).toString())
+        val state = JSONObject(out).optJSONObject("result")?.optString("state")
+        if (state != "running") {
+            // The engine did not start on the new interface: the VPN is
+            // down; say so rather than keep a TUN nobody reads.
+            Log.w(TAG, "apps: the engine did not move: " + (JSONObject(out).optJSONObject("error")?.optString("code") ?: state))
+            tun = pfd
+            wantOn(this, false)
+            stop(Notice(CODE_FAILED, text(R.string.vpn_stopped_error)), startId)
+            closeQuietly(old)
+            return
+        }
+        tun = pfd
+        closeQuietly(old)
+        apps = plan
+        Log.i(TAG, "apps: " + plan.describe())
+        rememberLockdown()
+        refreshTexts()
+    }
+
+    /**
+     * Whether Android blocks connections without VPN (lockdown, Android
+     * 10+), as the running service sees it; kept for the apps screen while
+     * the VPN is off (it is only known from inside the running service).
+     */
+    private fun rememberLockdown() {
+        if (Build.VERSION.SDK_INT < 29) return
+        getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(LOCKDOWN, isLockdownEnabled).apply()
+    }
+
     /** routing.changed: whether some traffic goes direct now. */
     private fun onRouting() {
         if (!running) return
@@ -316,7 +444,7 @@ class KvnVpnService : VpnService() {
     }
 
     private fun connectedText(): String =
-        if (split) text(R.string.vpn_connected_split_text) else text(R.string.vpn_connected_text, clusterName)
+        if (split || apps.bypass) text(R.string.vpn_connected_split_text) else text(R.string.vpn_connected_text, clusterName)
 
     /** The status notification says the current state (also anew after a language change). */
     private fun refreshTexts() {
@@ -336,6 +464,7 @@ class KvnVpnService : VpnService() {
         tun = null
         running = false
         split = false
+        apps = AppsPlan.ALL
         Log.i(TAG, "stopped" + (notice?.let { ": ${it.code}" } ?: ""))
         if (notice != null) {
             VpnNotices.post(notice)
@@ -475,6 +604,23 @@ class KvnVpnService : VpnService() {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
+    /**
+     * The per-app lists of a TUN: [mode] "all", "exclude" or "only" with
+     * the installed [packages] (sorted; the app itself is not among them);
+     * [fallback]: "only" was asked but none of its apps is installed.
+     */
+    data class AppsPlan(val mode: String, val packages: List<String>, val fallback: Boolean = false) {
+        /** Some apps go around the VPN (the notification says so). */
+        val bypass get() = mode != APPS_ALL
+
+        /** For the log: the mode and a count, never the packages. */
+        fun describe() = mode + (if (packages.isNotEmpty()) " ${packages.size}" else "") + (if (fallback) " (none of the selected is installed)" else "")
+
+        companion object {
+            val ALL = AppsPlan(APPS_ALL, emptyList())
+        }
+    }
+
     /** Why the service stopped by itself (for the UI and the notification). */
     data class Notice(val code: String, val text: String, val state: String = "", val reason: String = "") {
         fun toMap(): Map<String, Any?> = mapOf("code" to code, "state" to state, "reason" to reason)
@@ -493,6 +639,15 @@ class KvnVpnService : VpnService() {
         const val CODE_ACCESS_DENIED = "access_denied"
         const val CODE_ACCESS_LOST = "access_lost"
         const val CODE_REVOKED = "vpn_revoked"
+
+        // The engine stopped and could not go on (the UI says "the VPN
+        // stopped because of an error").
+        const val CODE_FAILED = "vpn_failed"
+
+        // Per-app modes (routing.apps_get).
+        private const val APPS_ALL = "all"
+        private const val APPS_EXCLUDE = "exclude"
+        private const val APPS_ONLY = "only"
 
         /** The core cannot read the stored profile (docs/CORE-API.md). */
         const val CODE_STORAGE_CORRUPT = "storage_corrupt"
@@ -563,6 +718,20 @@ class KvnVpnService : VpnService() {
         // is turned off or stops by itself (not when the process dies).
         private const val PREFS = "vpn"
         private const val WANT_ON = "want_on"
+        private const val LOCKDOWN = "lockdown"
+
+        /**
+         * Whether "Block connections without VPN" is on for this VPN:
+         * from the service if it exists (isLockdownEnabled is a method of
+         * the service), else as it last saw it; null if never known (the
+         * VPN has not run yet, or Android before 10).
+         */
+        fun lockdown(context: Context): Boolean? {
+            if (Build.VERSION.SDK_INT < 29) return null
+            instance?.let { s -> return s.isLockdownEnabled }
+            val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            return if (prefs.contains(LOCKDOWN)) prefs.getBoolean(LOCKDOWN, false) else null
+        }
 
         fun wantsOn(context: Context) =
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(WANT_ON, false)

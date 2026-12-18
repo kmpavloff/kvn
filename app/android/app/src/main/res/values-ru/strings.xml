@@ -15,4 +15,5 @@
     <string name="vpn_stopped_damaged">Профиль подключения на этом устройстве не читается: откройте приложение.</string>
     <string name="vpn_stopped_permission">Нет разрешения на VPN: откройте приложение и подключитесь.</string>
     <string name="vpn_stopped_failed">VPN не удалось включить: откройте приложение и попробуйте ещё раз.</string>
+    <string name="vpn_stopped_error">VPN выключился из-за ошибки: откройте приложение и подключитесь снова.</string>
 </resources>

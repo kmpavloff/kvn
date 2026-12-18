@@ -1,9 +1,11 @@
 package vpnhost
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
+	"kvn/core/internal/callapi"
 	"kvn/core/profile"
 )
 
@@ -89,5 +91,40 @@ func TestStartRequestDNSFields(t *testing.T) {
 	x.h.mu.Unlock()
 	if dd != "192.0.2.53,[2001:db8::53]:5353" {
 		t.Fatalf("engine direct_dns %q", dd)
+	}
+}
+
+// vpn.update tun_fd: a descriptor is needed, a proxy-mode VPN refuses it,
+// a stopped one ignores it (the swap itself: TestSwapTunFd, darwin).
+func TestUpdateTunFdRequest(t *testing.T) {
+	x := newHarness(t)
+	d := callapi.NewDispatcher(func(string) {}, nil)
+	x.h.Register(d, RequestProfile)
+	code := func(req string) string {
+		var env struct {
+			Error *struct{ Code string } `json:"error"`
+		}
+		if err := json.Unmarshal([]byte(d.Call("vpn.update", req)), &env); err != nil {
+			t.Fatal(err)
+		}
+		if env.Error == nil {
+			return ""
+		}
+		return env.Error.Code
+	}
+	if c := code(`{"tun_fd": 7}`); c != "" {
+		t.Fatalf("stopped VPN: %q", c)
+	}
+	for _, req := range []string{`{}`, `{"tun_fd": 0}`, `{"tun_fd": -1}`} {
+		if c := code(req); c != "bad_request" {
+			t.Errorf("%s: %q", req, c)
+		}
+	}
+	x.start(testProfile(t, "a"), nil)
+	if c := code(`{"tun_fd": 7}`); c != "bad_request" {
+		t.Fatalf("proxy mode: %q", c)
+	}
+	if st := x.h.Status(); st.State != "running" {
+		t.Fatalf("state after a refused tun_fd: %+v", st)
 	}
 }

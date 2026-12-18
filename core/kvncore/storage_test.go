@@ -302,15 +302,21 @@ func TestStorageSealed(t *testing.T) {
 	// sites go around the VPN is personal.
 	p.b.must("routing.set", map[string]any{"mode": "except", "rules": []map[string]string{{"entry": "bank-x4Qz.example.ru", "action": "direct"}},
 		"lists": []map[string]any{{"id": "l", "name": "list-p2Vb", "action": "direct", "enabled": true, "text": "site-h8Nc.example.org\n"}}}, nil)
-	p.secrets = append(p.secrets, "bank-x4Qz", "list-p2Vb", "site-h8Nc")
+	// Per app (docs/M5.md, 5): which apps are installed is personal too.
+	p.b.must("routing.apps_set", map[string]any{"mode": "exclude", "packages": []string{"org.example.appq7Wd"}}, nil)
+	p.secrets = append(p.secrets, "bank-x4Qz", "list-p2Vb", "site-h8Nc", "appq7Wd")
 	before := snapshot(t, p)
 	_, routingBefore := p.b.call("routing.get", nil)
+	_, appsBefore := p.b.call("routing.apps_get", nil)
 	p.reopen(t)
 	if after := snapshot(t, p); after != before {
 		t.Fatalf("after reopen:\n%s\nbefore:\n%s", after, before)
 	}
 	if _, routingAfter := p.b.call("routing.get", nil); routingAfter != routingBefore || !strings.Contains(routingAfter, `"active":true`) {
 		t.Fatalf("routing after reopen:\n%s\nbefore:\n%s", routingAfter, routingBefore)
+	}
+	if _, appsAfter := p.b.call("routing.apps_get", nil); appsAfter != appsBefore || !strings.Contains(appsAfter, "appq7Wd") {
+		t.Fatalf("apps after reopen:\n%s\nbefore:\n%s", appsAfter, appsBefore)
 	}
 	for _, d := range []struct {
 		dir string
@@ -321,7 +327,7 @@ func TestStorageSealed(t *testing.T) {
 	}
 	// The sealed base names are unique (the name is what is authenticated).
 	seen := map[string]bool{checkFile: true, "admin.key": true, "cluster_ssh": true, "recovery.key": true, "join.key": true, "join_ssh": true,
-		"device.key": true, "accesses.json": true, "networks.json": true, "routing.json": true}
+		"device.key": true, "accesses.json": true, "networks.json": true, "routing.json": true, "apps.json": true}
 	for _, rel := range legacyDataFiles() {
 		if seen[filepath.Base(rel)] {
 			t.Fatalf("sealed base name %s used twice", filepath.Base(rel))

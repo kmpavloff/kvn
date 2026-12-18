@@ -478,6 +478,9 @@ type updateRequest struct {
 	// DirectDNS: new local resolvers (macOS, after a network change);
 	// absent: unchanged, [] : the system resolver.
 	DirectDNS *[]string `json:"direct_dns,omitempty"`
+	// TunFd: a new TUN descriptor (Android, after it established a new
+	// interface with other per-app lists); the engine moves to it.
+	TunFd *int32 `json:"tun_fd,omitempty"`
 }
 
 // directDNS checks vpn.start's and vpn.update's direct_dns and returns
@@ -537,8 +540,11 @@ func (h *Host) Register(d *callapi.Dispatcher, profile ProfileFunc) {
 		return h.Servers(ctx, req.Probe)
 	}))
 	d.Register("vpn.update", simple(func(_ context.Context, req *updateRequest) (any, error) {
-		if len(req.Profile) == 0 && req.DirectDNS == nil {
-			return nil, callapi.Errorf(callapi.CodeBadRequest, "vpn.update needs a profile or direct_dns")
+		if len(req.Profile) == 0 && req.DirectDNS == nil && req.TunFd == nil {
+			return nil, callapi.Errorf(callapi.CodeBadRequest, "vpn.update needs a profile, direct_dns or tun_fd")
+		}
+		if req.TunFd != nil && *req.TunFd <= 0 {
+			return nil, callapi.Errorf(callapi.CodeBadRequest, "tun_fd must be a descriptor")
 		}
 		if req.DirectDNS != nil {
 			dd, err := directDNS(*req.DirectDNS)
@@ -551,6 +557,11 @@ func (h *Host) Register(d *callapi.Dispatcher, profile ProfileFunc) {
 		}
 		if len(req.Profile) > 0 {
 			if err := h.UpdateRequestProfile(string(req.Profile)); err != nil {
+				return nil, err
+			}
+		}
+		if req.TunFd != nil {
+			if err := h.SetTunFd(*req.TunFd); err != nil {
 				return nil, err
 			}
 		}

@@ -14,9 +14,10 @@ import io.flutter.plugin.common.MethodChannel
  * "kvn/vpn": the system VPN for the UI. connect (asks Android for the VPN
  * permission when needed, then starts [KvnVpnService] and answers with
  * its outcome: the vpn.start envelope or an error envelope), disconnect
- * (the vpn.stop envelope); "notice" calls to Dart when the service stopped
- * by itself (access lost, revoked by the system, start without the UI
- * failed).
+ * (the vpn.stop envelope), lockdown (whether Android blocks connections
+ * without VPN, for the apps screen); "notice" calls to Dart when the
+ * service stopped by itself (access lost, revoked by the system, start
+ * without the UI failed).
  */
 internal class VpnBridge(private val activity: Activity, messenger: BinaryMessenger) {
     private val channel = MethodChannel(messenger, "kvn/vpn")
@@ -33,6 +34,8 @@ internal class VpnBridge(private val activity: Activity, messenger: BinaryMessen
         when (call.method) {
             "connect" -> connect(result)
             "disconnect" -> KvnVpnService.disconnect { result.success(it) }
+            // "Block connections without VPN" (null: not known yet).
+            "lockdown" -> result.success(KvnVpnService.lockdown(activity))
             else -> result.notImplemented()
         }
     }

@@ -20,4 +20,5 @@
     <string name="vpn_stopped_damaged">The connection profile on this device cannot be read: open the app.</string>
     <string name="vpn_stopped_permission">The VPN permission is missing: open the app and connect.</string>
     <string name="vpn_stopped_failed">The VPN could not start: open the app to try again.</string>
+    <string name="vpn_stopped_error">The VPN stopped because of an error: open the app to connect again.</string>
 </resources>
