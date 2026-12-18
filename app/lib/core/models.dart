@@ -711,6 +711,7 @@ class ProfileState {
   ProfileState.fromJson(Map<String, dynamic> j)
     : clusterId = _str(j['cluster_id']),
       clusterName = _str(j['cluster_name']),
+      deviceId = _str(j['device_id']),
       deviceName = _str(j['device_name']),
       clientName = _str(j['client_name']),
       state = _str((j['status'] as Map?)?['state']),
@@ -729,6 +730,9 @@ class ProfileState {
   /// value as [ClusterState.id] of the network's admin apps).
   final String clusterId;
   final String clusterName;
+
+  /// This device's ID in that network (`d-…`).
+  final String deviceId;
   final String deviceName;
   final String clientName;
 

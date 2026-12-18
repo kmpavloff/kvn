@@ -132,18 +132,31 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   bool get joinPending => !isAdmin && cluster?.join != null;
 
   /// The device's own connection: one through the network this app
-  /// manages that has not ended (active or not).
+  /// manages that has not ended (active or not) — by the network's ID, or
+  /// by the device this app is known as in it ([selfDevice]; the network
+  /// may have a new ID after "Become the main device").
   AccessEntry? get ownAccess {
     final c = cluster;
     if (!isAdmin || c == null) return null;
-    for (final a in accesses) {
-      final s = a.state;
-      if (s != null && s.clusterId == c.id && s.state != 'revoked') return a;
-    }
+    final own = liveAccessFor(c.id, _selfKey);
+    if (own != null) return own;
     // An older core without the list: the active connection.
     final p = profile;
     if (accesses.isEmpty && p != null && p.clusterId == c.id && p.state != 'revoked') {
       return AccessEntry(id: '', active: true, state: p);
+    }
+    return null;
+  }
+
+  /// A connection that has not ended through the managed network with
+  /// cluster ID [clusterId] and list ID [networkId]: its cluster ID is
+  /// that one, or its device is the one this app is known as there.
+  AccessEntry? liveAccessFor(String clusterId, String networkId) {
+    final self = _selfDevices[networkId]?.device ?? '';
+    for (final a in accesses) {
+      final s = a.state;
+      if (s == null || s.state == 'revoked') continue;
+      if (s.clusterId == clusterId || (self.isNotEmpty && s.deviceId == self)) return a;
     }
     return null;
   }
@@ -154,15 +167,68 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     return isAdmin && p != null && p.clusterId == cluster!.id && p.state != 'revoked';
   }
 
-  /// The device connects through a network it does not manage (not the
-  /// active one, nor another of its networks).
-  bool get foreignAccess =>
-      adminReady && profile != null && profile!.clusterId != cluster!.id && managedFor(profile!.clusterId) == null;
-
   /// Offer "Connect this device": a network with a server, and this
   /// device has no connection through it yet (one through another network
   /// stays: the own one is added next to it).
   bool get canConnectSelf => adminReady && (cluster?.servers ?? 0) > 0 && ownAccess == null;
+
+  /// The person and device "Connect this device" made for this app in the
+  /// active managed network (or found as this app's), kept per network in
+  /// the UI settings: a later try reuses them instead of adding another
+  /// person (an invite that was not accepted, a removed connection).
+  SelfDevice? get selfDevice => _selfDevices[_selfKey];
+  final Map<String, SelfDevice> _selfDevices = {};
+
+  /// The key of the active managed network: its list ID, which stays
+  /// after "Become the main device" (with an older core, the cluster ID).
+  String get _selfKey => activeNetwork.isNotEmpty ? activeNetwork : (cluster?.id ?? '');
+
+  Future<void> rememberSelfDevice(SelfDevice d) async {
+    final key = _selfKey;
+    if (key.isEmpty) return;
+    _selfDevices[key] = d;
+    notifyListeners();
+    try {
+      await _saveSettings();
+    } catch (_) {
+      // Kept for this run.
+    }
+  }
+
+  /// What "Connect this device" has to do in the active managed network
+  /// (device.list): nothing if a connection of this app holds one of its
+  /// devices; a new invite for this app's device that has not connected
+  /// (or whose connection was removed here); a new device for this app's
+  /// person; or a new person (null [SelfPlan.clientId]).
+  Future<SelfPlan> planConnectSelf() async {
+    final devices = DeviceInfo.listFrom(await core.call('device.list'));
+    final live = {
+      for (final a in accesses)
+        if (a.state != null && a.state!.state != 'revoked' && a.state!.deviceId.isNotEmpty) a.state!.deviceId,
+    };
+    final mine = devices.where((d) => live.contains(d.id)).firstOrNull;
+    if (mine != null) {
+      await rememberSelfDevice(SelfDevice(client: mine.clientId, device: mine.id));
+      return const SelfPlan(connected: true);
+    }
+    final self = selfDevice;
+    if (self == null) return const SelfPlan();
+    final clients = ClientInfo.listFrom(await core.call('client.list'));
+    final client = clients.where((c) => c.id == self.client && c.status != 'revoked').firstOrNull;
+    if (client == null) return const SelfPlan();
+    // The device moved to another installation (an invite with reset):
+    // not this app's any more.
+    final taken = accesses.any((a) => a.state?.deviceId == self.device && a.state?.reason == 'device_reset');
+    final device = devices.where((d) => d.id == self.device && d.clientId == client.id).firstOrNull;
+    if (device == null || taken) return SelfPlan(clientId: client.id, clientName: client.name);
+    return SelfPlan(
+      clientId: client.id,
+      clientName: client.name,
+      deviceId: device.id,
+      deviceName: device.name,
+      reset: device.enrolledAt != null,
+    );
+  }
 
   bool get _vpnOn => vpn.state == 'running' || vpn.state == 'starting';
 
@@ -719,11 +785,25 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     return dir.isEmpty ? null : File('$dir/ui-settings.json');
   }
 
+  /// The settings file as read at start; written back whole.
+  Map<String, dynamic> _settings = {};
+
   Future<Locale?> _loadLocale() async {
     final f = _settingsFile;
     if (f == null || !await f.exists()) return null;
     final j = jsonDecode(await f.readAsString());
-    final code = j is Map ? j['locale'] : null;
+    if (j is! Map) return null;
+    _settings = j.cast<String, dynamic>();
+    final self = _settings['self_devices'];
+    if (self is Map) {
+      for (final e in self.entries) {
+        final v = e.value;
+        if (e.key is String && v is Map && v['device'] is String && v['client'] is String) {
+          _selfDevices[e.key as String] = SelfDevice(client: v['client'] as String, device: v['device'] as String);
+        }
+      }
+    }
+    final code = _settings['locale'];
     return code is String && code.isNotEmpty ? Locale(code) : null;
   }
 
@@ -735,14 +815,22 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     } catch (_) {
       // The UI's own setting still applies.
     }
-    await _saveLocale(l);
+    await _saveSettings();
   }
 
-  Future<void> _saveLocale(Locale? l) async {
+  Future<void> _saveSettings() async {
     final f = _settingsFile;
     if (f == null) return;
     await f.parent.create(recursive: true);
-    await f.writeAsString(jsonEncode({'locale': l?.languageCode}));
+    await f.writeAsString(
+      jsonEncode({
+        ..._settings,
+        'locale': locale?.languageCode,
+        'self_devices': {
+          for (final e in _selfDevices.entries) e.key: {'client': e.value.client, 'device': e.value.device},
+        },
+      }),
+    );
   }
 
   /// The platform's texts (Android notifications) follow the app's
@@ -761,7 +849,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       if (want?.languageCode == locale?.languageCode) return;
       localeValue.value = want;
       notifyListeners();
-      await _saveLocale(want);
+      await _saveSettings();
     } catch (_) {
       // Optional, as the settings file.
     }
@@ -804,4 +892,40 @@ class AppScope extends InheritedNotifier<AppController> {
   /// Without listening (for callbacks).
   static AppController read(BuildContext context) =>
       (context.getElementForInheritedWidgetOfExactType<AppScope>()!.widget as AppScope).notifier!;
+}
+
+/// The person and device "Connect this device" made for this app in a
+/// managed network ([AppController.selfDevice]).
+class SelfDevice {
+  const SelfDevice({required this.client, required this.device});
+
+  final String client;
+  final String device;
+}
+
+/// What "Connect this device" does ([AppController.planConnectSelf]).
+class SelfPlan {
+  const SelfPlan({
+    this.connected = false,
+    this.clientId,
+    this.clientName = '',
+    this.deviceId,
+    this.deviceName = '',
+    this.reset = false,
+  });
+
+  /// A connection of this app holds a device of the network already.
+  final bool connected;
+
+  /// This app's person in the network; null: a new one is added.
+  final String? clientId;
+  final String clientName;
+
+  /// This app's device that gets a new invite; null: a new one is added.
+  final String? deviceId;
+  final String deviceName;
+
+  /// The device had connected (its connection was removed here): the new
+  /// invite replaces its credentials (device.invite with reset).
+  final bool reset;
 }

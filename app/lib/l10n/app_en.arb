@@ -1895,48 +1895,27 @@
       }
     }
   },
+  "connectSelfKnownDevice": "The network already has this device: “{device}” of “{person}”. It gets a new invitation; no one is added to People.",
+  "@connectSelfKnownDevice": {
+    "placeholders": {
+      "person": {
+        "type": "String"
+      },
+      "device": {
+        "type": "String"
+      }
+    }
+  },
+  "connectSelfKnownPerson": "You are in People as “{person}”. This device is added to that person.",
+  "@connectSelfKnownPerson": {
+    "placeholders": {
+      "person": {
+        "type": "String"
+      }
+    }
+  },
   "connectSelfCardTitle": "Use the VPN on this device too",
   "connectSelfCardText": "Connect this device to your network in one step.",
-  "connectSelfCardEnded": "The access through “{network}” no longer works. Connect this device to your own network instead.",
-  "@connectSelfCardEnded": {
-    "placeholders": {
-      "network": {
-        "type": "String"
-      }
-    }
-  },
-  "connectSelfCardForeign": "This device connects through “{network}”. Add your own network too; you choose which one to use.",
-  "@connectSelfCardForeign": {
-    "placeholders": {
-      "network": {
-        "type": "String"
-      }
-    }
-  },
-  "foreignAccessTitle": "Connected through “{network}”",
-  "@foreignAccessTitle": {
-    "placeholders": {
-      "network": {
-        "type": "String"
-      }
-    }
-  },
-  "foreignAccessText": "This is not your network “{own}”.",
-  "@foreignAccessText": {
-    "placeholders": {
-      "own": {
-        "type": "String"
-      }
-    }
-  },
-  "foreignAccessSwitch": "Connect through “{own}”",
-  "@foreignAccessSwitch": {
-    "placeholders": {
-      "own": {
-        "type": "String"
-      }
-    }
-  },
   "inviteIsAnswer": "This is a new administrator device’s code: open it on the main device (Settings → Administrators).",
   "networkOf": "Network “{name}”",
   "@networkOf": {
@@ -2131,14 +2110,6 @@
   "connectionsSheetTitle": "Connect through",
   "connectionsAll": "All networks",
   "settingsConnectionsText": "The networks this device connects through and manages",
-  "foreignAccessUse": "Use “{own}”",
-  "@foreignAccessUse": {
-    "placeholders": {
-      "own": {
-        "type": "String"
-      }
-    }
-  },
   "renameNetwork": "Rename the network",
   "renameNetworkText": "Everyone in the network sees the new name when their app next checks access.",
   "renameNetworkAction": "Rename",

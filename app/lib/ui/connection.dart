@@ -8,7 +8,6 @@ import '../state/app_controller.dart';
 import 'accept_invite.dart';
 import 'admin_join.dart';
 import 'common.dart';
-import 'connect_self.dart';
 import 'connections.dart';
 import 'format.dart';
 import 'messages.dart';
@@ -110,7 +109,6 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
                           const JoinPendingCard(),
-                          const ForeignAccessCard(),
                           const AccessRow(),
                           _StatusCard(profile: p),
                           const SizedBox(height: 16),

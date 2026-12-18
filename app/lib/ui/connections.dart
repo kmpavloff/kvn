@@ -182,7 +182,7 @@ class _ConnectionsScreenState extends State<ConnectionsScreen> {
                       access: r.access,
                       managed: r.managed,
                       managingMarked: several,
-                      canConnectSelf: (n) => n.usable && n.servers > 0 && !_hasLiveAccess(app, n.clusterId),
+                      canConnectSelf: (n) => n.usable && n.servers > 0 && app.liveAccessFor(n.clusterId, n.id) == null,
                       onUse: r.access == null ? null : () => switchToAccess(context, r.access!),
                       onManage: r.managed == null ? null : () => switchNetwork(context, r.managed!),
                       onConnectSelf: r.managed == null ? null : () => connectSelfTo(context, r.managed!),
@@ -240,9 +240,6 @@ class _ConnectionsScreenState extends State<ConnectionsScreen> {
 
 /// This device has a connection through the network [clusterId] that has
 /// not ended.
-bool _hasLiveAccess(AppController app, String clusterId) =>
-    app.accesses.any((a) => a.state != null && a.state!.clusterId == clusterId && a.state!.state != 'revoked');
-
 class _NetworkTile extends StatelessWidget {
   const _NetworkTile({
     required this.access,

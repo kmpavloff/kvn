@@ -91,7 +91,10 @@ class FakeTransport implements CoreTransport {
 }
 
 class FakePlatform implements PlatformServices, VpnServerSelector {
-  FakePlatform({this.systemVpn = false});
+  FakePlatform({this.systemVpn = false, this.settingsDir = ''});
+
+  /// Where the UI settings are kept ('': not kept).
+  final String settingsDir;
 
   String? link;
   final _links = StreamController<void>.broadcast();
@@ -172,7 +175,7 @@ class FakePlatform implements PlatformServices, VpnServerSelector {
     os: 'Test OS',
     device: 'test',
     canScanQr: false,
-    settingsDir: '',
+    settingsDir: settingsDir,
     systemVpn: systemVpn,
   );
 
