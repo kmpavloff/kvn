@@ -24,6 +24,17 @@ import os
 /// from the extension (vpn.state through sendProviderMessage: counters,
 /// link, the server it runs), mapped to the core's vpn.state model.
 ///
+/// Split tunnelling (docs/M5.md, 10.2 and 17.9): the profile file carries
+/// the compiled rules (vpn.config). When they change while the tunnel
+/// runs — the person's settings (routing.changed), the network's rules
+/// with a profile (profile.changed, routing.changed with source
+/// "network"), downloaded lists (routing.updated with an updated list) —
+/// the file is written again and the extension takes it ("reload",
+/// vpn.update): its engine restarts in the same utun, the system status
+/// does not change. Downloads of lists are the app's core's, through a
+/// temporary tunnel to the node (the core has no engine running here),
+/// never direct.
+///
 /// Servers (docs/M3.md, 6.7): the extension chooses and switches servers
 /// itself (kvntunnel). The app's core keeps the user's choice (vpn.select)
 /// and the last working node; the profile file carries both to the
@@ -66,6 +77,12 @@ final class SystemVpn {
 
   private init() {
     CoreHolder.shared.addProfileObserver { [weak self] data in self?.onProfile(data) }
+    CoreHolder.shared.addObserver("routing.changed") { [weak self] data in self?.onRouting(data) }
+    CoreHolder.shared.addObserver("routing.updated") { [weak self] data in
+      // Only a list whose content changed changes the rules.
+      let lists = data["lists"] as? [[String: Any]] ?? []
+      if lists.contains(where: { $0["updated"] as? Bool == true }) { self?.onRouting(data) }
+    }
   }
 
   var tunnelBundleID: String { Bundle.main.object(forInfoDictionaryKey: TunnelShared.tunnelBundleKey) as? String ?? "" }
@@ -203,10 +220,9 @@ final class SystemVpn {
   /// with it). `work` queue.
   @discardableResult
   private func writeConfig() -> Bool {
-    // Without split tunnelling until the extension has a resolver of the
-    // local network (docs/M5.md, 10.2, step M5.5): the screen that lets
-    // the person override the network's rules is not shown on macOS yet.
-    let out = CoreHolder.shared.call("vpn.config", "{\"without_routing\": true}")
+    // With the split tunnelling rules of the connection (device and
+    // network); the extension adds the local network's resolvers itself.
+    let out = CoreHolder.shared.call("vpn.config", "{}")
     guard let profile = Self.result(out)?["profile"] as? [String: Any] else { return false }
     let pinned = Self.result(CoreHolder.shared.call("vpn.servers", "{}"))?["pinned"] as? String ?? ""
     // The connection the profile belongs to (several connections, issue
@@ -427,7 +443,10 @@ final class SystemVpn {
   /// node stops answering, access is checked at once: a pause looks like
   /// a dead link to the extension (it has no device key).
   private func took(_ r: [String: Any], _ st: [String: Any]) {
-    stats = ["uplink": st["uplink"] ?? 0, "downlink": st["downlink"] ?? 0]
+    stats = [
+      "uplink": st["uplink"] ?? 0, "downlink": st["downlink"] ?? 0,
+      "direct_uplink": st["direct_uplink"] ?? 0, "direct_downlink": st["direct_downlink"] ?? 0,
+    ]
     let newLink = r["link"] as? String
     if newLink == "down" && link != "down" {
       log.notice("link: down")
@@ -504,6 +523,54 @@ final class SystemVpn {
     log.notice("access lost: \(access, privacy: .public)")
     let reason = (state["status"] as? [String: Any])?["reason"] as? String ?? ""
     stop(notice: ["code": "access_lost", "state": access, "reason": reason]) { _ in }
+  }
+
+  // MARK: split tunnelling
+
+  /// A rewrite of the profile file for changed rules is under way, and
+  /// another change came meanwhile (main thread).
+  private var routingBusy = false
+  private var routingAgain = false
+
+  /// The rules of a connection changed. If it is the one the extension's
+  /// file belongs to, the file is written again and a running extension
+  /// takes it at once ("reload": vpn.update with the same servers and new
+  /// rules restarts its engine in the same utun; the same profile changes
+  /// nothing). Changes in a row make one rewrite, and one that comes while
+  /// it runs makes another.
+  private func onRouting(_ data: [String: Any]) {
+    guard let cfg = try? TunnelConfig.load() else { return }  // nothing handed over yet
+    let id = data["id"] as? String ?? ""
+    if !id.isEmpty, !cfg.accessID.isEmpty, id != cfg.accessID { return }
+    if routingBusy {
+      routingAgain = true
+      return
+    }
+    routingBusy = true
+    rewriteForRules()
+  }
+
+  private func rewriteForRules() {
+    routingAgain = false
+    // Let a burst of events (a save, then its downloads) settle first.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+      self.work.async {
+        // Only while the file says "active": a file without access stays
+        // as the access check left it.
+        let ok = (try? TunnelConfig.load())?.access == "active" && self.writeConfig()
+        DispatchQueue.main.async {
+          if ok, let session = self.manager?.connection as? NETunnelProviderSession, session.status == .connected {
+            self.log.notice("rules: reload")
+            try? session.sendProviderMessage(Data(TunnelMessage.reload.text.utf8)) { _ in }
+          }
+          if self.routingAgain {
+            self.rewriteForRules()
+          } else {
+            self.routingBusy = false
+          }
+        }
+      }
+    }
   }
 
   // MARK: helpers

@@ -2566,6 +2566,7 @@
   "routingPresetRuDirectIpText": "Direct. Everything hosted in Russia, by address: for apps that connect without a site’s name.",
   "routingPresetRuDirectIpNote": "About 13 thousand networks, a few MB of memory while the VPN is on; downloaded when you turn it on. Sites from the “blocked” lists below still go through the VPN.",
   "routingPresetHeavyNote": "Large: about 75 thousand sites and 12 thousand networks. While the VPN is on it takes about 40 MB of the phone’s memory, briefly more when the VPN starts. It is downloaded when you turn it on.",
+  "routingPresetHeavyNoteMac": "Large: about 75 thousand sites and 12 thousand networks. While the VPN is on, the VPN module takes about 70 MB more of the Mac’s memory, briefly more when the VPN starts. It is downloaded when you turn it on.",
   "routingPresetsNotice": "Sources and licences",
   "routingListSnapshot": "Built-in copy of {date}",
   "@routingListSnapshot": {

@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SystemConfiguration
 
 /// What the app and its packet tunnel extension share (docs/M2.md, 7.2):
 /// the App Group, and the file in its container through which the app
@@ -237,5 +238,221 @@ func uncoveredHosts(_ hosts: [String], excluded: Set<String>) -> [String] {
   return hosts.filter { h in
     let k = h.lowercased()
     return !excluded.contains(k) && seen.insert(k).inserted
+  }
+}
+
+/// The resolvers of the network this Mac is on, for names that go direct
+/// with split tunnelling (core vpn.start and vpn.update "direct_dns",
+/// docs/M5.md 8.2 and 17.9). The extension reads them, not the app: the
+/// tunnel outlives the app's window, and a new network must reach the
+/// engine without it.
+///
+/// Read from the dynamic store of SystemConfiguration (as scutil shows
+/// it), which the App Sandbox lets every app read (configd is among its
+/// allowed services): the services of the network interfaces, the primary
+/// one first. Never the tunnel's own resolver: services on tunnel
+/// interfaces (this VPN's utun and any other VPN's) are skipped, so the
+/// same reading is right before the tunnel's settings apply and after,
+/// when the system may call the VPN the primary service. A service's own
+/// setting (System Settings → Network → DNS, the "Setup:" entity) wins
+/// over what DHCP or router advertisements gave ("State:"), as the system
+/// itself does. Addresses the engine cannot use are dropped: link-local
+/// IPv6 (they need a scope the engine's format has none for), the TUN's
+/// own, unspecified and multicast. IPv4 first: the engine asks the first
+/// address for every list (docs/M5.md, 17.1).
+///
+/// The system resolver of the extension (getaddrinfo) is not used for this:
+/// whether a packet tunnel provider's own lookups bypass the tunnel's DNS
+/// settings is not documented, and if they did not, names that go direct
+/// would loop back into the engine (docs/M5.md, 10.2).
+enum LocalDNS {
+  /// direct_dns when no resolver is known: names that go direct are
+  /// resolved through the tunnel (the connections still follow the rules).
+  static let tunnel = "tunnel"
+
+  /// What a service of the dynamic store says.
+  struct Service: Equatable {
+    /// InterfaceName of its IPv4 or IPv6 state ("en0"); "" when it has no
+    /// address now.
+    var interface = ""
+    /// It has a router (a default route through it is possible).
+    var router = false
+    /// The resolvers it got (State:/Network/Service/<id>/DNS).
+    var dns: [String] = []
+    /// The resolvers set by hand for it (Setup:/Network/Service/<id>/DNS).
+    var manualDNS: [String] = []
+  }
+
+  enum Reading: Equatable {
+    /// The physical network's resolvers, in the order to ask them.
+    case addresses([String])
+    /// A network is there, but none of its resolvers can be used.
+    case noDNS
+    /// No physical network is up.
+    case noNetwork
+    /// The dynamic store cannot be read.
+    case unreadable
+  }
+
+  /// direct_dns for the engine: the addresses, or ["tunnel"].
+  static func forEngine(_ r: Reading) -> [String] {
+    if case .addresses(let a) = r { return a }
+    return [tunnel]
+  }
+
+  /// Interfaces of tunnels (this VPN's and other VPNs'), never the
+  /// physical network.
+  static func isTunnelInterface(_ name: String) -> Bool {
+    ["utun", "ipsec", "ppp", "gif", "stf", "tun", "tap", "l2tp", "wg"].contains { name.hasPrefix($0) }
+  }
+
+  /// An address the engine can send DNS queries to past the tunnel.
+  static func usable(_ address: String) -> Bool {
+    let a = address.trimmingCharacters(in: .whitespaces)
+    if a.isEmpty || a.contains("%") { return false }
+    var v4 = in_addr()
+    if inet_pton(AF_INET, a, &v4) == 1 {
+      let b = withUnsafeBytes(of: v4) { Array($0) }
+      if b == [0, 0, 0, 0] || b == [255, 255, 255, 255] || b[0] >= 224 { return false }  // unspecified, broadcast, multicast
+      if b[0] == 172 && b[1] == 19 && b[2] == 0 && b[3] < 4 { return false }  // the TUN's /30 (172.19.0.0/30)
+      return true
+    }
+    var v6 = in6_addr()
+    guard inet_pton(AF_INET6, a, &v6) == 1 else { return false }
+    let b = withUnsafeBytes(of: v6) { Array($0) }
+    if b.allSatisfy({ $0 == 0 }) || b[0] == 0xff { return false }  // unspecified, multicast
+    if b[0] == 0xfe && b[1] & 0xc0 == 0x80 { return false }  // link-local: needs a scope
+    if b[0...7] == [0xfd, 0x6b, 0x76, 0x6e, 0, 0, 0, 0] { return false }  // the TUN's fd6b:766e::/64
+    return true
+  }
+
+  /// The resolvers of the physical network: the first service, in the
+  /// order primary, then the service order of the network settings, then
+  /// the rest, that is on a non-tunnel interface, can route (or is
+  /// primary) and has usable resolvers.
+  static func choose(primary: [String], order: [String], services: [String: Service]) -> Reading {
+    var ids: [String] = []
+    for id in primary + order + services.keys.sorted() where !ids.contains(id) { ids.append(id) }
+    var network = false
+    for id in ids {
+      guard let s = services[id], !s.interface.isEmpty, !isTunnelInterface(s.interface),
+        s.router || primary.contains(id)
+      else { continue }
+      network = true
+      var seen = Set<String>()
+      let given = (s.manualDNS.isEmpty ? s.dns : s.manualDNS).map { $0.trimmingCharacters(in: .whitespaces) }
+      let ok = given.filter { usable($0) && seen.insert($0).inserted }
+      let sorted = ok.filter { !$0.contains(":") } + ok.filter { $0.contains(":") }
+      if !sorted.isEmpty { return .addresses(Array(sorted.prefix(8))) }
+    }
+    return network ? .noDNS : .noNetwork
+  }
+
+  /// The keys read and watched.
+  static let keys = ["State:/Network/Global/IPv4", "State:/Network/Global/IPv6", "Setup:/Network/Global/IPv4"]
+  static let patterns = ["State:/Network/Service/[^/]+/(IPv4|IPv6|DNS)", "Setup:/Network/Service/[^/]+/DNS"]
+
+  /// Reads the dynamic store now.
+  static func read(_ store: SCDynamicStore? = nil) -> Reading {
+    guard let s = store ?? SCDynamicStoreCreate(nil, "kvn" as CFString, nil, nil),
+      let all = SCDynamicStoreCopyMultiple(s, keys as CFArray, patterns as CFArray) as? [String: Any]
+    else { return .unreadable }
+    return parse(all)
+  }
+
+  /// The dynamic store's values (key → dictionary) as a reading.
+  static func parse(_ all: [String: Any]) -> Reading {
+    var services: [String: Service] = [:]
+    var primary: [String] = []
+    var order: [String] = []
+    for (key, value) in all {
+      guard let d = value as? [String: Any] else { continue }
+      switch key {
+      case "State:/Network/Global/IPv4", "State:/Network/Global/IPv6":
+        if let p = d["PrimaryService"] as? String, !primary.contains(p) {
+          if key.hasSuffix("IPv4") { primary.insert(p, at: 0) } else { primary.append(p) }
+        }
+        continue
+      case "Setup:/Network/Global/IPv4":
+        order = d["ServiceOrder"] as? [String] ?? []
+        continue
+      default:
+        break
+      }
+      let parts = key.split(separator: "/").map(String.init)
+      guard parts.count == 5, parts[1] == "Network", parts[2] == "Service" else { continue }
+      let id = parts[3]
+      var s = services[id] ?? Service()
+      switch (parts[0], parts[4]) {
+      case ("State:", "IPv4"), ("State:", "IPv6"):
+        if let i = d["InterfaceName"] as? String, s.interface.isEmpty || parts[4] == "IPv4" { s.interface = i }
+        if d["Router"] != nil { s.router = true }
+      case ("State:", "DNS"):
+        s.dns = d["ServerAddresses"] as? [String] ?? []
+      case ("Setup:", "DNS"):
+        s.manualDNS = d["ServerAddresses"] as? [String] ?? []
+      default:
+        continue
+      }
+      services[id] = s
+    }
+    return choose(primary: primary, order: order, services: services)
+  }
+}
+
+/// Tells when the network's services or resolvers change (a new Wi-Fi, a
+/// cable, wake, DNS changed in System Settings), through the dynamic
+/// store's notifications on a queue. Several changes in a row come as one
+/// call, `settle` after the last.
+final class LocalDNSWatch {
+  private var store: SCDynamicStore?
+  private let queue: DispatchQueue
+  private let onChange: () -> Void
+  private let settle: TimeInterval
+  private var pending: DispatchWorkItem?
+
+  /// nil when the dynamic store cannot be watched.
+  init?(queue: DispatchQueue, settle: TimeInterval = 1, onChange: @escaping () -> Void) {
+    self.queue = queue
+    self.onChange = onChange
+    self.settle = settle
+    var ctx = SCDynamicStoreContext(
+      version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
+    guard
+      let s = SCDynamicStoreCreate(
+        nil, "kvn-tunnel" as CFString,
+        { _, _, info in
+          guard let info else { return }
+          Unmanaged<LocalDNSWatch>.fromOpaque(info).takeUnretainedValue().changed()
+        }, &ctx),
+      SCDynamicStoreSetNotificationKeys(s, LocalDNS.keys as CFArray, LocalDNS.patterns as CFArray),
+      SCDynamicStoreSetDispatchQueue(s, queue)
+    else { return nil }
+    store = s
+  }
+
+  /// Reads with the watched store (no new connection to configd).
+  func read() -> LocalDNS.Reading { LocalDNS.read(store) }
+
+  /// Stops the notifications; call before letting go of the watch.
+  func cancel() {
+    pending?.cancel()
+    pending = nil
+    if let s = store { SCDynamicStoreSetDispatchQueue(s, nil) }
+    store = nil
+  }
+
+  deinit { cancel() }
+
+  private func changed() {
+    // On the queue (SCDynamicStoreSetDispatchQueue).
+    pending?.cancel()
+    let w = DispatchWorkItem { [weak self] in
+      guard let self, self.store != nil else { return }
+      self.pending = nil
+      self.onChange()
+    }
+    pending = w
+    queue.asyncAfter(deadline: .now() + settle, execute: w)
   }
 }

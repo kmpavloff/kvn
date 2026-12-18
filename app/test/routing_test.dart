@@ -3,8 +3,8 @@
 // goes through the VPN" (mode, my sites with the core's checks and limits,
 // import with a preview, lists, export, check a site), the controller
 // following routing.changed, a damaged settings file, the entry from the
-// networks list, the diagnostics summary without sites, and macOS (not
-// offered in this step); presets, lists by link, updating the lists and
+// networks list, the diagnostics summary without sites, and macOS (step
+// M5.5: no apps, status from the extension); presets, lists by link, updating the lists and
 // the hints of a mode with nothing to do (step M5.3).
 import 'package:flutter_test/flutter_test.dart';
 import 'package:kvn_app/app.dart';
@@ -124,12 +124,70 @@ void main() {
     expect(find.textContaining('direct 2 MB'), findsNothing);
   });
 
-  testWidgets('no row with an older core, and none on macOS in this step', (tester) async {
+  testWidgets('macOS (step M5.5): the row and the screen without apps, status and traffic from the extension', (
+    tester,
+  ) async {
+    // A wide desktop window.
+    tester.view.physicalSize = const Size(1440, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final w = _World(
+      routing: FakeRouting(
+        mode: 'except',
+        rules: [
+          {'entry': 'bank.example.ru', 'action': 'direct'},
+        ],
+      ),
+    );
+    final platform = FakePlatform(platformName: 'macos', systemVpn: true)
+      ..vpnStateResponse = '{"result":{"state":"stopped","mode":"tun"}}';
+    final (_, app, _) = await _start(tester, w, platform: platform);
+    expect(app.routingAvailable, isTrue);
+    expect(app.appsOffered, isFalse);
+    expect(app.splitRouting, isTrue);
+    expect(find.text('What goes through the VPN: Everything except selected'), findsOneWidget);
+    // The core keeps the lists up to date while the UI is visible, though
+    // the engine runs in the extension (its link is not the core's).
+    expect(w.t.requestsOf('vpn.monitor').last, {'foreground': true});
+    expect(w.t.requestsOf('vpn.check'), isEmpty);
+
+    // The system VPN; the state and counters come from the extension.
+    await _tap(tester, 'connection.toggle');
+    expect(platform.vpnConnects, 1);
+    platform.status({
+      'state': 'running',
+      'mode': 'tun',
+      'stats': {'uplink': 3000000, 'downlink': 5000000, 'direct_uplink': 1000000, 'direct_downlink': 1000000},
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('VPN is on · some traffic goes direct'), findsOneWidget);
+    expect(find.textContaining('direct 2 MB'), findsOneWidget);
+
+    await _openScreen(tester);
+    // No apps on macOS (per-app VPN needs device management there).
+    expect(find.byKey(const Key('routing.apps')), findsNothing);
+    expect(find.text('bank.example.ru'), findsOneWidget);
+    // The content keeps a readable width in a wide window.
+    expect(tester.getSize(find.byKey(const Key('routing.mode.all'))).width, lessThanOrEqualTo(720));
+    // The full list's note speaks of the Mac, not of a phone.
+    expect(find.textContaining('about 70 MB more of the Mac’s memory'), findsOneWidget);
+    expect(find.textContaining('phone’s memory'), findsNothing);
+
+    // Import asks the platform for files up to the core's limit (macOS
+    // read 64 KB at most before).
+    platform.nextFile = const PickedFile('text', 'blocked.example.com\n');
+    await _tap(tester, 'routing.menu');
+    await tester.tap(find.byKey(const Key('routing.import')));
+    await tester.pumpAndSettle();
+    expect(platform.pickLimits.last, 8388608);
+  });
+
+  testWidgets('no row with an older core', (tester) async {
     final w = _World();
+    w.routing.getError = 'unknown_method';
     final (_, app, _) = await _start(tester, w, platform: FakePlatform(platformName: 'macos'));
     expect(app.routingAvailable, isFalse);
     expect(find.byKey(const Key('connection.routing')), findsNothing);
-    expect(w.t.requestsOf('routing.get'), isEmpty);
   });
 
   testWidgets('an older core without routing.get: no row', (tester) async {

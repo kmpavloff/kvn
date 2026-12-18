@@ -9,6 +9,9 @@ import UniformTypeIdentifiers
 /// language for the menu (AppLanguage).
 final class PlatformBridge: NSObject {
   static let maxText = 64 * 1024
+  /// The most a caller may ask for (imported route lists, docs/M5.md 6.3),
+  /// as on Android.
+  static let maxTextCap = 8 * 1024 * 1024
 
   private let channel: FlutterMethodChannel
   private weak var window: NSWindow?
@@ -30,7 +33,9 @@ final class PlatformBridge: NSObject {
       result(pendingLink)
       pendingLink = nil
     case "pickFile":
-      pickFile(result)
+      // Larger texts on request (imported route lists), up to a cap.
+      let asked = args["maxBytes"] as? Int ?? 0
+      pickFile(maxBytes: asked > 0 ? min(asked, Self.maxTextCap) : Self.maxText, result)
     case "shareText":
       shareText(args["text"] as? String ?? "")
       result(true)
@@ -76,7 +81,7 @@ final class PlatformBridge: NSObject {
   }
 
   // An image is decoded as a QR code; anything else is read as text.
-  private func pickFile(_ result: @escaping FlutterResult) {
+  private func pickFile(maxBytes: Int, _ result: @escaping FlutterResult) {
     let panel = NSOpenPanel()
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
@@ -87,22 +92,22 @@ final class PlatformBridge: NSObject {
         return
       }
       DispatchQueue.global(qos: .userInitiated).async {
-        let out = Self.read(url)
+        let out = Self.read(url, maxBytes: maxBytes)
         DispatchQueue.main.async { result(out) }
       }
     }
     if let window { panel.beginSheetModal(for: window, completionHandler: done) } else { panel.begin(completionHandler: done) }
   }
 
-  private static func read(_ url: URL) -> [String: Any?] {
+  private static func read(_ url: URL, maxBytes: Int) -> [String: Any?] {
     let type = (try? url.resourceValues(forKeys: [.contentTypeKey]))?.contentType
     if let type, type.conforms(to: .image) {
       return ["kind": "image", "text": decodeQR(url)]
     }
     guard let handle = try? FileHandle(forReadingFrom: url) else { return ["kind": "error", "text": nil] }
     defer { try? handle.close() }
-    let data = (try? handle.read(upToCount: maxText + 1)) ?? Data()
-    if data.count > maxText { return ["kind": "too_large", "text": nil] }
+    let data = (try? handle.read(upToCount: maxBytes + 1)) ?? Data()
+    if data.count > maxBytes { return ["kind": "too_large", "text": nil] }
     return ["kind": "text", "text": String(decoding: data, as: UTF8.self)]
   }
 

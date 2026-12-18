@@ -83,11 +83,11 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   /// screen offers to start over.
   bool routingDamaged = false;
 
-  /// The app offers split tunnelling here: where the engine runs in the
-  /// app's core (Android). On macOS the engine runs in the packet tunnel
-  /// extension, which has no resolver of the local network yet (docs/M5.md,
-  /// 10.2, step M5.5): the screen is not shown there.
-  bool get routingOffered => info != null && info!.platform != 'macos';
+  /// The app offers split tunnelling by address: on every platform. On
+  /// macOS the engine runs in the packet tunnel extension, which gets the
+  /// rules with the profile file and the local network's resolvers itself
+  /// (docs/M5.md, 17.9); per app it is Android only ([appsOffered]).
+  bool get routingOffered => info != null;
 
   /// The "What goes through the VPN" row and screen are there for the
   /// connection in use.
@@ -497,10 +497,12 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _setForeground(bool fg) {
-    if (phase != BootPhase.ready || !_coreRunsVpn || _foreground == fg) return;
+    if (phase != BootPhase.ready || _foreground == fg) return;
     _foreground = fg;
+    // Also where the engine runs outside the core (macOS): the core
+    // updates the lists by URL and the presets while the UI is visible.
     unawaited(core.call('vpn.monitor', {'foreground': fg}).then((_) {}, onError: (_) {}));
-    if (fg && vpn.state == 'running') unawaited(checkLink());
+    if (_coreRunsVpn && fg && vpn.state == 'running') unawaited(checkLink());
   }
 
   /// Asks the core to confirm the link now (`vpn.check`).

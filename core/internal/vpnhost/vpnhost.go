@@ -68,7 +68,8 @@ type StartRequest struct {
 	TunDNS string `json:"tun_dns,omitempty"`
 	// DirectDNS: the local network's resolvers for names that go direct
 	// with split routing (macOS; IP literals, optional ports); absent: the
-	// system resolver.
+	// system resolver; ["tunnel"]: none is known, every name is resolved
+	// through the tunnel (engine.DirectDNSTunnel).
 	DirectDNS []string `json:"direct_dns,omitempty"`
 	// LogLevel: none (default), error, warning, info, debug. Addresses are
 	// redacted in engine logs.
@@ -488,7 +489,7 @@ type serversRequest struct {
 type updateRequest struct {
 	Profile json.RawMessage `json:"profile"`
 	// DirectDNS: new local resolvers (macOS, after a network change);
-	// absent: unchanged, [] : the system resolver.
+	// absent: unchanged, [] : the system resolver, ["tunnel"]: none known.
 	DirectDNS *[]string `json:"direct_dns,omitempty"`
 	// TunFd: a new TUN descriptor (Android, after it established a new
 	// interface with other per-app lists); the engine moves to it.
@@ -498,6 +499,9 @@ type updateRequest struct {
 // directDNS checks vpn.start's and vpn.update's direct_dns and returns
 // it in engine.Options form.
 func directDNS(list []string) (string, error) {
+	if len(list) == 1 && strings.TrimSpace(list[0]) == engine.DirectDNSTunnel {
+		return engine.DirectDNSTunnel, nil
+	}
 	aps, err := profile.ParseDirectDNS(list)
 	if err != nil {
 		return "", callapi.Errorf(callapi.CodeBadRequest, "%v", err)

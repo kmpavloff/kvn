@@ -582,10 +582,8 @@ type accessReq struct {
 }
 
 // vpnConfigReq: WithoutRouting gives the profile without split
-// tunnelling (everything through the VPN): the Apple extension asks so
-// until it has a resolver of the local network (docs/M5.md, 10.2, step
-// M5.5), since the screen that would let the person override the
-// network's rules is not shown there either.
+// tunnelling (everything through the VPN). The macOS app asked so until
+// step M5.5 (docs/M5.md, 17.8); since then it takes the rules (17.9).
 type vpnConfigReq struct {
 	WithoutRouting bool `json:"without_routing,omitempty"`
 }

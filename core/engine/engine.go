@@ -114,7 +114,10 @@ type Options struct {
 	// HealthURL is fetched by health checks (default DefaultHealthURL).
 	HealthURL string
 	// MemoryLimitMB > 0 sets a soft Go heap limit (runtime/debug), for the
-	// iOS Network Extension memory cap.
+	// Apple Network Extension memory cap: the limit for the engine without
+	// routing rules. At each start the engine adds an allowance for the
+	// rules of the profile it runs (RulesAllowanceMB), so that large lists
+	// do not keep the garbage collector running.
 	MemoryLimitMB int32
 	// TunDNS is the DNS server address the platform gave the TUN
 	// (ModeTUN, optional): TCP 853 to it is refused so that systems trying
@@ -124,8 +127,24 @@ type Options struct {
 	// DirectDNS are the local network's resolvers for names that go direct
 	// with split routing, comma-separated IP literals with optional ports
 	// (profile.ParseDirectDNS); empty: the system resolver of the engine's
-	// process.
+	// process; DirectDNSTunnel: none is known, every name is resolved
+	// through the tunnel (the macOS extension's fallback).
 	DirectDNS string
+}
+
+// DirectDNSTunnel as Options.DirectDNS: no resolver of the local network
+// is known, so names that go direct are resolved through the tunnel too
+// (docs/M5.md, 17.9). The connections still follow the rules.
+const DirectDNSTunnel = "tunnel"
+
+// RulesAllowanceMB is what MemoryLimitMB grows by for routing rules of
+// these sizes: about twice what they cost in the running engine (a domain
+// ~0.5 KB with DNS by rules, a network ~0.2 KB; docs/M5.md, 9 and 17.7),
+// so that the soft limit stays above the live heap with room for the
+// garbage collector. Nothing for no rules.
+func RulesAllowanceMB(c profile.Counts) int32 {
+	kb := int64(c.Domains) + int64(c.CIDRs)/2 // keywords and regexps are among the domains
+	return int32((kb + 1023) / 1024)
 }
 
 // NewOptions returns default options for proxy mode.
@@ -245,7 +264,7 @@ func (e *Engine) start(profileJSON string, o Options) (*core.Instance, stats.Man
 		return nil, nil, "", fmt.Errorf("engine: xray config: %w", err)
 	}
 	if o.MemoryLimitMB > 0 {
-		debug.SetMemoryLimit(int64(o.MemoryLimitMB) << 20)
+		debug.SetMemoryLimit(int64(o.MemoryLimitMB+RulesAllowanceMB(p.Routing.Counts())) << 20)
 	}
 	setLogSink(o.LogDestinations)
 
@@ -292,7 +311,9 @@ func xrayOptions(o Options) (xrayconf.Options, error) {
 		return xrayconf.Options{}, fmt.Errorf("engine: bad log level %d", o.LogLevel)
 	}
 	xo := xrayconf.Options{LogLevel: lvl, MTU: int(o.MTU), TunDNS: o.TunDNS}
-	if strings.TrimSpace(o.DirectDNS) != "" {
+	if strings.TrimSpace(o.DirectDNS) == DirectDNSTunnel {
+		xo.DirectDNSTunnel = true
+	} else if strings.TrimSpace(o.DirectDNS) != "" {
 		dd, err := profile.ParseDirectDNS(strings.Split(o.DirectDNS, ","))
 		if err != nil {
 			return xo, fmt.Errorf("engine: %w", err)

@@ -20,10 +20,12 @@ import 'theme.dart';
 // imported lists, export, "update the lists" and "check a site". The core
 // keeps the settings on this device only, checks entries and limits,
 // downloads lists through the tunnel only, and restarts its engine in the
-// same TUN when they change. On Android the screen leads to the per-app
-// choice (apps.dart). The network's rules (M5.4) come with the profile:
-// the mode "as the network sets" (shown only when the network has rules)
-// and a read-only section with the network's lists; the admin edits them
+// same TUN when they change (on macOS the app hands the new rules to the
+// VPN extension, which restarts its engine in the same utun). On Android
+// the screen leads to the per-app choice (apps.dart); macOS has none
+// (per-app VPN there needs device management, docs/M5.md 10.2). The
+// network's rules (M5.4) come with the profile: the mode "as the network
+// sets" (shown only when the network has rules) and a read-only section with the network's lists; the admin edits them
 // on their own screen (network_rules.dart).
 // Nothing here logs or reports the user's sites or links.
 
@@ -49,10 +51,11 @@ String presetText(AppLocalizations l, String id) => switch (id) {
   _ => '',
 };
 
-/// What a preset costs, always in view (null: nothing to say).
-String? presetNote(AppLocalizations l, RoutingPreset p) => switch (p.id) {
+/// What a preset costs, always in view (null: nothing to say); [mac]:
+/// the memory of the Mac's VPN module rather than of a phone.
+String? presetNote(AppLocalizations l, RoutingPreset p, {bool mac = false}) => switch (p.id) {
   'ru-direct-ip' => l.routingPresetRuDirectIpNote,
-  _ when p.heavy => l.routingPresetHeavyNote,
+  _ when p.heavy => mac ? l.routingPresetHeavyNoteMac : l.routingPresetHeavyNote,
   _ => null,
 };
 
@@ -862,7 +865,7 @@ class _RoutingScreenState extends State<RoutingScreen> with Loading<RoutingScree
       lines.add((l.routingListSnapshot(formatDate(l, preset.snapshotAt!)), null));
     }
     final text = presetText(l, preset.id);
-    final note = presetNote(l, preset);
+    final note = presetNote(l, preset, mac: AppScope.read(context).info?.platform == 'macos');
     return ListTile(
       key: Key('routing.preset.${preset.id}'),
       isThreeLine: true,

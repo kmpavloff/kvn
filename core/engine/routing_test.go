@@ -353,6 +353,15 @@ func TestSplitRoutingThroughXray(t *testing.T) {
 	way("www.example.ru", "direct")
 	way("other.example.com", "node")
 	way("exception.example.ru", "node")
+	// Names of the local network (router.lan) are asked of the local
+	// resolver first, as xray's own "localhost" server does on Android.
+	before0 := snap()
+	if addrs, err := resolve("router.lan"); err != nil || len(addrs) == 0 || addrs[0] != directAddr {
+		t.Fatalf("router.lan: %v %v", addrs, err)
+	}
+	if after := snap(); after.localDNS == before0.localDNS || after.tunnelDNS != before0.tunnelDNS {
+		t.Fatalf("router.lan: local +%d, tunnel +%d", after.localDNS-before0.localDNS, after.tunnelDNS-before0.tunnelDNS)
+	}
 	// The exception's name never reaches the local resolver, not even when
 	// the tunnel resolver fails.
 	before := snap()
@@ -401,6 +410,26 @@ func TestSplitRoutingThroughXray(t *testing.T) {
 	}
 	if got := raw(directAddr); got != "direct" {
 		t.Fatalf("%s by address went %s", directAddr, got)
+	}
+
+	// No local resolver known (the macOS extension could not read one):
+	// a name that goes direct is resolved by the tunnel resolver, the
+	// local one is never asked; connections by address still go direct.
+	e.Stop()
+	noLocal := *opts
+	noLocal.DirectDNS = DirectDNSTunnel
+	if err := e.Start(newProfile(only), &noLocal); err != nil {
+		t.Fatal(err)
+	}
+	before = snap()
+	if addrs, err := resolve("site.example.net"); err != nil || len(addrs) == 0 || addrs[0] != xraytest.FakeIP.String() {
+		t.Fatalf("site.example.net without a local resolver: %v %v", addrs, err)
+	}
+	if after := snap(); after.localDNS != before.localDNS || after.tunnelDNS == before.tunnelDNS {
+		t.Fatalf("without a local resolver: local +%d, tunnel +%d", after.localDNS-before.localDNS, after.tunnelDNS-before.tunnelDNS)
+	}
+	if got := raw(directAddr); got != "direct" {
+		t.Fatalf("%s by address went %s without a local resolver", directAddr, got)
 	}
 }
 

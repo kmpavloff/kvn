@@ -86,6 +86,11 @@ type Options struct {
 	// resolver in the engine's process, which on Android is outside the
 	// VPN). Only used with split routing.
 	DirectDNS []netip.AddrPort
+	// DirectDNSTunnel: no resolver of the local network is known (the
+	// macOS extension could not read one, docs/M5.md 17.9): every name is
+	// resolved through the tunnel, as without split routing, but the
+	// connections still follow the rules. DirectDNS is ignored.
+	DirectDNSTunnel bool
 }
 
 // LANCIDRs are the networks sent direct when the profile bypasses LAN.
@@ -130,7 +135,17 @@ func Build(p *profile.Profile, o Options) ([]byte, error) {
 	}
 	var dns obj
 	if p.Routing.Split() {
-		dns = obj{"servers": splitDNSServers(p.Routing, dnsServers, o.DirectDNS), "queryStrategy": "UseIP", "tag": TagDNS}
+		var servers []any
+		if o.DirectDNSTunnel {
+			// No local resolver: the tunnel's, tagged as such (no domains
+			// in the DNS client, so no memory for them either).
+			for _, t := range dnsServers {
+				servers = append(servers, obj{"address": t, "tag": TagDNSProxy})
+			}
+		} else {
+			servers = splitDNSServers(p.Routing, dnsServers, o.DirectDNS)
+		}
+		dns = obj{"servers": servers, "queryStrategy": "UseIP", "tag": TagDNS}
 	} else {
 		dns = obj{"servers": dnsServers, "queryStrategy": "UseIP", "tag": TagDNS}
 	}
@@ -373,12 +388,16 @@ func splitDNSServers(r profile.Routing, tunnel []string, direct []netip.AddrPort
 	var out []any
 	for _, g := range groups {
 		var s obj
+		var domains []string
 		if g.local {
 			s = localServer()
+			if len(direct) > 0 {
+				domains = append(domains, localZones...)
+			}
 		} else {
 			s = obj{"address": tunnel[0], "tag": TagDNSProxy}
 		}
-		s["domains"] = normaliseDomains(g.domains)
+		s["domains"] = append(domains, normaliseDomains(g.domains)...)
 		s["skipFallback"] = true
 		s["finalQuery"] = true
 		out = append(out, s)
@@ -387,8 +406,12 @@ func splitDNSServers(r profile.Routing, tunnel []string, direct []netip.AddrPort
 		if len(direct) == 0 {
 			out = append(out, localServer())
 		}
-		for _, d := range direct {
-			out = append(out, obj{"address": d.Addr().String(), "port": d.Port(), "tag": TagDNSDirect})
+		for i, d := range direct {
+			s := obj{"address": d.Addr().String(), "port": d.Port(), "tag": TagDNSDirect}
+			if i == 0 {
+				s["domains"] = localZones
+			}
+			out = append(out, s)
 		}
 	} else {
 		for _, t := range tunnel {
@@ -397,6 +420,14 @@ func splitDNSServers(r profile.Routing, tunnel []string, direct []netip.AddrPort
 	}
 	return out
 }
+
+// localZones are the names xray's own "localhost" server is asked for
+// first (app/dns, localTLDsAndDotlessDomainsRules): names without a dot
+// and the zones of local networks. A local server at addresses from the
+// platform (direct_dns, macOS) gets them too, so that names such as
+// router.lan resolve there as they do on Android (docs/M5.md, 17.2).
+var localZones = []string{"regexp:^[^.]+$", "domain:local", "domain:localdomain", "domain:localhost", "domain:lan",
+	"domain:home.arpa", "domain:example", "domain:invalid", "domain:test"}
 
 func normaliseDomains(in []string) []string {
 	out := make([]string, 0, len(in))

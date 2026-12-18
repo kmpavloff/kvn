@@ -29,6 +29,19 @@ import os
 /// - The engine's own sockets (to the node) bypass the tunnel: the system
 ///   does not route a packet tunnel provider's traffic into its tunnel.
 ///
+/// Split tunnelling (docs/M5.md, 10.2 and 17.9): the profile carries the
+/// compiled rules (device and network) and the engine splits inside xray:
+/// its direct outbound and the queries to the local network's resolvers
+/// are sockets of this process, like the connection to the node, so they
+/// leave through the physical network the same way (no binding, no socket
+/// options). The local resolvers (direct_dns) are read from the dynamic
+/// store (LocalDNS) before the tunnel's settings apply, and again whenever
+/// the network's services change (LocalDNSWatch: Wi-Fi, cable, wake, DNS
+/// set by hand) or the Mac wakes; a new reading goes to the engine as
+/// vpn.update. None readable: names are resolved through the tunnel.
+/// Changed rules come as "reload" with the profile file (vpn.update: the
+/// engine restarts in the same utun, the system sees no change).
+///
 /// Servers (docs/M3.md, 6.7): the engine runs one server of the profile;
 /// kvntunnel's host checks the link through it and, in automatic mode,
 /// moves to another server that answers, on the same utun descriptor
@@ -48,9 +61,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
   /// Hosts whose addresses the current network settings exclude from the
   /// tunnel (lowercased). Queue only.
   private var excluded = Set<String>()
+  /// The local resolvers the engine has (direct_dns), and the watch that
+  /// follows the network. Queue only.
+  private var directDNS: [String] = []
+  private var dnsWatch: LocalDNSWatch?
 
-  /// Soft limit of the Go heap (engine MemoryLimitMB): iOS gives a packet
-  /// tunnel about 50 MB in all; macOS is laxer, but the code is shared.
+  /// Soft limit of the Go heap (engine MemoryLimitMB) without routing
+  /// rules: iOS gives a packet tunnel about 50 MB in all; macOS is laxer,
+  /// but the code is shared. The engine adds an allowance for the rules of
+  /// the profile at each start (docs/M5.md, 17.9).
   private static let memoryLimitMB = 30
 
   override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
@@ -71,6 +90,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
     let hosts = cfg.serverHosts
     guard !hosts.isEmpty else { return fail("no_profile", "the profile has no servers", done) }
+    // The physical network's resolvers, before this tunnel becomes a
+    // service of the system (the reading skips tunnels anyway).
+    let reading = LocalDNS.read()
+    directDNS = LocalDNS.forEngine(reading)
+    logDNS("start", reading)
     let settings = networkSettings(hosts)
     setTunnelNetworkSettings(settings) { error in
       self.queue.async {
@@ -139,6 +163,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     var req: [String: Any] = [
       "mode": "tun", "tun_fd": fd, "mtu": TunnelShared.mtu, "profile": cfg.profile,
       "memory_limit_mb": Self.memoryLimitMB, "stats_interval_sec": -1,
+      // DNS over TLS to the TUN's resolver is refused at once (macOS does
+      // not try it; harmless, and the same as Android), and the names
+      // that go direct are resolved by the local network's resolvers.
+      "tun_dns": TunnelShared.tunDNS, "direct_dns": directDNS,
     ]
     // The app's choice: a pinned server (if the profile still has it) or
     // automatic, starting with the last working server.
@@ -155,12 +183,48 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
     tunnel = t
     log.notice("running")
+    dnsWatch = LocalDNSWatch(queue: queue) { [weak self] in self?.recheckDNS("network") }
+    if dnsWatch == nil { log.error("local dns: cannot watch the network") }
     done(nil)
+  }
+
+  /// Reads the local network's resolvers again and gives the engine new
+  /// ones (vpn.update; it restarts in the same utun when the profile has
+  /// split rules). No network at the moment: the engine keeps what it
+  /// has until one comes. Queue only.
+  private func recheckDNS(_ why: String) {
+    guard let t = tunnel else { return }
+    let reading = dnsWatch?.read() ?? LocalDNS.read()
+    if reading == .noNetwork { return }
+    let dd = LocalDNS.forEngine(reading)
+    if dd == directDNS { return }
+    logDNS(why, reading)
+    if let err = Self.errorOf(t.call("vpn.update", requestJSON: Self.json(["direct_dns": dd]))) {
+      log.error("local dns: vpn.update \(err.code, privacy: .public)")
+      return
+    }
+    directDNS = dd
+  }
+
+  /// Counts only: the resolvers' addresses are the local network's.
+  private func logDNS(_ why: String, _ r: LocalDNS.Reading) {
+    switch r {
+    case .addresses(let a): log.notice("local dns (\(why, privacy: .public)): \(a.count, privacy: .public) addresses")
+    case .noDNS: log.notice("local dns (\(why, privacy: .public)): none usable, names through the tunnel")
+    case .noNetwork: log.notice("local dns (\(why, privacy: .public)): no network, names through the tunnel")
+    case .unreadable: log.error("local dns (\(why, privacy: .public)): unreadable, names through the tunnel")
+    }
+  }
+
+  override func wake() {
+    queue.async { self.recheckDNS("wake") }
   }
 
   override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
     log.notice("stop: reason \(reason.rawValue, privacy: .public)")
     queue.async {
+      self.dnsWatch?.cancel()
+      self.dnsWatch = nil
       if let t = self.tunnel {
         _ = t.call("vpn.stop", requestJSON: "{}")
         t.close()
@@ -193,11 +257,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
   }
 
-  /// Takes the profile the app wrote (it changed: nodes came or went).
+  /// Takes the profile the app wrote (it changed: nodes came or went, or
+  /// the split tunnelling rules: then the engine restarts in the same utun
+  /// and nothing else happens).
   /// A node new to the profile first gets its address excluded from the
   /// tunnel (new network settings), then the engine gets the profile and
   /// may move to it. Queue only.
   private func reload(_ t: KvntunnelTunnel, _ reply: @escaping (String) -> Void) {
+    log.notice("reload")
     guard let cfg = try? TunnelConfig.load(), cfg.access == "active" else {
       // No access: the app stops the tunnel.
       return reply(t.call("vpn.state", requestJSON: "{}"))

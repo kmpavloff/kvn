@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -456,6 +457,48 @@ func TestDialContextIgnoresRouting(t *testing.T) {
 		e.Stop()
 		if n != 200 || srv.Requests() != before+2 {
 			t.Fatalf("mode %d: %d bytes, %d requests at the server", opts.Mode, n, srv.Requests()-before)
+		}
+	}
+}
+
+// The soft memory limit grows with the rules of the profile at each
+// start (docs/M5.md, 17.9): a limit below the rules' live heap would keep
+// the garbage collector running in the Apple extension.
+func TestMemoryLimitAllowsForRules(t *testing.T) {
+	prev := debug.SetMemoryLimit(-1)
+	defer debug.SetMemoryLimit(prev)
+	if a := RulesAllowanceMB(profile.Counts{}); a != 0 {
+		t.Fatalf("allowance without rules: %d", a)
+	}
+	if a := RulesAllowanceMB(profile.Counts{Domains: 76695, CIDRs: 27348}); a < 85 || a > 95 {
+		t.Fatalf("allowance for all four presets: %d MB", a)
+	}
+	base, err := profile.FromLinks("vless://11111111-2222-4333-8444-555555555555@127.0.0.1:1?security=reality&type=tcp&flow=xtls-rprx-vision&sni=www.example.com&fp=chrome&pbk=SqMqcGYXQIyDgGuUgfOEYzMh3gX5aNTmHhP6eAXyQ0Q&sid=0123456789abcdef#n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	domains := make([]string, 10240)
+	for i := range domains {
+		domains[i] = fmt.Sprintf("full:site%d.example.ru", i)
+	}
+	for _, c := range []struct {
+		rules []profile.Rule
+		want  int64
+	}{
+		{nil, 30},
+		{[]profile.Rule{{Action: profile.ActionDirect, Domains: domains, CIDRs: []string{"198.51.100.0/24", "203.0.113.0/24"}}}, 30 + 11},
+	} {
+		p := *base
+		p.Routing = profile.Routing{Rules: c.rules}
+		b, _ := p.JSON()
+		e := New(nil)
+		if err := e.Start(string(b), &Options{Mode: ModeProxy, SocksListen: freePort(t), MemoryLimitMB: 30}); err != nil {
+			t.Fatal(err)
+		}
+		got := debug.SetMemoryLimit(-1) >> 20
+		e.Stop()
+		if got != c.want {
+			t.Fatalf("%d rules: limit %d MB, want %d", len(c.rules), got, c.want)
 		}
 	}
 }

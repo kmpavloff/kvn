@@ -14,25 +14,28 @@ final class CoreHolder: NSObject, KvncoreEventListenerProtocol {
   private var pending: [String] = []
   private let maxPending = 2000
 
-  private var profileObservers: [([String: Any]) -> Void] = []
+  private var observers: [(type: String, f: ([String: Any]) -> Void)] = []
 
   /// Observes profile.changed events (their data: "id" of the connection
   /// in use and its "state", absent when there is none); main thread.
-  func addProfileObserver(_ f: @escaping ([String: Any]) -> Void) {
-    DispatchQueue.main.async { self.profileObservers.append(f) }
+  func addProfileObserver(_ f: @escaping ([String: Any]) -> Void) { addObserver("profile.changed", f) }
+
+  /// Observes events of one type (their data); main thread.
+  func addObserver(_ type: String, _ f: @escaping ([String: Any]) -> Void) {
+    DispatchQueue.main.async { self.observers.append((type, f)) }
   }
 
   // KvncoreEventListener: called on a Go thread, in order.
   func onEvent(_ eventJSON: String?) {
     guard let json = eventJSON else { return }
     DispatchQueue.main.async {
-      if !self.profileObservers.isEmpty, json.contains("\"profile.changed\""),
-        let d = json.data(using: .utf8),
+      let wanted = self.observers.filter { json.contains("\"\($0.type)\"") }
+      if !wanted.isEmpty, let d = json.data(using: .utf8),
         let e = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-        e["type"] as? String == "profile.changed",
+        let type = e["type"] as? String,
         let data = e["data"] as? [String: Any]
       {
-        for f in self.profileObservers { f(data) }
+        for o in wanted where o.type == type { o.f(data) }
       }
       if let sink = self.sink {
         sink(json)

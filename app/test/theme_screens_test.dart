@@ -5,7 +5,8 @@
 //   flutter test test/theme_screens_test.dart --dart-define=KVN_SCREENSHOTS=/some/dir
 //
 // Writes <dir>/<light|dark>/NN-name.png and <dir>/sheet.png (all screens
-// side by side, light row above dark row).
+// side by side, light row above dark row); the macOS screens in a wide
+// window (_desktop) only as files, <dir>/<light|dark>/mac-NN-name.png.
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -1172,8 +1173,54 @@ Future<void> _sheet(WidgetTester tester) async {
   });
 }
 
+/// macOS in a desktop window (logical size, pixel ratio 1): the system VPN
+/// with split tunnelling (step M5.5), not in the sheet.
+const _desktopSize = Size(1280, 800);
+
+FakePlatform _mac() => FakePlatform(systemVpn: true, platformName: 'macos')
+  ..vpnStateResponse =
+      '{"result":{"state":"running","mode":"tun","stats":{"uplink":48200000,"downlink":912000000,'
+      '"direct_uplink":3100000,"direct_downlink":120000000}}}';
+
+final _desktop = <(String, Future<void> Function(WidgetTester))>[
+  (
+    'mac-04g-connection-split',
+    (tester) async => _pump(tester, {..._client(), ..._routingLists().methods()}, platform: _mac()),
+  ),
+  (
+    'mac-04j-routing-presets',
+    (tester) async {
+      await _pump(tester, {..._client(), ..._routingLists().methods()}, platform: _mac());
+      await tester.ensureVisible(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+      // The ready-made lists, the full list's note about the Mac.
+      final top = tester.getTopLeft(find.byKey(const Key('routing.preset.ru-direct'))).dy;
+      await tester.drag(find.byType(ListView).last, Offset(0, 140 - top));
+      await tester.pumpAndSettle();
+    },
+  ),
+];
+
 void main() {
   setUpAll(_loadFonts);
+
+  for (final b in Brightness.values) {
+    final mode = b == Brightness.light ? 'light' : 'dark';
+    for (final (name, open) in _desktop) {
+      testWidgets('$mode $name', (tester) async {
+        tester.view.physicalSize = _desktopSize;
+        tester.view.devicePixelRatio = 1;
+        tester.platformDispatcher.platformBrightnessTestValue = b;
+        addTearDown(tester.view.reset);
+        addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+        await open(tester);
+        await _capture(tester, '$_out/$mode/$name.png');
+        await tester.pumpWidget(const SizedBox.shrink());
+      }, skip: _out.isEmpty);
+    }
+  }
 
   for (final b in Brightness.values) {
     final mode = b == Brightness.light ? 'light' : 'dark';

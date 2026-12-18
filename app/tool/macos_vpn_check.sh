@@ -22,6 +22,16 @@
 #       configuration (the system dialog needs a person).
 #   tool/macos_vpn_check.sh verify
 #       The checks, against the running app and the installed configuration.
+#   tool/macos_vpn_check.sh split
+#       Split tunnelling (docs/M5.md, 17.9), with the VPN connected (after
+#       prepare and Connect; verify ends with the VPN off, so run split
+#       first or connect again). Network rules set with the CLI (a direct
+#       host and an IP echo host: KVN_CHECK_DIRECT_HOST, default ya.ru, and
+#       KVN_CHECK_ECHO_HOST, default api.ipify.org), then changes by hand in
+#       the app: direct traffic leaves past the node, the rest goes through
+#       it, rule changes apply without a reconnect, direct names are
+#       resolved by the local network's resolver, no names in the logs. It
+#       stops and asks when a person must press something.
 #   tool/macos_vpn_check.sh cleanup
 #       Stops the VPN, the app and the containers; removes the state.
 #
@@ -459,6 +469,206 @@ Evidence: $ev
 EOF
 }
 
+# The extension's profile file in the App Group container (the team is
+# part of its name); its contents are never printed.
+tunnel_config() { ls ~/Library/Group\ Containers/*.ru.fourqube.kvn.app/tunnel-config.json 2>/dev/null | head -1; }
+# The first physical interface the system lists (not a tunnel).
+phys_if() { scutil --nwi | awk '/^Network interfaces:/ { for (i = 3; i <= NF; i++) if ($i !~ /^(utun|ipsec|ppp)/) { print $i; exit } }'; }
+# Resolvers of interface $1 from the scoped DNS configuration.
+phys_dns() {
+  scutil --dns | awk -v ifc="$1" '/for scoped queries/ { s = 1 } s && /^resolver/ { n = 0; delete a } s && /nameserver\[/ { a[n++] = $3 }
+    s && /if_index/ && index($0, "(" ifc ")") { for (i = 0; i < n; i++) print a[i]; exit }'
+}
+# Records the VPN status every half second into $2 until the file $2.stop
+# appears: a rule change must never show anything but Connected.
+watch_status() {
+  local sid=$1 out=$2
+  : >"$out"
+  rm -f "$out.stop"
+  while [ ! -f "$out.stop" ]; do
+    vpn_status "$sid" >>"$out"
+    sleep 0.5
+  done
+}
+ask() { # TEXT: a person does something in the app, then presses Enter
+  printf '\n>>> %s\n    then press Enter: ' "$1"
+  read -r _ </dev/tty
+}
+# Waits until the extension's profile file changes (its checksum), up to
+# $2 seconds; $1 is the checksum before.
+wait_config_change() {
+  local before=$1 i=0
+  while [ "$(shasum "$(tunnel_config)" 2>/dev/null | cut -d' ' -f1)" = "$before" ]; do
+    i=$((i + 1))
+    [ $i -le "$2" ] || return 1
+    sleep 1
+  done
+}
+http_code() { curl -s -o /dev/null --max-time 10 -w '%{http_code}' "$@" 2>/dev/null; }
+
+cmd_split() {
+  load_env
+  mkdir -p "$ev"
+  : >"$ev/summary.txt"
+  local direct=${KVN_CHECK_DIRECT_HOST:-ya.ru} echo_host=${KVN_CHECK_ECHO_HOST:-api.ipify.org}
+  local sid pid utun ifc cfg sum t0 code
+  sid=$(service_id)
+  [ -n "$sid" ] || { fail "no kvn VPN configuration: prepare, accept the invite, Connect first"; return; }
+  [ "$(vpn_status "$sid")" = Connected ] || { fail "the VPN is not connected: press Connect in the app first"; return; }
+  pid=$(ext_pid)
+  utun=$(utun_name)
+  ifc=$(phys_if)
+  cfg=$(tunnel_config)
+  [ -n "$cfg" ] && pass "the extension's profile file is there" || { fail "no tunnel-config.json in the App Group container"; return; }
+  info "physical interface: ${ifc:-none}; direct host: $direct; echo host: $echo_host"
+  t0=$(date '+%Y-%m-%d %H:%M:%S')
+
+  # 1. Everything through the VPN (no network rules): the stand's node has
+  # no Internet, so a public host is unreachable through the tunnel.
+  kvn routing clear >"$ev/split-clear.log" 2>&1
+  code=$(http_code "https://$direct/")
+  [ "$code" = 000 ] && pass "everything through the VPN: $direct unreachable (the node has no Internet)" ||
+    info "everything through the VPN: $direct answered HTTP $code (a node with Internet: compare the echo addresses below)"
+  local via_tunnel phys_ip
+  via_tunnel=$(curl -s --max-time 10 "https://$echo_host/" 2>/dev/null)
+  phys_ip=$(curl -s --max-time 10 --interface "$ifc" "https://$echo_host/" 2>/dev/null)
+  [ -n "$phys_ip" ] && pass "the echo host answers on $ifc directly" || fail "the echo host does not answer on $ifc: pick another KVN_CHECK_ECHO_HOST"
+  if [ -n "$via_tunnel" ] && [ "$via_tunnel" = "$phys_ip" ]; then
+    fail "everything through the VPN, yet the echo host sees this Mac's own address"
+  else
+    pass "everything through the VPN: the echo host does not see this Mac's own address"
+  fi
+
+  # 2. The network's rules: "everything except", the two hosts direct.
+  # They reach the app with the next profile (the refresh button, or the
+  # app's own check every 5 minutes); the app rewrites the extension's
+  # file and the extension restarts its engine in the same utun.
+  sum=$(shasum "$cfg" | cut -d' ' -f1)
+  kvn routing mode except >"$ev/split-rules.log" 2>&1 &&
+    kvn routing add direct-check --action direct --entry "$direct" --entry "$echo_host" >>"$ev/split-rules.log" 2>&1 &&
+    pass "network rules set: everything except $direct and $echo_host (direct)" || fail "kvn routing (split-rules.log)"
+  watch_status "$sid" "$ev/split-status-1.txt" &
+  ask "In the app press the refresh button (top right of the connection screen); the row then says \"What goes through the VPN: Everything except selected\""
+  wait_config_change "$sum" 60 && pass "the app rewrote the extension's profile file" || fail "the extension's profile file did not change in 60 s"
+  sleep 3
+  touch "$ev/split-status-1.txt.stop"
+  wait
+  grep -vqx Connected "$ev/split-status-1.txt" && fail "the VPN status left Connected during the change (split-status-1.txt)" ||
+    pass "the VPN stayed Connected during the change ($(wc -l <"$ev/split-status-1.txt" | tr -d ' ') samples)"
+  [ "$(ext_pid)" = "$pid" ] && [ "$(utun_name)" = "$utun" ] && pass "same extension process and utun ($utun): no reconnect" ||
+    fail "the extension or the utun changed (pid $pid -> $(ext_pid), $utun -> $(utun_name))"
+  /usr/bin/log show --info --style compact --start "$t0" --predicate 'subsystem == "ru.fourqube.kvn.app"' >"$ev/log-split.txt" 2>&1
+  grep -q 'tunnel.*reload' "$ev/log-split.txt" && pass "extension log: reload" || fail "no reload in the extension log (log-split.txt)"
+
+  # 3. Direct past the node, the rest through it.
+  local before after got
+  sleep 12
+  read -r _ before <<<"$(usage_of_device "$KVN_CHECK_DEVICE")"
+  code=$(http_code "https://$direct/")
+  [ "$code" != 000 ] && pass "$direct (direct) answers HTTP $code" || fail "$direct (direct) does not answer"
+  via_tunnel=$(curl -s --max-time 10 "https://$echo_host/" 2>/dev/null)
+  [ -n "$via_tunnel" ] && [ "$via_tunnel" = "$phys_ip" ] && pass "the echo host (direct) sees this Mac's own address, as on $ifc" ||
+    fail "the echo host (direct) sees another address or none"
+  for _ in 1 2 3; do curl -s -o /dev/null --max-time 20 "https://$direct/" 2>/dev/null; done
+  sleep 12
+  read -r _ after <<<"$(usage_of_device "$KVN_CHECK_DEVICE")"
+  echo "device down before=$before after=$after" >"$ev/usage-split-direct.txt"
+  [ $((after - before)) -lt 50000 ] && pass "node counter after direct traffic: +$((after - before)) bytes" ||
+    fail "node counter grew by $((after - before)) bytes for direct traffic (usage-split-direct.txt)"
+  before=$after
+  got=$(download "http://$target_ip:8080/8m")
+  sleep 12
+  read -r _ after <<<"$(usage_of_device "$KVN_CHECK_DEVICE")"
+  [ "$got" = 8000000 ] && [ $((after - before)) -ge 7800000 ] && pass "the target behind the node (not in the list) went through it: +$((after - before)) bytes" ||
+    fail "the target through the VPN: $got bytes, node counter +$((after - before))"
+  lsof -nP -a -p "$(ext_pid)" -i >"$ev/ext-sockets-split.txt" 2>&1
+  grep -q '172\.19\.0\.1:' "$ev/ext-sockets-split.txt" && fail "the extension's sockets use the TUN" || pass "the extension's sockets (direct ones too): none with the TUN's address"
+
+  # 4. DNS: names of the direct list are resolved by the physical
+  # network's resolver, names in no list through the tunnel (DoH through
+  # the node). Without sudo the discriminator is the node's counter: 60
+  # new names of each kind, the tunnel's cost the node bytes, the direct
+  # ones (next to) none. Other traffic of this Mac through the node adds
+  # noise, so a doubtful result is INFO; tcpdump below settles it.
+  local dns a i up down b0 b1 b2 ddirect dtunnel
+  dns=$(phys_dns "$ifc" | tr '\n' ' ')
+  dig +time=5 +tries=1 @172.19.0.2 "kvncheck-$RANDOM.$direct" A >"$ev/dig-direct.txt" 2>&1
+  grep -qE 'status: (NOERROR|NXDOMAIN)' "$ev/dig-direct.txt" && pass "a direct name gets an answer" || fail "no answer for a direct name (dig-direct.txt)"
+  a=$(dig +time=5 +tries=2 +short @172.19.0.2 www.wikipedia.org A | grep -E '^[0-9.]+$' | head -1)
+  [ -n "$a" ] && pass "a name in no list is answered (through the tunnel)" || fail "no answer for a name through the tunnel"
+  sleep 12
+  read -r up down <<<"$(usage_of_device "$KVN_CHECK_DEVICE")"
+  b0=$((up + down))
+  for i in $(seq 60); do dig +time=3 +tries=1 @172.19.0.2 "kvncheck-$RANDOM$i.$direct" A >/dev/null 2>&1; done
+  sleep 12
+  read -r up down <<<"$(usage_of_device "$KVN_CHECK_DEVICE")"
+  b1=$((up + down))
+  for i in $(seq 60); do dig +time=3 +tries=1 @172.19.0.2 "kvncheck-$RANDOM$i.wikipedia.org" A >/dev/null 2>&1; done
+  sleep 12
+  read -r up down <<<"$(usage_of_device "$KVN_CHECK_DEVICE")"
+  b2=$((up + down))
+  ddirect=$((b1 - b0))
+  dtunnel=$((b2 - b1))
+  echo "node bytes: 60 direct names +$ddirect, 60 tunnel names +$dtunnel" >"$ev/dns-split-usage.txt"
+  if [ "$dtunnel" -gt $((2 * ddirect + 5000)) ]; then
+    pass "DNS: 60 direct names cost the node +$ddirect bytes, 60 names through the tunnel +$dtunnel"
+  else
+    info "DNS: direct names +$ddirect bytes at the node, tunnel names +$dtunnel: not conclusive (other traffic?); use tcpdump below"
+  fi
+  info "the physical network's resolvers on $ifc: $(echo "$dns" | wc -w | tr -d ' ') address(es)"
+  cat <<EOF
+INFO  That only direct names reach the local network's resolver needs sudo, so by hand,
+      in another terminal:  sudo tcpdump -ni $ifc -l port 53
+      then:  dig @172.19.0.2 kvncheck-a1.$direct   and   dig @172.19.0.2 kvncheck-b2.wikipedia.org
+      Expected: the first name shows up in tcpdump, the second never does.
+EOF
+
+  # 5. A change on the app's own screen with the VPN on: "Everything"
+  # takes the direct list out of force at once; back again after.
+  watch_status "$sid" "$ev/split-status-2.txt" &
+  sum=$(shasum "$cfg" | cut -d' ' -f1)
+  ask "In the app: \"What goes through the VPN\" -> \"Everything\""
+  wait_config_change "$sum" 20 && pass "the app rewrote the profile file after the change on its screen" || fail "no new profile file after the change on the screen"
+  sleep 2
+  code=$(http_code "https://$direct/")
+  [ "$code" = 000 ] && pass "everything through the VPN again: $direct unreachable" || info "$direct answered HTTP $code (a node with Internet?)"
+  sum=$(shasum "$cfg" | cut -d' ' -f1)
+  ask "In the app: back to \"As set by the network\""
+  wait_config_change "$sum" 20 || fail "no new profile file after the second change"
+  sleep 2
+  code=$(http_code "https://$direct/")
+  [ "$code" != 000 ] && pass "as set by the network again: $direct direct (HTTP $code)" || fail "$direct does not answer after the switch back"
+  touch "$ev/split-status-2.txt.stop"
+  wait
+  grep -vqx Connected "$ev/split-status-2.txt" && fail "the VPN status left Connected (split-status-2.txt)" ||
+    pass "the VPN stayed Connected through both changes"
+  [ "$(ext_pid)" = "$pid" ] && pass "same extension process: no reconnect" || fail "the extension process changed"
+
+  # 6. Memory of the extension with the rules, and the logs.
+  info "extension footprint with the rules: $(footprint_kb "$(ext_pid)") KB"
+  /usr/bin/log show --info --style compact --last 3h --predicate 'subsystem == "ru.fourqube.kvn.app"' >"$ev/log-split.txt" 2>&1
+  grep -qE 'local dns \(start\): [0-9]+ addresses' "$ev/log-split.txt" &&
+    pass "extension log: the local resolvers were read at start (a count only)" || fail "no 'local dns (start): N addresses' in the extension log"
+  local leaks pat="$direct|$echo_host|kvncheck-|wikipedia"
+  [ -n "$phys_ip" ] && pat="$pat|$phys_ip"
+  for d in $dns; do pat="$pat|$d"; done
+  leaks=$(grep -cE "$pat" "$ev/log-split.txt")
+  [ "$leaks" = 0 ] && pass "logs name no site, list entry or resolver address" || fail "the logs contain names or addresses ($leaks lines, log-split.txt)"
+  kvn routing clear >>"$ev/split-clear.log" 2>&1
+  echo
+  [ $fails = 0 ] && echo "ALL PASSED" || echo "$fails FAILED"
+  cat <<EOF
+
+Still by hand (network changes need a person), with the rules of step 2 set again:
+  - Switch Wi-Fi to another network (or unplug and plug the cable): the log shows
+    "local dns (network): N addresses"; $direct answers directly within seconds; the VPN stays on.
+  - Sleep and wake: a direct name still resolves (the log says "local dns (wake)" only if the
+    resolvers changed).
+  - DNS set by hand (System Settings -> Network -> DNS) with the VPN on: "local dns (network)".
+The network rules were cleared again (kvn routing clear). Evidence: $ev
+EOF
+}
+
 cmd_cleanup() {
   local sid
   sid=$(service_id)
@@ -480,9 +690,10 @@ case ${1:-} in
 build) shift; cmd_build "$@" ;;
 prepare) shift; cmd_prepare "$@" ;;
 verify) cmd_verify ;;
+split) cmd_split ;;
 cleanup) cmd_cleanup ;;
 *)
-  sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,51p' "$0" | sed 's/^# \{0,1\}//'
   exit 2
   ;;
 esac

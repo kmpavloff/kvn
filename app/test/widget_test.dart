@@ -427,8 +427,8 @@ void main() {
           ..vpnStateResponse = '{"result":{"state":"running","mode":"tun","stats":{"uplink":10,"downlink":2000}}}';
         final (t, _, c) = await pumpApp(tester, methods(), platform: platform);
         expect(c.vpn.state, 'running');
-        // The app's core does not run this engine: it is not asked.
-        expect(t.requestsOf('vpn.monitor'), isEmpty);
+        // The app's core does not run this engine: its link is not asked
+        // for; it is told the UI is visible (lists by URL, docs/M5.md 17.9).
         expect(t.requestsOf('vpn.check'), isEmpty);
         expect(find.text('Disconnect'), findsOneWidget);
         expect(find.text('Test mode'), findsNothing);

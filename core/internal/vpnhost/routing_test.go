@@ -2,6 +2,7 @@ package vpnhost
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -74,9 +75,11 @@ func TestStartRequestDNSFields(t *testing.T) {
 	x := newHarness(t)
 	pj := testProfile(t, "a")
 	for name, req := range map[string]StartRequest{
-		"tun_dns in proxy mode": {Mode: "proxy", SocksListen: freePort(t), TunDNS: "172.19.0.2"},
-		"tun_dns name":          {Mode: "tun", TunFd: 3, TunDNS: "dns.example"},
-		"direct_dns name":       {Mode: "proxy", SocksListen: freePort(t), DirectDNS: []string{"dns.example"}},
+		"tun_dns in proxy mode":  {Mode: "proxy", SocksListen: freePort(t), TunDNS: "172.19.0.2"},
+		"tun_dns name":           {Mode: "tun", TunFd: 3, TunDNS: "dns.example"},
+		"direct_dns name":        {Mode: "proxy", SocksListen: freePort(t), DirectDNS: []string{"dns.example"}},
+		"tunnel among addresses": {Mode: "proxy", SocksListen: freePort(t), DirectDNS: []string{"tunnel", "192.0.2.53"}},
+		"zone":                   {Mode: "proxy", SocksListen: freePort(t), DirectDNS: []string{"fe80::1%en0"}},
 	} {
 		if _, err := x.h.Start(req, pj, SourceRequest); codeOf(err) != "bad_request" {
 			t.Errorf("%s: %v", name, err)
@@ -90,6 +93,22 @@ func TestStartRequestDNSFields(t *testing.T) {
 	dd := x.h.sess.opts.DirectDNS
 	x.h.mu.Unlock()
 	if dd != "192.0.2.53,[2001:db8::53]:5353" {
+		t.Fatalf("engine direct_dns %q", dd)
+	}
+	// No local resolver known (the macOS extension's fallback): vpn.update
+	// takes it like addresses.
+	d := callapi.NewDispatcher(func(string) {}, nil)
+	x.h.Register(d, RequestProfile)
+	if out := d.Call("vpn.update", `{"direct_dns":["tunnel"]}`); !strings.Contains(out, `"result"`) {
+		t.Fatalf("vpn.update tunnel: %s", out)
+	}
+	if out := d.Call("vpn.update", `{"direct_dns":["tunnel","192.0.2.53"]}`); !strings.Contains(out, `"bad_request"`) {
+		t.Fatalf("vpn.update tunnel with an address: %s", out)
+	}
+	x.h.mu.Lock()
+	dd = x.h.sess.opts.DirectDNS
+	x.h.mu.Unlock()
+	if dd != "tunnel" {
 		t.Fatalf("engine direct_dns %q", dd)
 	}
 }
