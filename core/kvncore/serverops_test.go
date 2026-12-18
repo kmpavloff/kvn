@@ -46,7 +46,7 @@ func TestServerOps(t *testing.T) {
 	// the server and the wait for the neighbours (none here).
 	a.fails("server.upgrade", map[string]any{}, "bad_request")
 	a.fails("server.upgrade", map[string]any{"all": true, "names": []string{"vps1"}}, "bad_request")
-	a.admin.Upgrade = func(ctx context.Context, cfg provision.Config) (*provision.Result, error) {
+	a.admin().Upgrade = func(ctx context.Context, cfg provision.Config) (*provision.Result, error) {
 		if cfg.NodeID != nodeID {
 			t.Errorf("upgrade of %s", cfg.NodeID)
 		}
@@ -113,8 +113,6 @@ func TestServerOps(t *testing.T) {
 	if len(list.Servers) != 0 {
 		t.Fatalf("server.list after remove: %+v", list)
 	}
-	// Recovery into a home with a cluster and no earlier recovery.
-	a.fails("cluster.recover", map[string]any{"hosts": []map[string]any{{"host": "a"}, {"host": "b"}}}, "already_initialized")
 }
 
 // cluster.state tells whether the home came from a root recovery and
@@ -142,7 +140,7 @@ func TestClusterStateRecovery(t *testing.T) {
 
 	// A recovered home: recovery.json, and a node of the old cluster that
 	// the recovery carried over but this home does not log in to.
-	home := a.admin.Home
+	home := a.admin().Home
 	if err := home.SaveRecoveryState(map[string]any{"old_cluster_id": "0123456789abcdef"}); err != nil {
 		t.Fatal(err)
 	}

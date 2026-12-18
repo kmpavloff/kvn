@@ -91,7 +91,7 @@ void main() {
     expect(find.text('Access is on'), findsOneWidget);
     // One connection: the row opens the list, not a sheet.
     await _tapKey(tester, 'connection.network');
-    expect(find.text('Connections'), findsOneWidget);
+    expect(find.text('Networks'), findsOneWidget);
     expect(find.byKey(Key('connections.item.${w.acc.ids.single}')), findsOneWidget);
     expect(find.byKey(const Key('connections.inUse')), findsOneWidget);
     expect(find.text('Works'), findsOneWidget);

@@ -272,7 +272,7 @@ func TestClusterRenameReachesApps(t *testing.T) {
 	if ci.Name != "Дача" {
 		t.Fatalf("cluster.rename: %+v", ci)
 	}
-	if cfg, _ := n.a.admin.Home.Config(); cfg.ClusterName != "Дача" {
+	if cfg, _ := n.a.admin().Home.Config(); cfg.ClusterName != "Дача" {
 		t.Fatalf("config: %+v", cfg)
 	}
 	b.must("profile.state", nil, &ps)

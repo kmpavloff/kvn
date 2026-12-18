@@ -15,6 +15,7 @@ import 'common.dart';
 import 'connect_self.dart';
 import 'connections.dart';
 import 'create_cluster.dart';
+import 'networks.dart';
 import 'recover.dart';
 
 /// Language, diagnostics, versions; the network this device manages (its
@@ -69,6 +70,21 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                   ),
                   if (app.adminReady && cluster != null) ...[
                     SectionTitle(l.settingsNetwork),
+                    if (app.networksSupported)
+                      ListTile(
+                        key: const Key('settings.network'),
+                        leading: const Icon(Icons.swap_horiz),
+                        title: Text(l.networkOf(cluster.name)),
+                        subtitle: Text(
+                          app.networks.length > 1 ? l.settingsNetworkSwitchText : l.settingsNetworkAddText,
+                        ),
+                        trailing: Text(
+                          l.connectionChange,
+                          style: Theme.of(context).textTheme.labelLarge
+                              ?.copyWith(color: Theme.of(context).colorScheme.primary),
+                        ),
+                        onTap: () => showNetworkSheet(context),
+                      ),
                     Padding(
                       padding: const EdgeInsets.symmetric(horizontal: 16),
                       child: Column(
@@ -116,7 +132,7 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                       ),
                   ],
                   SectionTitle(l.settingsMore),
-                  if (app.isClient || app.accesses.isNotEmpty)
+                  if (app.isClient || app.accesses.isNotEmpty || app.networks.isNotEmpty)
                     ListTile(
                       key: const Key('settings.connections'),
                       leading: const Icon(Icons.hub_outlined),
@@ -135,7 +151,39 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                     onTap: () =>
                         Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AcceptInviteScreen())),
                   ),
-                  if (!app.adminReady)
+                  if (app.managesAny && app.networksSupported) ...[
+                    ListTile(
+                      key: const Key('settings.createNetwork'),
+                      leading: const Icon(Icons.dns_outlined),
+                      title: Text(l.networkCreateAnother),
+                      subtitle: Text(l.settingsCreateAnotherText),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(builder: (_) => const CreateClusterScreen(another: true)),
+                      ),
+                    ),
+                    ListTile(
+                      key: const Key('settings.joinNetwork'),
+                      leading: const Icon(Icons.add_moderator_outlined),
+                      title: Text(l.networkJoinAnother),
+                      subtitle: Text(l.settingsJoinAnotherText),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(builder: (_) => const AdminJoinScreen(another: true)),
+                      ),
+                    ),
+                    ListTile(
+                      key: const Key('settings.recoverNetwork'),
+                      leading: const Icon(Icons.key_outlined),
+                      title: Text(l.networkRecoverAnother),
+                      subtitle: Text(l.settingsRecoverText),
+                      onTap: () => Navigator.push(
+                        context,
+                        MaterialPageRoute<void>(builder: (_) => RecoverScreen(add: app.isAdmin)),
+                      ),
+                    ),
+                  ],
+                  if (!app.managesAny)
                     ListTile(
                       key: const Key('settings.setup'),
                       leading: const Icon(Icons.dns_outlined),
@@ -150,7 +198,7 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                         ),
                       ),
                     ),
-                  if (!app.adminReady && !app.joinPending)
+                  if (!app.managesAny && !app.joinPending)
                     ListTile(
                       key: const Key('settings.join'),
                       leading: const Icon(Icons.add_moderator_outlined),
@@ -168,7 +216,7 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                       onTap: () =>
                           Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AdminJoinScreen())),
                     ),
-                  if (!app.adminReady)
+                  if (!app.managesAny)
                     ListTile(
                       key: const Key('settings.recover'),
                       leading: const Icon(Icons.key_outlined),
@@ -307,6 +355,7 @@ Future<String> buildDiagnostics(AppController app) async {
     },
     'core': await safe('core.version'),
     'cluster': _withoutLinks(await safe('cluster.state')),
+    if (app.networksSupported) 'networks': _networksWithoutLinks(await safe('cluster.list')),
     if (app.isAdmin) 'servers': await safe('server.list'),
     if (app.isAdmin) 'server_status': await safe('server.status'),
     'profile': app.isClient ? await safe('profile.state') : null,
@@ -329,6 +378,15 @@ Object? _withoutLinks(Object? state) {
   return {
     ...state,
     'join': {...join}..remove('request'),
+  };
+}
+
+/// cluster.list without the pending joins' answer links.
+Object? _networksWithoutLinks(Object? list) {
+  if (list is! Map || list['networks'] is! List) return list;
+  return {
+    ...list,
+    'networks': [for (final n in list['networks'] as List) _withoutLinks(n)],
   };
 }
 

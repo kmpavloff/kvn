@@ -50,10 +50,10 @@ func twoNodeClient(t *testing.T) (b *testCore, dir string, key []byte, ids, name
 	t.Helper()
 	byHost := map[string]*fakenode.Node{"vps1.invalid": fakenode.New(t), "vps2.invalid": fakenode.New(t)}
 	a := openCore(t, filepath.Join(t.TempDir(), "admin"), newKey(), nil, agentDir(t))
-	a.admin.Provision = func(ctx context.Context, cfg provision.Config) (*provision.Result, error) {
+	a.admin().Provision = func(ctx context.Context, cfg provision.Config) (*provision.Result, error) {
 		return byHost[cfg.Target.Host].Provision(ctx, cfg)
 	}
-	a.admin.Connect = func(ctx context.Context, srv admin.Server) (*adminops.Session, error) {
+	a.admin().Connect = func(ctx context.Context, srv admin.Server) (*adminops.Session, error) {
 		return byHost[srv.Host].Connect(ctx, srv)
 	}
 	a.must("cluster.create", map[string]any{"name": "fam"}, nil)

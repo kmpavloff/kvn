@@ -92,7 +92,8 @@ enum ErrorCode {
 
 /// A failed call or operation of the core.
 class CoreException implements Exception {
-  CoreException(this.rawCode, this.message, {this.log = const []}) : code = ErrorCode.fromWire(rawCode);
+  CoreException(this.rawCode, this.message, {this.log = const [], this.network = '', this.clusterId = ''})
+    : code = ErrorCode.fromWire(rawCode);
 
   final ErrorCode code;
 
@@ -104,6 +105,12 @@ class CoreException implements Exception {
 
   /// Progress and warning lines of the call, if any.
   final List<String> log;
+
+  /// The managed network the failed call or operation worked on (its ID
+  /// in `cluster.list`) and its cluster ID; empty when the call is not
+  /// about a managed network (or the core is older than issue #17).
+  final String network;
+  final String clusterId;
 
   @override
   String toString() => 'CoreException($rawCode: $message)';

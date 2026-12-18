@@ -48,8 +48,10 @@ app/
     state/       AppController (ChangeNotifier) и AppScope (InheritedNotifier)
     ui/          экраны: welcome, accept_invite, connection, create_cluster, add_server, servers,
                  clients, client_detail, new_device, settings, recover; connect_self («Подключить это
-                 устройство» без приглашения, issue #16); connections («Подключения»: все сети, через
-                 которые подключается устройство, переключение, удаление, добавление, issue #17); второе устройство админа (docs/ADMINS.md, п. 8):
+                 устройство» без приглашения, issue #16); connections («Сети»: все сети устройства с ролями —
+                 подключение, главное устройство, совладелец, помощник; переключение подключения и
+                 управляемой сети, удаление, добавление, создание, вступление, issue #17); networks
+                 (переключатель управляемой сети в заголовках, страница незаконченной сети, issue #17); второе устройство админа (docs/ADMINS.md, п. 8):
                  admins (список, приглашения, переименование), admin_pair (приглашение kvn://a/, ответ
                  kvn://r/, подтверждение с отпечатком), admin_join (вступление и ожидание), admin_revoke
                  (отзыв с планом), takeover («стать главным»), admin_common (ссылки, отпечаток, роли,

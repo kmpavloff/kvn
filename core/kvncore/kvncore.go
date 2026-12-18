@@ -111,7 +111,7 @@ type config struct {
 type Core struct {
 	cfg      config
 	d        *callapi.Dispatcher
-	admin    *adminops.Admin
+	nets     *networks
 	accesses *client.Accesses
 	vpn      *vpnhost.Host
 
@@ -166,28 +166,30 @@ func open(cfg config, storageKey []byte, deliver func(string)) (*Core, error) {
 	if err != nil {
 		return nil, openErr(CodeStorage, err.Error())
 	}
-	homeDir, err := activeHomeDir(cfg.BaseDir, sealed)
-	if err != nil {
-		return nil, openErr(CodeStorage, err.Error())
-	}
-	home := &admin.Home{Dir: homeDir, Secrets: sealed, Data: sealed}
 	xray := &xraydist.Source{Override: cfg.XrayDir, Cache: xraydist.CacheDir(cfg.BaseDir)}
 	if cfg.XrayDownload != nil && !*cfg.XrayDownload {
 		xray.Cache = "" // only xray_dir: no cache, no download
 	}
-	ops := adminops.New(home)
-	ops.Xray = xray
-	ops.Platform = platform()
-	// Everyday admin work goes inside VLESS, SSH stays for installing,
-	// upgrading and uninstalling (docs/M3.md, 7.7).
-	ops.Tunnel = admintunnel.Open
-	ops.AgentBinary = func(goarch string) ([]byte, error) {
-		if cfg.AgentDir == "" {
-			return nil, &adminops.Error{Code: adminops.CodeAgentBinary, Err: errors.New("no agent_dir configured: the kvn-agent binaries are needed to set up a server")}
+	newAdmin := func(dir string) *adminops.Admin {
+		ops := adminops.New(&admin.Home{Dir: dir, Secrets: sealed, Data: sealed})
+		ops.Xray = xray
+		ops.Platform = platform()
+		// Everyday admin work goes inside VLESS, SSH stays for installing,
+		// upgrading and uninstalling (docs/M3.md, 7.7).
+		ops.Tunnel = admintunnel.Open
+		ops.AgentBinary = func(goarch string) ([]byte, error) {
+			if cfg.AgentDir == "" {
+				return nil, &adminops.Error{Code: adminops.CodeAgentBinary, Err: errors.New("no agent_dir configured: the kvn-agent binaries are needed to set up a server")}
+			}
+			return adminops.AgentBinaryFromDir(cfg.AgentDir, goarch)
 		}
-		return adminops.AgentBinaryFromDir(cfg.AgentDir, goarch)
+		return ops
 	}
-	c := &Core{cfg: cfg, admin: ops, accesses: acc}
+	nets, err := newNetworks(cfg.BaseDir, sealed, newAdmin)
+	if err != nil {
+		return nil, openErr(CodeStorage, err.Error())
+	}
+	c := &Core{cfg: cfg, nets: nets, accesses: acc}
 	c.d = callapi.NewDispatcher(deliver, classify)
 	c.vpn = vpnhost.New(c.d.Emit)
 	c.vpn.SetProber(c.probe)

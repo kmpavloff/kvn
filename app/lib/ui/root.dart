@@ -8,6 +8,7 @@ import 'admin_pair.dart';
 import 'clients.dart';
 import 'common.dart';
 import 'connection.dart';
+import 'networks.dart';
 import 'servers.dart';
 import 'settings.dart';
 import 'welcome.dart';
@@ -18,7 +19,9 @@ final rootNavigatorKey = GlobalKey<NavigatorState>();
 /// a client (connection screen only), an admin (clients, servers) or
 /// both. A family member with an invite never sees admin screens; nor does
 /// an unfinished "set up my own server" (no server yet, issue #16): the
-/// start choice stays until a server exists.
+/// start choice stays until a server exists. With several managed
+/// networks (issue #17) the admin tabs are there while any of them is
+/// ready; they show the active one.
 class Root extends StatefulWidget {
   const Root({super.key});
 
@@ -45,8 +48,8 @@ class _RootState extends State<Root> {
     return switch (app.phase) {
       BootPhase.starting => const _Splash(),
       BootPhase.failed => _BootError(app: app),
-      BootPhase.ready when !app.adminReady && !app.isClient => const WelcomeScreen(),
-      BootPhase.ready when !app.adminReady => const ConnectionScreen(standalone: true),
+      BootPhase.ready when !app.managesAny && !app.isClient => const WelcomeScreen(),
+      BootPhase.ready when !app.managesAny => const ConnectionScreen(standalone: true),
       BootPhase.ready => const HomeShell(),
     };
   }
@@ -104,20 +107,59 @@ class HomeShell extends StatefulWidget {
 class _HomeShellState extends State<HomeShell> {
   int _index = 0;
   bool? _wasClient;
+  bool? _wasReady;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     // Just accepted an invite: show the connection.
-    final isClient = AppScope.of(context).isClient;
+    final app = AppScope.of(context);
+    final isClient = app.isClient;
     if (_wasClient == false && isClient) _index = 0;
     _wasClient = isClient;
+    // Another managed network with other admin tabs (ready or not): show
+    // its first admin tab.
+    final ready = app.adminReady;
+    if (_wasReady != null && _wasReady != ready) _index = isClient ? 1 : 0;
+    _wasReady = ready;
   }
 
   @override
   Widget build(BuildContext context) {
     final l = context.l;
     final app = AppScope.of(context);
+    // The admin tabs of the active network, made anew when it changes (they
+    // load their own data); a network not ready yet (unfinished setup, a
+    // join waiting, ...) gets one page saying what is left there.
+    final net = app.activeNetwork;
+    final admin = <(Widget, NavigationDestination)>[
+      if (app.adminReady) ...[
+        (
+          ClientsScreen(key: ValueKey('clients.$net')),
+          NavigationDestination(
+            icon: const Icon(Icons.people_outline),
+            selectedIcon: const Icon(Icons.people),
+            label: l.navClients,
+          ),
+        ),
+        (
+          ServersScreen(key: ValueKey('servers.$net')),
+          NavigationDestination(
+            icon: const Icon(Icons.dns_outlined),
+            selectedIcon: const Icon(Icons.dns),
+            label: l.navServers,
+          ),
+        ),
+      ] else
+        (
+          NetworkPendingScreen(key: ValueKey('pending.$net')),
+          NavigationDestination(
+            icon: const Icon(Icons.construction_outlined),
+            selectedIcon: const Icon(Icons.construction),
+            label: l.navNetwork,
+          ),
+        ),
+    ];
     final pages = <(Widget, NavigationDestination)>[
       if (app.isClient)
         (
@@ -128,22 +170,7 @@ class _HomeShellState extends State<HomeShell> {
             label: l.navConnection,
           ),
         ),
-      (
-        const ClientsScreen(),
-        NavigationDestination(
-          icon: const Icon(Icons.people_outline),
-          selectedIcon: const Icon(Icons.people),
-          label: l.navClients,
-        ),
-      ),
-      (
-        const ServersScreen(),
-        NavigationDestination(
-          icon: const Icon(Icons.dns_outlined),
-          selectedIcon: const Icon(Icons.dns),
-          label: l.navServers,
-        ),
-      ),
+      ...admin,
       (
         const SettingsScreen(),
         NavigationDestination(

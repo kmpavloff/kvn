@@ -27,6 +27,10 @@ class TakeoverScreen extends StatefulWidget {
 }
 
 class _TakeoverScreenState extends State<TakeoverScreen> {
+  /// The network this screen works on (named in the title): the one
+  /// active when it opened; the operation stays on it.
+  late final String _network = AppScope.read(context).cluster?.name ?? '';
+
   _Phase _phase = _Phase.intro;
   Operation? _op;
   StreamSubscription<OperationProgress>? _sub;
@@ -105,7 +109,7 @@ class _TakeoverScreenState extends State<TakeoverScreen> {
     return PopScope(
       canPop: _phase != _Phase.running,
       child: Scaffold(
-        appBar: AppBar(title: Text(l.takeoverTitle)),
+        appBar: AppBar(title: NetworkTitle(title: l.takeoverTitle, name: _network, switcher: false)),
         body: SafeArea(
           child: SingleChildScrollView(
             padding: const EdgeInsets.all(24),

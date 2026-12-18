@@ -110,7 +110,7 @@ func TestStorageMigrationLists(t *testing.T) {
 	p.a.must("cluster.state", nil, &ci)
 	cl, _, _ := p.b.accesses.Active()
 	deviceKey, _ := cl.DeviceKeyID()
-	sshPub, _ := os.ReadFile(filepath.Join(p.a.admin.Home.Dir, "cluster_ssh.pub"))
+	sshPub, _ := os.ReadFile(filepath.Join(p.a.admin().Home.Dir, "cluster_ssh.pub"))
 	p.a.Close()
 	p.b.Close()
 	toV2(t, p.dirA, p.keyA)
@@ -234,10 +234,10 @@ func TestStorageMigrationLists(t *testing.T) {
 	if ci2.AdminKey != ci.AdminKey || ci2.ID != ci.ID || !ci2.Root {
 		t.Fatalf("cluster after migration: %+v, before %+v", ci2, ci)
 	}
-	if pub, _ := os.ReadFile(filepath.Join(p.a.admin.Home.Dir, "cluster_ssh.pub")); !bytes.Equal(pub, sshPub) {
+	if pub, _ := os.ReadFile(filepath.Join(p.a.admin().Home.Dir, "cluster_ssh.pub")); !bytes.Equal(pub, sshPub) {
 		t.Fatal("cluster SSH key changed")
 	}
-	if _, pub, err := p.a.admin.Home.ClusterSSH(); err != nil || !bytes.Equal(bytes.TrimSpace(pub), bytes.TrimSpace(sshPub)) {
+	if _, pub, err := p.a.admin().Home.ClusterSSH(); err != nil || !bytes.Equal(bytes.TrimSpace(pub), bytes.TrimSpace(sshPub)) {
 		t.Fatalf("cluster SSH key does not open or differs: %v", err)
 	}
 	p.a.must("client.add", map[string]any{"name": "bob"}, nil)
@@ -287,7 +287,7 @@ func TestStorageMigrationTakeover(t *testing.T) {
 	c.must("cluster.create", map[string]any{"name": "fam"}, nil)
 	var ci clusterInfo
 	c.must("cluster.state", nil, &ci)
-	home := c.admin.Home.Dir
+	home := c.admin().Home.Dir
 	c.Close()
 	toV2(t, dir, key)
 	// As Takeover leaves it after setting the old home aside: admin/ gone,
@@ -298,10 +298,10 @@ func TestStorageMigrationTakeover(t *testing.T) {
 	want := files(t, filepath.Join(dir, "admin.takeover"))
 
 	c = openCore(t, dir, key, nil, agentDir(t))
-	if c.admin.Home.Dir == home {
+	if c.admin().Home.Dir == home {
 		t.Log("same network ID as before (not required)")
 	}
-	got := files(t, c.admin.Home.Dir+".takeover")
+	got := files(t, c.admin().Home.Dir+".takeover")
 	if len(got) != len(want) {
 		t.Fatalf("takeover home: %v, want %v", keys(got), keys(want))
 	}
@@ -310,11 +310,11 @@ func TestStorageMigrationTakeover(t *testing.T) {
 			t.Fatalf("%s changed", k)
 		}
 	}
-	if _, err := os.Stat(c.admin.Home.Dir); !os.IsNotExist(err) {
+	if _, err := os.Stat(c.admin().Home.Dir); !os.IsNotExist(err) {
 		t.Fatalf("the network's home exists: %v", err)
 	}
 	// CheckTakeover sees the finished takeover waiting to be swapped in.
-	if err := c.admin.CheckTakeover(); err != nil {
+	if err := c.admin().CheckTakeover(); err != nil {
 		t.Fatalf("takeover cannot be continued: %v", err)
 	}
 	_, end := c.runOp("cluster.takeover", nil, 30*time.Second)
@@ -323,7 +323,7 @@ func TestStorageMigrationTakeover(t *testing.T) {
 	}
 	var after clusterInfo
 	c.must("cluster.state", nil, &after)
-	if !after.Initialized || after.ID != ci.ID || !strings.HasPrefix(filepath.Base(c.admin.Home.Dir), "n-") {
+	if !after.Initialized || after.ID != ci.ID || !strings.HasPrefix(filepath.Base(c.admin().Home.Dir), "n-") {
 		t.Fatalf("after the continued takeover: %+v", after)
 	}
 }
@@ -373,7 +373,7 @@ func TestStorageV2Written(t *testing.T) {
 	if k, _ := cl.DeviceKeyID(); k != wantKey {
 		t.Fatalf("device key %s, want %s", k, wantKey)
 	}
-	priv, err := p.a.admin.Home.AdminKey()
+	priv, err := p.a.admin().Home.AdminKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,7 +382,7 @@ func TestStorageV2Written(t *testing.T) {
 	if string(state.KeyIDOf(priv.Public().(ed25519.PublicKey))) != ci.ID || ci.AdminKey != ci.ID {
 		t.Fatalf("admin key: %+v", ci)
 	}
-	if _, pub, err := p.a.admin.Home.ClusterSSH(); err != nil || !bytes.Equal(bytes.TrimSpace(pub), bytes.TrimSpace(v2A[filepath.Join("admin", "cluster_ssh.pub")])) {
+	if _, pub, err := p.a.admin().Home.ClusterSSH(); err != nil || !bytes.Equal(bytes.TrimSpace(pub), bytes.TrimSpace(v2A[filepath.Join("admin", "cluster_ssh.pub")])) {
 		t.Fatalf("cluster SSH key: %v", err)
 	}
 	assertSealed(t, p.dirA, keyA)

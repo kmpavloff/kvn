@@ -67,14 +67,19 @@ func Errorf(code, format string, a ...any) error {
 type Reporter struct {
 	d    *Dispatcher
 	opID string
+	tags map[string]string
 	mu   sync.Mutex
 	log  []string
 }
 
+// Tags returns the call's tags (Prepared.Tags); the map must not be
+// changed.
+func (r *Reporter) Tags() map[string]string { return r.tags }
+
 // Log adds a human-readable progress or warning line.
 func (r *Reporter) Log(msg string) {
 	if r.opID != "" {
-		r.d.bus.Emit("operation.progress", map[string]any{"operation_id": r.opID, "log": msg})
+		r.d.bus.Emit("operation.progress", withTags(map[string]any{"operation_id": r.opID, "log": msg}, r.tags))
 		return
 	}
 	r.mu.Lock()
@@ -86,8 +91,18 @@ func (r *Reporter) Log(msg string) {
 // event data, e.g. "step" or "download"). Synchronous calls drop it.
 func (r *Reporter) Progress(kind string, v any) {
 	if r.opID != "" {
-		r.d.bus.Emit("operation.progress", map[string]any{"operation_id": r.opID, kind: v})
+		r.d.bus.Emit("operation.progress", withTags(map[string]any{"operation_id": r.opID, kind: v}, r.tags))
 	}
+}
+
+// withTags adds tags to an event's data (the data's own keys win).
+func withTags(data map[string]any, tags map[string]string) map[string]any {
+	for k, v := range tags {
+		if _, taken := data[k]; !taken && v != "" {
+			data[k] = v
+		}
+	}
+	return data
 }
 
 // Prepared is a validated call, ready to run.
@@ -99,6 +114,22 @@ type Prepared struct {
 	// OperationID is the ID the caller chose for the operation ("":
 	// generated).
 	OperationID string
+	// Tags are added to the response envelope of a synchronous call and to
+	// the data of every event of an operation (and its object in
+	// operation.get): what the call is about, e.g. the managed network
+	// ({"network": "n-...", "cluster_id": "..."}). Empty values are left
+	// out.
+	Tags map[string]string
+	// Done, if set, runs once when the call is over: after Run returns
+	// (before the operation's end event), or when the operation could not
+	// start (busy, closed, a bad operation ID).
+	Done func()
+}
+
+func (p *Prepared) done() {
+	if p.Done != nil {
+		p.Done()
+	}
 }
 
 // Method is one entry of the call table.
@@ -155,6 +186,22 @@ type operation struct {
 	Error      *Error     `json:"error,omitempty"`
 	cancel     context.CancelFunc
 	key        string
+	tags       map[string]string
+}
+
+// MarshalJSON adds the operation's tags (Prepared.Tags) to its object.
+func (op operation) MarshalJSON() ([]byte, error) {
+	type plain operation
+	b, err := json.Marshal(plain(op))
+	if err != nil || len(op.tags) == 0 {
+		return b, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		return nil, err
+	}
+	b2, err := json.Marshal(withTags(m, op.tags))
+	return b2, err
 }
 
 // NewDispatcher returns a dispatcher delivering events to deliver (may be
@@ -198,13 +245,13 @@ func (d *Dispatcher) Context() context.Context { return d.ctx }
 func (d *Dispatcher) Call(method, request string) (response string) {
 	m, ok := d.methods[method]
 	if !ok {
-		return envelope(nil, nil, &Error{Code: CodeUnknownMethod, Message: fmt.Sprintf("unknown method %q", method)})
+		return envelope(nil, nil, &Error{Code: CodeUnknownMethod, Message: fmt.Sprintf("unknown method %q", method)}, nil)
 	}
 	d.mu.Lock()
 	closed := d.closed
 	d.mu.Unlock()
 	if closed {
-		return envelope(nil, nil, &Error{Code: CodeClosed, Message: "the core is closed"})
+		return envelope(nil, nil, &Error{Code: CodeClosed, Message: "the core is closed"}, nil)
 	}
 	var rep *Reporter
 	defer func() {
@@ -213,26 +260,28 @@ func (d *Dispatcher) Call(method, request string) (response string) {
 			if rep != nil {
 				log = rep.log
 			}
-			response = envelope(nil, log, &Error{Code: CodeInternal, Message: fmt.Sprintf("internal error in %s: %v", method, p)})
+			response = envelope(nil, log, &Error{Code: CodeInternal, Message: fmt.Sprintf("internal error in %s: %v", method, p)}, nil)
 		}
 	}()
 	prep, err := m.Prepare([]byte(request))
 	if err != nil {
-		return envelope(nil, nil, d.toError(err))
+		return envelope(nil, nil, d.toError(err), nil)
 	}
 	if m.Long {
 		id, err := d.start(method, prep)
 		if err != nil {
-			return envelope(nil, nil, d.toError(err))
+			prep.done()
+			return envelope(nil, nil, d.toError(err), prep.Tags)
 		}
-		return envelope(map[string]string{"operation_id": id}, nil, nil)
+		return envelope(map[string]string{"operation_id": id}, nil, nil, prep.Tags)
 	}
-	rep = &Reporter{d: d}
+	defer prep.done()
+	rep = &Reporter{d: d, tags: prep.Tags}
 	res, err := prep.Run(d.ctx, rep)
 	if err != nil {
-		return envelope(nil, rep.log, d.toError(err))
+		return envelope(nil, rep.log, d.toError(err), prep.Tags)
 	}
-	return envelope(res, rep.log, nil)
+	return envelope(res, rep.log, nil, prep.Tags)
 }
 
 func (d *Dispatcher) start(method string, prep *Prepared) (string, error) {
@@ -259,12 +308,12 @@ func (d *Dispatcher) start(method string, prep *Prepared) (string, error) {
 		}
 	}
 	ctx, cancel := context.WithCancel(d.ctx)
-	op := &operation{ID: id, Method: method, State: OpRunning, StartedAt: time.Now().UTC(), cancel: cancel, key: prep.Key}
+	op := &operation{ID: id, Method: method, State: OpRunning, StartedAt: time.Now().UTC(), cancel: cancel, key: prep.Key, tags: prep.Tags}
 	d.ops[id] = op
 	if prep.Key != "" {
 		d.keys[prep.Key] = id
 	}
-	d.bus.Emit("operation.started", map[string]any{"operation_id": id, "method": method})
+	d.bus.Emit("operation.started", withTags(map[string]any{"operation_id": id, "method": method}, prep.Tags))
 	d.wg.Add(1)
 	go d.run(ctx, op, prep)
 	return id, nil
@@ -272,7 +321,7 @@ func (d *Dispatcher) start(method string, prep *Prepared) (string, error) {
 
 func (d *Dispatcher) run(ctx context.Context, op *operation, prep *Prepared) {
 	defer d.wg.Done()
-	rep := &Reporter{d: d, opID: op.ID}
+	rep := &Reporter{d: d, opID: op.ID, tags: prep.Tags}
 	var res any
 	var err error
 	func() {
@@ -284,6 +333,7 @@ func (d *Dispatcher) run(ctx context.Context, op *operation, prep *Prepared) {
 		res, err = prep.Run(ctx, rep)
 	}()
 	op.cancel()
+	prep.done()
 	now := time.Now().UTC()
 	d.mu.Lock()
 	delete(d.ops, op.ID)
@@ -303,9 +353,9 @@ func (d *Dispatcher) run(ctx context.Context, op *operation, prep *Prepared) {
 	// Emitted under the lock so that operation.get after the event never
 	// sees the operation running.
 	if err != nil {
-		d.bus.Emit("operation.failed", map[string]any{"operation_id": op.ID, "method": op.Method, "error": op.Error})
+		d.bus.Emit("operation.failed", withTags(map[string]any{"operation_id": op.ID, "method": op.Method, "error": op.Error}, op.tags))
 	} else {
-		d.bus.Emit("operation.done", map[string]any{"operation_id": op.ID, "method": op.Method, "result": res})
+		d.bus.Emit("operation.done", withTags(map[string]any{"operation_id": op.ID, "method": op.Method, "result": res}, op.tags))
 	}
 	d.mu.Unlock()
 }
@@ -432,21 +482,20 @@ func (d *Dispatcher) toError(err error) *Error {
 	return &Error{Code: code, Message: err.Error()}
 }
 
-func envelope(result any, log []string, e *Error) string {
-	var v struct {
-		Result any      `json:"result,omitempty"`
-		Error  *Error   `json:"error,omitempty"`
-		Log    []string `json:"log,omitempty"`
+func envelope(result any, log []string, e *Error, tags map[string]string) string {
+	v := map[string]any{}
+	if len(log) > 0 {
+		v["log"] = log
 	}
-	v.Log = log
 	if e != nil {
-		v.Error = e
+		v["error"] = e
 	} else {
 		if result == nil {
 			result = struct{}{}
 		}
-		v.Result = result
+		v["result"] = result
 	}
+	withTags(v, tags)
 	b, err := json.Marshal(v)
 	if err != nil {
 		b, _ = json.Marshal(map[string]any{"error": &Error{Code: CodeInternal, Message: "encode response: " + err.Error()}})

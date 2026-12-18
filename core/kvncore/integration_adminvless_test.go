@@ -94,11 +94,11 @@ func itBlockSSH(t *testing.T, v *itVPS, block bool) {
 // returns the raw answer.
 func itAdminVLESS(t *testing.T, a *testCore, v *itVPS, nodeID, path string) string {
 	t.Helper()
-	priv, err := a.admin.Home.AdminKey()
+	priv, err := a.admin().Home.AdminKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	rep, err := a.admin.Home.Replica()
+	rep, err := a.admin().Home.Replica()
 	if err != nil {
 		t.Fatal(err)
 	}

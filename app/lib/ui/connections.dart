@@ -4,8 +4,12 @@ import '../core/models.dart';
 import '../l10n/app_localizations.dart';
 import '../state/app_controller.dart';
 import 'accept_invite.dart';
+import 'admin_join.dart';
 import 'common.dart';
+import 'create_cluster.dart';
 import 'format.dart';
+import 'networks.dart';
+import 'recover.dart';
 import 'theme.dart';
 
 /// The network name of a connection (or a word for a damaged one).
@@ -45,11 +49,28 @@ Future<void> switchToAccess(BuildContext context, AccessEntry a) async {
   if (done == true && context.mounted) showMessage(context, l.connectionsSwitched(name));
 }
 
-/// "Connections": every network this device can connect through, the one
-/// in use marked, with a status (the others' as of their last check; they
-/// are checked when the screen opens). Tap: use it (a question only while
-/// the VPN is on); the menu: check now, remove (with a question); at the
-/// bottom: add one by invitation.
+/// One row of the networks list: a network of this device with its
+/// role(s) in it: a connection through it ([access]), the admin role
+/// ([managed]), or both (linked by cluster ID).
+class _NetworkRow {
+  _NetworkRow({this.access, this.managed});
+
+  AccessEntry? access;
+  ManagedNetwork? managed;
+}
+
+/// Every network of this device in one list (issue #17): the ones it
+/// connects through ([AccessEntry], `profile.list`) and the ones it
+/// manages ([ManagedNetwork], `cluster.list`), one row per network with
+/// its roles (a connection, and/or main device, co-owner, helper). The
+/// connection in use and the managed network shown in the admin tabs
+/// are marked. Tap: connect through it (a question only while the VPN is
+/// on), or manage it if there is no connection; the menu: connect through
+/// it, manage it, connect this device, continue an unfinished setup or
+/// join, check now, remove the connection, stop managing; at the bottom:
+/// add by invitation, create a network, join one as an administrator,
+/// restore control of one. The connections not in use are checked when
+/// the screen opens.
 class ConnectionsScreen extends StatefulWidget {
   const ConnectionsScreen({super.key});
 
@@ -99,11 +120,39 @@ class _ConnectionsScreenState extends State<ConnectionsScreen> {
     if (done == true && mounted) showMessage(context, l.connectionsRemoved);
   }
 
+  Future<void> _continue(ManagedNetwork n) async {
+    if (!await switchNetwork(context, n) || !mounted) return;
+    final now = AppScope.read(context).activeManaged ?? n;
+    continueNetwork(context, now);
+  }
+
+  /// The rows: each connection, with the managed network of the same
+  /// cluster ID next to it; then the managed networks without one.
+  List<_NetworkRow> _rows(AppController app) {
+    final rows = <_NetworkRow>[];
+    final linked = <String>{};
+    for (final a in app.accesses) {
+      final cid = a.state?.clusterId ?? '';
+      final m = cid.isEmpty
+          ? null
+          : app.networks.where((n) => n.clusterId == cid && !linked.contains(n.id)).firstOrNull;
+      if (m != null) linked.add(m.id);
+      rows.add(_NetworkRow(access: a, managed: m));
+    }
+    for (final n in app.networks) {
+      if (!linked.contains(n.id)) rows.add(_NetworkRow(managed: n));
+    }
+    return rows;
+  }
+
+  void _push(Widget screen) => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => screen));
+
   @override
   Widget build(BuildContext context) {
     final l = context.l;
     final app = AppScope.of(context);
-    final list = app.accesses;
+    final rows = _rows(app);
+    final several = app.networks.length > 1;
     return Scaffold(
       appBar: AppBar(
         title: Text(l.connectionsTitle),
@@ -126,26 +175,59 @@ class _ConnectionsScreenState extends State<ConnectionsScreen> {
                 children: [
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                    child: Text(list.isEmpty ? l.connectionsEmpty : l.connectionsIntro),
+                    child: Text(rows.isEmpty ? l.connectionsEmpty : l.connectionsIntro),
                   ),
-                  for (final a in list)
-                    _AccessTile(
-                      access: a,
-                      yours: app.isAdmin && a.state != null && a.state!.clusterId == app.cluster?.id,
-                      onTap: () => switchToAccess(context, a),
-                      onCheck: () => _check(a),
-                      onRemove: () => _remove(a),
+                  for (final r in rows)
+                    _NetworkTile(
+                      access: r.access,
+                      managed: r.managed,
+                      managingMarked: several,
+                      canConnectSelf: (n) => n.usable && n.servers > 0 && !_hasLiveAccess(app, n.clusterId),
+                      onUse: r.access == null ? null : () => switchToAccess(context, r.access!),
+                      onManage: r.managed == null ? null : () => switchNetwork(context, r.managed!),
+                      onConnectSelf: r.managed == null ? null : () => connectSelfTo(context, r.managed!),
+                      onContinue: r.managed == null ? null : () => _continue(r.managed!),
+                      onCheck: r.access == null ? null : () => _check(r.access!),
+                      onRemove: r.access == null ? null : () => _remove(r.access!),
+                      onLeave: r.managed == null ? null : () => leaveNetwork(context, r.managed!),
                     ),
                   Padding(
-                    padding: const EdgeInsets.all(16),
+                    padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
                     child: OutlinedButton.icon(
                       key: const Key('connections.add'),
-                      onPressed: () =>
-                          Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AcceptInviteScreen())),
+                      onPressed: () => _push(const AcceptInviteScreen()),
                       icon: const Icon(Icons.add),
                       label: Text(l.connectionsAdd),
                     ),
                   ),
+                  if (app.networksSupported) ...[
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                      child: OutlinedButton.icon(
+                        key: const Key('networks.create'),
+                        onPressed: () => _push(const CreateClusterScreen(another: true)),
+                        icon: const Icon(Icons.dns_outlined),
+                        label: Text(app.networks.isEmpty ? l.networkCreate : l.networkCreateAnother),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+                      child: OutlinedButton.icon(
+                        key: const Key('networks.join'),
+                        onPressed: () => _push(const AdminJoinScreen(another: true)),
+                        icon: const Icon(Icons.add_moderator_outlined),
+                        label: Text(l.networkJoin),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+                      child: TextButton(
+                        key: const Key('networks.recover'),
+                        onPressed: () => _push(RecoverScreen(add: app.isAdmin)),
+                        child: Text(l.networkRecover),
+                      ),
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -156,78 +238,132 @@ class _ConnectionsScreenState extends State<ConnectionsScreen> {
   }
 }
 
-class _AccessTile extends StatelessWidget {
-  const _AccessTile({
+/// This device has a connection through the network [clusterId] that has
+/// not ended.
+bool _hasLiveAccess(AppController app, String clusterId) =>
+    app.accesses.any((a) => a.state != null && a.state!.clusterId == clusterId && a.state!.state != 'revoked');
+
+class _NetworkTile extends StatelessWidget {
+  const _NetworkTile({
     required this.access,
-    required this.yours,
-    required this.onTap,
+    required this.managed,
+    required this.managingMarked,
+    required this.canConnectSelf,
+    required this.onUse,
+    required this.onManage,
+    required this.onConnectSelf,
+    required this.onContinue,
     required this.onCheck,
     required this.onRemove,
+    required this.onLeave,
   });
 
-  final AccessEntry access;
-  final bool yours;
-  final VoidCallback onTap;
-  final VoidCallback onCheck;
-  final VoidCallback onRemove;
+  final AccessEntry? access;
+  final ManagedNetwork? managed;
+
+  /// Mark the managed network the admin tabs show (with several).
+  final bool managingMarked;
+  final bool Function(ManagedNetwork n) canConnectSelf;
+  final VoidCallback? onUse;
+  final VoidCallback? onManage;
+  final VoidCallback? onConnectSelf;
+  final VoidCallback? onContinue;
+  final VoidCallback? onCheck;
+  final VoidCallback? onRemove;
+  final VoidCallback? onLeave;
 
   @override
   Widget build(BuildContext context) {
     final l = context.l;
     final p = KvnTokens.of(context).palette;
     final a = access;
-    final s = a.state;
+    final m = managed;
+    final s = a?.state;
     final lines = <String>[];
-    if (s == null) {
+    if (a != null && s == null) {
       lines.add(l.connectionsDamagedText);
-    } else {
+    } else if (s != null) {
       final who = [s.clientName, s.deviceName].where((x) => x.isNotEmpty).join(' · ');
       if (who.isNotEmpty) lines.add(who);
-      if (!a.active && s.updatedAt != null) lines.add(l.connectionsAsOf(formatDateTime(l, s.updatedAt!)));
+      if (!a!.active && s.updatedAt != null) lines.add(l.connectionsAsOf(formatDateTime(l, s.updatedAt!)));
     }
-    final status = s == null ? (l.connectionsDamaged, Tone.bad) : accessStatus(l, s);
+    final name = a != null ? accessName(l, a) : managedName(l, m!);
+    final chips = <Widget>[
+      if (s != null) ...[
+        StatusChip(label: l.networkConnection, tone: Tone.neutral),
+        StatusChip(label: accessStatus(l, s).$1, tone: accessStatus(l, s).$2),
+      ],
+      if (a != null && a.active)
+        StatusChip(key: const Key('connections.inUse'), label: l.connectionsInUse, tone: Tone.good),
+      if (m != null) StatusChip(key: Key('networks.role.${m.id}'), label: managedStatus(l, m), tone: managedTone(m)),
+      if (m != null && m.active && managingMarked)
+        StatusChip(key: const Key('networks.managing'), label: l.networkManaging, tone: Tone.good),
+    ];
+    final unfinished = m != null && (m.setupUnfinished || (m.state != 'ready' && m.state != 'damaged'));
+    final items = <PopupMenuEntry<String>>[
+      if (s != null && !a!.active) PopupMenuItem(value: 'use', child: Text(l.connectionsUse)),
+      if (m != null && !m.active && (m.ready || m.state == 'damaged'))
+        PopupMenuItem(key: Key('networks.manage.${m.id}'), value: 'manage', child: Text(l.networkManage)),
+      if (m != null && canConnectSelf(m))
+        PopupMenuItem(key: Key('networks.connectSelf.${m.id}'), value: 'connectSelf', child: Text(l.connectSelfTitle)),
+      if (unfinished)
+        PopupMenuItem(key: Key('networks.continue.${m.id}'), value: 'continue', child: Text(l.networkContinue)),
+      if (s != null) PopupMenuItem(value: 'check', child: Text(l.connectionsCheck)),
+      if (a != null)
+        PopupMenuItem(key: Key('connections.remove.${a.id}'), value: 'remove', child: Text(l.connectionsRemove)),
+      if (m != null && m.state != 'takeover' && m.state != 'damaged')
+        PopupMenuItem(
+          key: Key('networks.leave.${m.id}'),
+          value: 'leave',
+          child: Text(switch (m) {
+            _ when m.state == 'joining' => l.joinCancelAction,
+            _ when unfinished => l.networkDrop,
+            _ => l.networkLeave,
+          }),
+        ),
+    ];
+    final VoidCallback? tap = switch (a) {
+      final AccessEntry x when x.state != null && !x.active => onUse,
+      null when m != null && !m.active && unfinished => onContinue,
+      null when m != null && !m.active => onManage,
+      _ => null,
+    };
+    final inUse = a?.active == true || (a == null && m != null && m.active);
     return ListTile(
-      key: Key('connections.item.${a.id}'),
-      selected: a.active,
-      onTap: s == null || a.active ? null : onTap,
+      key: Key(a != null ? 'connections.item.${a.id}' : 'networks.item.${m!.id}'),
+      selected: a?.active == true,
+      onTap: tap,
       leading: Icon(
-        a.active ? Icons.radio_button_checked : Icons.radio_button_unchecked,
-        color: a.active ? p.primary : p.muted,
+        a == null
+            ? (m!.active ? Icons.admin_panel_settings : Icons.admin_panel_settings_outlined)
+            : (a.active ? Icons.radio_button_checked : Icons.radio_button_unchecked),
+        color: inUse ? p.primary : p.muted,
       ),
-      title: Row(
-        children: [
-          Flexible(child: Text(accessName(l, a), overflow: TextOverflow.ellipsis)),
-          if (yours) ...[const SizedBox(width: 8), StatusChip(label: l.connectionsYours, tone: Tone.neutral)],
-        ],
-      ),
+      title: Text(name, overflow: TextOverflow.ellipsis),
       subtitle: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           for (final line in lines) Text(line),
           const SizedBox(height: 4),
-          Wrap(
-            spacing: 8,
-            children: [
-              if (s != null) StatusChip(label: status.$1, tone: status.$2),
-              if (a.active) StatusChip(key: const Key('connections.inUse'), label: l.connectionsInUse, tone: Tone.good),
-            ],
-          ),
+          Wrap(spacing: 8, runSpacing: 4, children: chips),
         ],
       ),
       isThreeLine: true,
-      trailing: PopupMenuButton<String>(
-        key: Key('connections.menu.${a.id}'),
-        onSelected: (v) => switch (v) {
-          'use' => onTap(),
-          'check' => onCheck(),
-          _ => onRemove(),
-        },
-        itemBuilder: (_) => [
-          if (s != null && !a.active) PopupMenuItem(value: 'use', child: Text(l.connectionsUse)),
-          if (s != null) PopupMenuItem(value: 'check', child: Text(l.connectionsCheck)),
-          PopupMenuItem(key: Key('connections.remove.${a.id}'), value: 'remove', child: Text(l.connectionsRemove)),
-        ],
-      ),
+      trailing: items.isEmpty
+          ? null
+          : PopupMenuButton<String>(
+              key: Key(a != null ? 'connections.menu.${a.id}' : 'networks.menu.${m!.id}'),
+              onSelected: (v) => switch (v) {
+                'use' => onUse?.call(),
+                'manage' => onManage?.call(),
+                'connectSelf' => onConnectSelf?.call(),
+                'continue' => onContinue?.call(),
+                'check' => onCheck?.call(),
+                'remove' => onRemove?.call(),
+                _ => onLeave?.call(),
+              },
+              itemBuilder: (_) => items,
+            ),
     );
   }
 }

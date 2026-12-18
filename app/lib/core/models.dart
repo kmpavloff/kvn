@@ -107,6 +107,66 @@ class RecoveryState {
 /// The role of an admin key (docs/CORE-API.md, `admin.list`).
 enum AdminRole { main, coOwner, helper }
 
+/// An entry of `cluster.list`: a network this device manages (or is on
+/// its way to managing).
+class ManagedNetwork {
+  ManagedNetwork.fromJson(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      active = j['active'] == true,
+      state = _str(j['state']),
+      clusterId = _str(j['cluster_id']),
+      name = _str(j['name']),
+      role = switch (j['role']) {
+        'main' => AdminRole.main,
+        'co_owner' => AdminRole.coOwner,
+        'helper' => AdminRole.helper,
+        _ => null,
+      },
+      servers = _int(j['servers']),
+      clients = _int(j['clients']),
+      devices = _int(j['devices']),
+      ssh = j['ssh'] == true,
+      setupUnfinished = j['setup_unfinished'] == true,
+      takeover = j['takeover'] == true,
+      recovery = j['recovery'] is Map ? RecoveryState.fromJson((j['recovery'] as Map).cast<String, dynamic>()) : null,
+      join = j['join'] is Map ? JoinState.fromJson((j['join'] as Map).cast<String, dynamic>()) : null,
+      errorCode = _str((j['error'] as Map?)?['code']);
+
+  /// The ID in the list (`n-…`): stays while the network is listed.
+  final String id;
+  final bool active;
+
+  /// `ready`, `joining`, `recovering`, `takeover`, `damaged`.
+  final String state;
+  final String clusterId;
+  final String name;
+
+  /// This device's role in a `ready` network.
+  final AdminRole? role;
+  final int servers;
+  final int clients;
+  final int devices;
+  final bool ssh;
+
+  /// Made here and still without a server, person or device (issue #16:
+  /// no admin tabs for it, "Continue setting up").
+  final bool setupUnfinished;
+
+  /// "Become the main device" did not finish.
+  final bool takeover;
+  final RecoveryState? recovery;
+  final JoinState? join;
+  final String errorCode;
+
+  bool get ready => state == 'ready';
+
+  /// Usable for admin work: ready and set up.
+  bool get usable => ready && !setupUnfinished;
+
+  static List<ManagedNetwork> listFrom(Map<String, dynamic> j) =>
+      _list(j['networks']).map(ManagedNetwork.fromJson).toList();
+}
+
 /// An entry of `admin.list`.
 class AdminKeyInfo {
   AdminKeyInfo.fromJson(Map<String, dynamic> j)
@@ -327,7 +387,8 @@ class OverwriteNote {
       name = _str(j['name']),
       deleted = j['deleted'] == true,
       by = _str(j['by']),
-      byName = _str(j['by_name']);
+      byName = _str(j['by_name']),
+      network = _str(j['network']);
 
   /// `client`, `policy`, `device`, `node`, `cluster`.
   final String kind;
@@ -337,6 +398,10 @@ class OverwriteNote {
   final String by;
   final String byName;
   final DateTime time;
+
+  /// The managed network of the call that noticed it (empty with a core
+  /// before issue #17): shown only on that network's screens.
+  final String network;
 }
 
 /// An entry of `server.list`.

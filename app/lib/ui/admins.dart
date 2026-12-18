@@ -109,7 +109,7 @@ class _AdminsScreenState extends State<AdminsScreen> with Loading<AdminsScreen, 
     final root = role == AdminRole.main;
     return Scaffold(
       appBar: AppBar(
-        title: Text(l.adminsTitle),
+        title: NetworkTitle(title: l.adminsTitle),
         actions: [IconButton(tooltip: l.refresh, onPressed: loading ? null : reload, icon: const Icon(Icons.refresh))],
       ),
       body: SafeArea(

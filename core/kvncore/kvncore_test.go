@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"kvn/core/internal/fakenode"
+	"kvn/internal/adminops"
 	"kvn/internal/model"
 )
 
@@ -132,13 +133,24 @@ func openCore(t *testing.T, dir string, key []byte, node *fakenode.Node, agents 
 		t.Fatalf("open: %v", err)
 	}
 	if node != nil {
-		c.admin.Provision = node.Provision
-		c.admin.Connect = node.Connect
+		c.nets.setSetup(func(a *adminops.Admin) {
+			a.Provision = node.Provision
+			a.Connect = node.Connect
+		})
 		c.accesses.SetTunnel(node.Tunnel)
 	}
 	tc := &testCore{Core: c, t: t, rec: rec, dir: dir}
 	t.Cleanup(c.Close)
 	return tc
+}
+
+// admin is the active managed network's Admin.
+func (c *Core) admin() *adminops.Admin {
+	_, a, err := c.nets.active()
+	if err != nil {
+		panic(err)
+	}
+	return a
 }
 
 type envelope struct {
@@ -305,7 +317,6 @@ func TestAdminFlow(t *testing.T) {
 	if !ci.Initialized || ci.Name != "fam" || !ci.Root || ci.ID == "" {
 		t.Fatalf("cluster: %+v", ci)
 	}
-	a.fails("cluster.create", map[string]any{"name": "again"}, "already_initialized")
 
 	// server.add: an operation with step events, in order.
 	id, end := a.runOp("server.add", map[string]any{"operation_id": "add-1", "host": "vps.example", "password": "pw-not-checked-here", "name": "vps1"}, 30*time.Second)
@@ -663,7 +674,7 @@ func TestAdminFlow(t *testing.T) {
 	}
 	// The private keys are sealed on disk.
 	for _, f := range []string{"admin.key", "cluster_ssh"} {
-		raw, err := os.ReadFile(filepath.Join(a.admin.Home.Dir, f))
+		raw, err := os.ReadFile(filepath.Join(a.admin().Home.Dir, f))
 		if err != nil || !bytes.HasPrefix(raw, []byte("KVNSEAL1")) {
 			t.Fatalf("%s is not sealed: %v", f, err)
 		}
@@ -797,7 +808,7 @@ func TestErrorCodes(t *testing.T) {
 	a.fails("device.add", map[string]any{"client": "solo", "invite": true}, "no_servers")
 	a.fails("device.add", map[string]any{"client": "solo", "type": "toaster"}, "bad_request")
 	a.fails("client.add", map[string]any{"name": "neg", "max_devices": -1}, "bad_request")
-	a.fails("cluster.recover", map[string]any{"host": "h"}, "already_initialized")
+	a.fails("cluster.recover", map[string]any{}, "bad_request")
 	a.fails("server.add", map[string]any{"password": "x"}, "bad_request")
 	a.fails("server.add", map[string]any{"host": "h", "identity_pem": "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n"}, "bad_request")
 	a.fails("server.remove", map[string]any{"name": "nope"}, "not_found")
@@ -805,7 +816,7 @@ func TestErrorCodes(t *testing.T) {
 	a.fails("xray.prepare", map[string]any{"arch": []string{"mips"}}, "bad_request")
 	// server.add without agent binaries: the operation fails with a code.
 	node := fakenode.New(t)
-	a.admin.Provision, a.admin.Connect = node.Provision, node.Connect
+	a.admin().Provision, a.admin().Connect = node.Provision, node.Connect
 	_, end := a.runOp("server.add", map[string]any{"host": "h"}, 10*time.Second)
 	if o := decodeEnd(t, end); o.Error == nil || o.Error.Code != "agent_binary_missing" {
 		t.Fatalf("server.add without agents: %s", end.Raw)
@@ -828,4 +839,34 @@ func TestErrorCodes(t *testing.T) {
 	if _, err := Open(fmt.Sprintf(`{"base_dir": %q}`, t.TempDir()), make([]byte, 16), nil); err == nil || !strings.Contains(err.Error(), `"bad_request"`) {
 		t.Fatalf("short key: %v", err)
 	}
+}
+
+// networkList is the result of cluster.list.
+type networkList struct {
+	Active   string `json:"active"`
+	Networks []struct {
+		ID              string    `json:"id"`
+		Active          bool      `json:"active"`
+		AddedAt         time.Time `json:"added_at"`
+		State           string    `json:"state"`
+		ClusterID       string    `json:"cluster_id"`
+		Name            string    `json:"name"`
+		Role            string    `json:"role"`
+		Servers         int       `json:"servers"`
+		Clients         int       `json:"clients"`
+		SSH             bool      `json:"ssh"`
+		SetupUnfinished bool      `json:"setup_unfinished"`
+		Takeover        bool      `json:"takeover"`
+		Join            *struct {
+			ClusterID string `json:"cluster_id"`
+			Request   string `json:"request"`
+		} `json:"join"`
+		Recovery *struct {
+			OldClusterID string `json:"old_cluster_id"`
+		} `json:"recovery"`
+		OldClusterID string `json:"old_cluster_id"`
+		Error        *struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	} `json:"networks"`
 }

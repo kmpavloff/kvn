@@ -5,12 +5,24 @@ import 'dart:typed_data';
 import 'package:kvn_app/core/transport.dart';
 import 'package:kvn_app/platform.dart';
 
-/// An error a fake method returns.
+/// An error a fake method returns ([network]: the managed network the
+/// call was about, as the core tags it).
 class FakeError implements Exception {
-  FakeError(this.code, [this.message = '']);
+  FakeError(this.code, [this.message = '', this.network = '']);
 
   final String code;
   final String message;
+  final String network;
+}
+
+/// A result tagged with the managed network it is about (`network`,
+/// `cluster_id` of the envelope, issue #17).
+class FakeTagged {
+  FakeTagged(this.result, this.network, [this.clusterId = '']);
+
+  final Object? result;
+  final String network;
+  final String clusterId;
 }
 
 typedef FakeMethod = FutureOr<Object?> Function(Map<String, dynamic> request);
@@ -58,10 +70,18 @@ class FakeTransport implements CoreTransport {
     }
     try {
       final r = await fn(req);
+      if (r is FakeTagged) {
+        return jsonEncode({
+          'result': r.result ?? {},
+          'network': r.network,
+          if (r.clusterId.isNotEmpty) 'cluster_id': r.clusterId,
+        });
+      }
       return jsonEncode({'result': r ?? {}});
     } on FakeError catch (e) {
       return jsonEncode({
         'error': {'code': e.code, 'message': e.message},
+        if (e.network.isNotEmpty) 'network': e.network,
       });
     }
   }

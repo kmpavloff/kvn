@@ -323,7 +323,7 @@ func TestIntegrationCoreSecondAdmin(t *testing.T) {
 	}
 	replicaSet := func(c *testCore) map[string]string {
 		t.Helper()
-		rep, err := c.admin.Home.Replica()
+		rep, err := c.admin().Home.Replica()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -331,7 +331,7 @@ func TestIntegrationCoreSecondAdmin(t *testing.T) {
 	}
 	sshLine := func(c *testCore) string {
 		t.Helper()
-		_, line, err := c.admin.Home.ClusterSSH()
+		_, line, err := c.admin().Home.ClusterSSH()
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -26,10 +26,10 @@ import (
 func TestCoreSecondAdmin(t *testing.T) {
 	byHost := map[string]*fakenode.Node{"vps1.invalid": fakenode.New(t), "vps2.invalid": fakenode.New(t)}
 	a := openCore(t, filepath.Join(t.TempDir(), "admin"), newKey(), nil, agentDir(t))
-	a.admin.Provision = func(ctx context.Context, cfg provision.Config) (*provision.Result, error) {
+	a.admin().Provision = func(ctx context.Context, cfg provision.Config) (*provision.Result, error) {
 		return byHost[cfg.Target.Host].Provision(ctx, cfg)
 	}
-	a.admin.Connect = func(ctx context.Context, srv admin.Server) (*adminops.Session, error) {
+	a.admin().Connect = func(ctx context.Context, srv admin.Server) (*adminops.Session, error) {
 		return byHost[srv.Host].Connect(ctx, srv)
 	}
 	a.must("cluster.create", map[string]any{"name": "fam"}, nil)
@@ -42,11 +42,11 @@ func TestCoreSecondAdmin(t *testing.T) {
 	// From here the main app goes inside VLESS, as in the product (SSH is
 	// the fallback).
 	cl := fakenode.NewCluster(byHost["vps1.invalid"], byHost["vps2.invalid"])
-	a.admin.Connect = nil
-	a.admin.SSHConnect = func(ctx context.Context, srv admin.Server) (*adminops.Session, error) {
+	a.admin().Connect = nil
+	a.admin().SSHConnect = func(ctx context.Context, srv admin.Server) (*adminops.Session, error) {
 		return byHost[srv.Host].Connect(ctx, srv)
 	}
-	a.admin.Tunnel = cl.AdminTunnel
+	a.admin().Tunnel = cl.AdminTunnel
 	a.must("client.add", map[string]any{"name": "alice"}, nil)
 
 	var pair struct {
@@ -73,8 +73,8 @@ func TestCoreSecondAdmin(t *testing.T) {
 
 	dirB, keyB := filepath.Join(t.TempDir(), "b"), newKey()
 	b := openCore(t, dirB, keyB, nil, "")
-	b.admin.Tunnel = cl.AdminTunnel
-	b.admin.JoinPollInterval = 20 * time.Millisecond
+	b.admin().Tunnel = cl.AdminTunnel
+	b.admin().JoinPollInterval = 20 * time.Millisecond
 	var li struct {
 		ClusterID   string `json:"cluster_id"`
 		ClusterName string `json:"cluster_name"`
@@ -112,7 +112,13 @@ func TestCoreSecondAdmin(t *testing.T) {
 	if st.Initialized || st.Join == nil || st.Join.Request != ji.Request || st.Join.ClusterName != "fam" {
 		t.Fatalf("cluster.state while joining: %+v", st)
 	}
-	b.fails("cluster.create", map[string]any{"name": "x"}, "busy")
+	// The join is a list entry of its own, the active one.
+	var nl networkList
+	b.must("cluster.list", nil, &nl)
+	if len(nl.Networks) != 1 || nl.Networks[0].State != "joining" || !nl.Networks[0].Active || nl.Networks[0].Name != "fam" ||
+		nl.Networks[0].Join == nil {
+		t.Fatalf("cluster.list while joining: %+v", nl)
+	}
 
 	// The wait, as an operation, with its progress.
 	b.must("admin.join_wait", map[string]any{"operation_id": "join-1"}, nil)
@@ -218,7 +224,7 @@ func TestCoreSecondAdmin(t *testing.T) {
 	if a.must("cluster.state", nil, &renamed); renamed.Name != "Семья" {
 		t.Fatalf("the main app after a sync: %+v", renamed)
 	}
-	if cfg, _ := b.admin.Home.Config(); cfg.ClusterName != "Семья" {
+	if cfg, _ := b.admin().Home.Config(); cfg.ClusterName != "Семья" {
 		t.Fatalf("the helper's config: %+v", cfg)
 	}
 	for _, bad := range []string{"", " fam", "fam ", "a\x00b", "a\u200bb", strings.Repeat("я", 17)} {
@@ -228,7 +234,7 @@ func TestCoreSecondAdmin(t *testing.T) {
 	b.fails("admin.join", map[string]any{"link": pair.Link}, "already_initialized")
 
 	// The main app's invites are sealed with the rest of its data.
-	raw, err := os.ReadFile(filepath.Join(a.admin.Home.Dir, "pairings.json"))
+	raw, err := os.ReadFile(filepath.Join(a.admin().Home.Dir, "pairings.json"))
 	if err != nil || !secret.IsSealed(raw) {
 		t.Fatalf("pairings.json not sealed: %v", err)
 	}
@@ -293,7 +299,7 @@ func TestCoreSecondAdmin(t *testing.T) {
 	b.must("admin.join", map[string]any{"link": pair.Link, "name": "Pixel"}, nil)
 	b.must("admin.join_cancel", nil, nil)
 	b.fails("admin.join_cancel", nil, "not_found")
-	if _, err := os.Stat(filepath.Join(b.admin.Home.Dir, "join.key")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(b.admin().Home.Dir, "join.key")); !os.IsNotExist(err) {
 		t.Fatalf("join.key left: %v", err)
 	}
 	var pc struct {

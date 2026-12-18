@@ -251,7 +251,7 @@ void main() {
     expect(find.text('This is not an administrator invitation. It starts with kvn://a/.'), findsOneWidget);
   });
 
-  testWidgets('an unfinished setup is dropped (asked first) before joining', (tester) async {
+  testWidgets('an unfinished setup stays (a network of its own) when joining another', (tester) async {
     final world = _World()
       ..cluster = {...clusterJson(initialized: true), 'name': 'mine'};
     final (w, _, c) = await _start(tester, world);
@@ -270,10 +270,10 @@ void main() {
     await tester.pumpAndSettle();
     await _tapKey(tester, 'join.start');
     await tester.pumpAndSettle();
-    expect(find.text('Drop the unfinished setup?'), findsOneWidget);
-    await tester.tap(find.text('Drop it'));
-    await tester.pumpAndSettle();
-    expect(w.t.requestsOf('admin.leave').single, {'force': true});
+    // The core adds the joined network next to the unfinished one: nothing
+    // is dropped, nothing asked.
+    expect(find.text('Drop the unfinished setup?'), findsNothing);
+    expect(w.t.requestsOf('admin.leave'), isEmpty);
     expect(w.t.requestsOf('admin.join'), hasLength(1));
   });
 

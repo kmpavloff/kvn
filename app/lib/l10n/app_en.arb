@@ -493,7 +493,7 @@
   "dataDamagedAdmin": "The data of the network this app manages is damaged or was changed. Nothing was deleted. To manage the network again, recover control of it through one of its servers: the damaged data is kept aside.",
   "dataDamagedProfile": "The connection profile is damaged or was changed. Ask the network's admin for a new invite (“New invite (reinstall)” in the device menu) and accept it.",
   "errNotInitialized": "Set up your network first.",
-  "errAlreadyInitialized": "This app already manages a network.",
+  "errAlreadyInitialized": "This device already manages this network.",
   "errClientRevoked": "This person is turned off for good.",
   "errDeviceLimit": "This person already has as many devices as allowed. Raise the limit or remove a device.",
   "errNoServers": "There is no working server yet: invites need one.",
@@ -2052,8 +2052,8 @@
       }
     }
   },
-  "connectionsTitle": "Connections",
-  "connectionsIntro": "Networks this device can connect through. The VPN goes through the one in use.",
+  "connectionsTitle": "Networks",
+  "connectionsIntro": "Every network of this device: the ones it connects through and the ones it manages. The VPN goes through the connection in use.",
   "connectionsInUse": "In use",
   "connectionsAsOf": "as of {time}",
   "@connectionsAsOf": {
@@ -2063,11 +2063,11 @@
       }
     }
   },
-  "connectionsUse": "Use this network",
+  "connectionsUse": "Connect through this network",
   "connectionsCheck": "Check now",
   "connectionsRemove": "Remove from this device",
   "connectionsAdd": "Add by invitation",
-  "connectionsEmpty": "No connections yet. Add one with an invitation.",
+  "connectionsEmpty": "No networks yet. Add a connection with an invitation, or set up your own network.",
   "connectionsDamaged": "This connection cannot be read",
   "connectionsDamagedText": "Its data on this device is damaged. Remove it; to connect again, ask for a new invitation.",
   "connectionsStateOk": "Works",
@@ -2129,8 +2129,8 @@
   },
   "connectionChange": "Change",
   "connectionsSheetTitle": "Connect through",
-  "connectionsAll": "All connections",
-  "settingsConnectionsText": "Networks this device connects through",
+  "connectionsAll": "All networks",
+  "settingsConnectionsText": "The networks this device connects through and manages",
   "foreignAccessUse": "Use “{own}”",
   "@foreignAccessUse": {
     "placeholders": {
@@ -2150,5 +2150,88 @@
       }
     }
   },
-  "renameNetworkInvalid": "The name is empty or too long."
+  "renameNetworkInvalid": "The name is empty or too long.",
+  "navNetwork": "Network",
+  "networkUnnamed": "Network without a name",
+  "networkConnection": "Connection",
+  "networkManaging": "Managing now",
+  "networkStateJoining": "Waiting for confirmation",
+  "networkStateUnfinished": "Not set up yet",
+  "networkStateRecovering": "Restoring not finished",
+  "networkStateTakeover": "Becoming the main device not finished",
+  "networkStateDamaged": "Data on this device is damaged",
+  "networkManage": "Manage this network",
+  "networkContinue": "Continue",
+  "networkDrop": "Drop this network",
+  "networkLeave": "Stop managing it on this device",
+  "networkLeaveTitle": "Stop managing “{network}” here?",
+  "@networkLeaveTitle": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "networkLeaveMainText": "This device is the main one in “{network}”: without it nobody can add or remove administrator devices there. Its data is set aside, not deleted; nothing on the servers changes, and the VPN keeps working for everyone. Your other networks stay.",
+  "@networkLeaveMainText": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "networkDropText": "The network “{network}” was started on this device but has no server yet. It is set aside; your other networks stay.",
+  "@networkDropText": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "networkDropRecoveryText": "Restoring control did not finish: some servers may already be on this device’s new key. Drop it only if you will not finish it. Its data is set aside, not deleted.",
+  "networkLeft": "This device no longer manages “{network}”",
+  "@networkLeft": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "networkSwitched": "Now managing “{network}”",
+  "@networkSwitched": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "networkSwitch": "Switch the network",
+  "networkSheetTitle": "Which network to manage",
+  "networkCreate": "Create a network",
+  "networkCreateAnother": "Create another network",
+  "networkJoin": "Join a network as an administrator",
+  "networkJoinAnother": "Join another network as an administrator",
+  "networkRecover": "Restore control of a network",
+  "networkRecoverAnother": "Restore control of another network",
+  "networksAll": "All networks",
+  "networkOthers": "Other networks",
+  "pendingUnfinishedTitle": "“{network}” is not set up yet",
+  "@pendingUnfinishedTitle": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "pendingUnfinishedText": "It has no server yet. Its people and servers appear here once it has one.",
+  "pendingRecoveringTitle": "Restoring control did not finish",
+  "pendingRecoveringText": "Some servers may already be on this device’s new key. Continue with the same servers to finish it.",
+  "pendingTakeoverTitle": "Becoming the main device did not finish",
+  "pendingTakeoverText": "Continue to finish it: the servers that moved already are recognised.",
+  "pendingNoneTitle": "Nothing to manage here",
+  "pendingNoneText": "Choose another network of this device.",
+  "settingsNetworkSwitchText": "This device manages several networks",
+  "settingsNetworkAddText": "Switch, create another, or join one",
+  "settingsCreateAnotherText": "A separate network with servers of its own",
+  "settingsJoinAnotherText": "Manage someone’s network from this device too"
 }

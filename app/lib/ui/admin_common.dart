@@ -6,6 +6,7 @@ import '../l10n/app_localizations.dart';
 import '../state/app_controller.dart';
 import 'accept_invite.dart';
 import 'common.dart';
+import 'networks.dart';
 import 'theme.dart';
 
 // Pieces shared by the screens of the second admin device (docs/ADMINS.md,
@@ -286,28 +287,60 @@ class NoteCard extends StatelessWidget {
   }
 }
 
-/// The app bar title of an admin tab with the network's name under it:
-/// people are added to this network, servers serve it.
+/// The app bar title of an admin tab with the active network's name
+/// under it: people are added to this network, servers serve it. With
+/// [switcher] (and a core that manages several networks) the name opens
+/// the sheet to switch, create or join another network. [name] fixes the
+/// name (a progress screen names the network its operation started on).
 class NetworkTitle extends StatelessWidget {
-  const NetworkTitle({super.key, required this.title});
+  const NetworkTitle({super.key, required this.title, this.name, this.switcher = true});
 
   final String title;
+  final String? name;
+  final bool switcher;
 
   @override
   Widget build(BuildContext context) {
-    final name = AppScope.of(context).cluster?.name ?? '';
-    if (name.isEmpty) return Text(title);
+    final app = AppScope.of(context);
+    final active = app.activeManaged;
+    final name =
+        this.name ??
+        switch (app.cluster?.name ?? '') {
+          '' when active != null => managedName(context.l, active),
+          final n => n,
+        };
+    if (name.isEmpty && !(switcher && app.networksSupported)) return Text(title);
     final theme = Theme.of(context);
+    final p = KvnTokens.of(context).palette;
+    final canSwitch = switcher && app.networksSupported;
+    final line = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          child: Text(
+            name.isEmpty ? context.l.networkUnnamed : context.l.networkOf(name),
+            key: const Key('network.title'),
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodySmall?.copyWith(color: canSwitch ? p.primary : p.muted),
+          ),
+        ),
+        if (canSwitch) Icon(Icons.arrow_drop_down, size: 18, color: p.primary),
+      ],
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: [
         Text(title),
-        Text(
-          context.l.networkOf(name),
-          key: const Key('network.title'),
-          style: theme.textTheme.bodySmall?.copyWith(color: KvnTokens.of(context).palette.muted),
-        ),
+        if (canSwitch)
+          InkWell(
+            key: const Key('network.switch'),
+            borderRadius: BorderRadius.circular(8),
+            onTap: () => showNetworkSheet(context),
+            child: Tooltip(message: context.l.networkSwitch, child: line),
+          )
+        else
+          line,
       ],
     );
   }

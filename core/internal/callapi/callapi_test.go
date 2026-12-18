@@ -90,3 +90,90 @@ func TestDispatcher(t *testing.T) {
 		t.Fatalf("events: %v", events)
 	}
 }
+
+// Tags go into the envelope of a synchronous call and into every event
+// and the object of an operation; Done runs once, before the end event,
+// and also when the operation does not start.
+func TestTagsAndDone(t *testing.T) {
+	var mu sync.Mutex
+	var events []string
+	d := NewDispatcher(func(s string) { mu.Lock(); events = append(events, s); mu.Unlock() }, nil)
+	tags := map[string]string{"network": "n-1", "cluster_id": "c1", "empty": ""}
+	var dones, endsBeforeDone int
+	done := func() {
+		mu.Lock()
+		dones++
+		if dones == 2 { // the operation's: before its end event
+			for _, e := range events {
+				if strings.Contains(e, `"operation.done"`) {
+					endsBeforeDone++
+				}
+			}
+		}
+		mu.Unlock()
+	}
+	d.Register("sync", Method{Prepare: func([]byte) (*Prepared, error) {
+		return &Prepared{Tags: tags, Done: done, Run: func(ctx context.Context, r *Reporter) (any, error) {
+			r.Log("hello")
+			return map[string]int{"n": 1}, nil
+		}}, nil
+	}})
+	d.Register("op", Method{Long: true, Prepare: func(raw []byte) (*Prepared, error) {
+		return &Prepared{Key: "k", OperationID: "op-1", Tags: tags, Done: done, Run: func(ctx context.Context, r *Reporter) (any, error) {
+			r.Log("step")
+			r.Progress("step", map[string]string{"step": "x"})
+			return map[string]int{"n": 2}, nil
+		}}, nil
+	}})
+	resp := d.Call("sync", "")
+	var env map[string]any
+	json.Unmarshal([]byte(resp), &env)
+	if env["network"] != "n-1" || env["cluster_id"] != "c1" || env["result"] == nil || env["empty"] != nil {
+		t.Fatalf("sync envelope: %s", resp)
+	}
+	if dones != 1 {
+		t.Fatalf("done after a sync call: %d", dones)
+	}
+	if resp := d.Call("op", ""); !strings.Contains(resp, `"network":"n-1"`) {
+		t.Fatalf("op start: %s", resp)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		mu.Lock()
+		n := len(events)
+		last := ""
+		if n > 0 {
+			last = events[n-1]
+		}
+		mu.Unlock()
+		if strings.Contains(last, "operation.done") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no operation.done")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// A second operation with the same ID does not start: Done runs.
+	if resp := d.Call("op", ""); !strings.Contains(resp, `"code":"bad_request"`) {
+		t.Fatalf("duplicate op: %s", resp)
+	}
+	mu.Lock()
+	for _, e := range events {
+		var ev struct {
+			Data map[string]any `json:"data"`
+		}
+		json.Unmarshal([]byte(e), &ev)
+		if ev.Data["network"] != "n-1" || ev.Data["cluster_id"] != "c1" {
+			t.Errorf("event without the tags: %s", e)
+		}
+	}
+	if dones != 3 || endsBeforeDone != 0 {
+		t.Errorf("done ran %d times (want 3), %d end events before it", dones, endsBeforeDone)
+	}
+	mu.Unlock()
+	if resp := d.Call("operation.get", `{"operation_id":"op-1"}`); !strings.Contains(resp, `"network":"n-1"`) || !strings.Contains(resp, `"state":"done"`) {
+		t.Fatalf("operation.get: %s", resp)
+	}
+	d.Close(time.Second)
+}

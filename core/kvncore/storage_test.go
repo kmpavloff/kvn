@@ -395,9 +395,9 @@ func TestStorageMigration(t *testing.T) {
 		assertNoPlain(t, d.dir, p.secrets)
 	}
 	// Opening again changes nothing (the current format already).
-	raw1, _ := os.ReadFile(filepath.Join(p.a.admin.Home.Dir, "records.json"))
+	raw1, _ := os.ReadFile(filepath.Join(p.a.admin().Home.Dir, "records.json"))
 	p.reopen(t)
-	if raw2, _ := os.ReadFile(filepath.Join(p.a.admin.Home.Dir, "records.json")); !bytes.Equal(raw1, raw2) {
+	if raw2, _ := os.ReadFile(filepath.Join(p.a.admin().Home.Dir, "records.json")); !bytes.Equal(raw1, raw2) {
 		t.Fatal("records rewritten by a second open")
 	}
 }
@@ -409,8 +409,8 @@ func TestStorageMigration(t *testing.T) {
 // (cluster.recover sets the damaged home aside, nothing is deleted).
 func TestStorageDamage(t *testing.T) {
 	p := populate(t)
-	recs := filepath.Join(p.a.admin.Home.Dir, "records.json")
-	servers := filepath.Join(p.a.admin.Home.Dir, "servers.json")
+	recs := filepath.Join(p.a.admin().Home.Dir, "records.json")
+	servers := filepath.Join(p.a.admin().Home.Dir, "servers.json")
 	good, _ := os.ReadFile(recs)
 	goodServers, _ := os.ReadFile(servers)
 	restore := func() {
@@ -426,7 +426,6 @@ func TestStorageDamage(t *testing.T) {
 	msg := p.a.fails("cluster.state", nil, CodeStorageCorrupt)
 	p.a.fails("client.list", nil, CodeStorageCorrupt)
 	p.a.fails("client.add", map[string]any{"name": "carol"}, CodeStorageCorrupt)
-	p.a.fails("cluster.create", map[string]any{"name": "new"}, "already_initialized")
 	if !strings.Contains(msg, "records.json") {
 		t.Fatalf("message does not name the file: %s", msg)
 	}
@@ -496,7 +495,7 @@ func TestStorageDamage(t *testing.T) {
 	if end.Type != "operation.failed" {
 		t.Fatalf("recovery: %s", end.Raw)
 	}
-	asides, _ := filepath.Glob(p.a.admin.Home.Dir + ".damaged-*")
+	asides, _ := filepath.Glob(p.a.admin().Home.Dir + ".damaged-*")
 	if len(asides) != 1 {
 		t.Fatalf("set aside: %v", asides)
 	}
@@ -518,9 +517,28 @@ func TestStorageDamage(t *testing.T) {
 	if !strings.Contains(strings.Join(log, "\n"), "set aside") {
 		t.Fatalf("no log line about the damaged data: %v", log)
 	}
-	// A healthy home still refuses recovery.
+	// A healthy network is kept: the recovery goes into a new one next
+	// to it, which is an unfinished entry after the failed login (the new
+	// keys are kept for a retry) until it is dropped.
 	q := populate(t)
-	q.a.fails("cluster.recover", map[string]any{"host": "127.0.0.1", "port": port, "password": "x"}, "already_initialized")
+	var before clusterInfo
+	q.a.must("cluster.state", nil, &before)
+	_, end = q.a.runOp("cluster.recover", map[string]any{"host": "127.0.0.1", "port": port, "password": "x"}, 60*time.Second)
+	if end.Type != "operation.failed" {
+		t.Fatalf("recovery next to a network: %s", end.Raw)
+	}
+	var nl networkList
+	q.a.must("cluster.list", nil, &nl)
+	if len(nl.Networks) != 2 || nl.Networks[0].ClusterID != before.ID || nl.Networks[0].State != "ready" ||
+		nl.Networks[1].State != "recovering" || !nl.Networks[1].Active {
+		t.Fatalf("cluster.list after a failed recovery: %+v", nl)
+	}
+	q.a.fails("admin.leave", nil, "bad_request")
+	q.a.must("admin.leave", map[string]any{"force": true}, nil)
+	var after clusterInfo
+	if q.a.must("cluster.state", nil, &after); after != before {
+		t.Fatalf("cluster.state after dropping the recovery: %+v, want %+v", after, before)
+	}
 	assertNoPlain(t, p.dirA, p.secrets)
 	assertNoPlain(t, p.dirB, p.secrets)
 }

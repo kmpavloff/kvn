@@ -30,8 +30,16 @@ final _fingerprint = RegExp(r'SHA256:[A-Za-z0-9+/=]+');
 /// typing them again (several servers, each its own login); they go to
 /// the core in the request, are cleared after a successful run and dropped
 /// with the screen. Nothing stores them.
+///
+/// [add]: restore another network next to the ones this device manages
+/// (issue #17), even if the active one could take more servers of its own
+/// earlier recovery. Without it the core still adds a network next to a
+/// ready one; it continues the active network's recovery only where there
+/// is one to continue.
 class RecoverScreen extends StatefulWidget {
-  const RecoverScreen({super.key});
+  const RecoverScreen({super.key, this.add = false});
+
+  final bool add;
 
   @override
   State<RecoverScreen> createState() => _RecoverScreenState();
@@ -59,7 +67,7 @@ class _RecoverScreenState extends State<RecoverScreen> {
   void initState() {
     super.initState();
     final c = AppScope.read(context).cluster;
-    _continuing = c != null && c.initialized ? c.recovery : null;
+    _continuing = c != null && c.initialized && !widget.add ? c.recovery : null;
     _phase = _continuing != null ? _Phase.form : _Phase.intro;
   }
 
@@ -95,25 +103,10 @@ class _RecoverScreenState extends State<RecoverScreen> {
     }
     final app = AppScope.read(context);
     final l = context.l;
-    if (app.setupUnfinished) {
-      // An unfinished "set up my own server" is a network of this app
-      // already (already_initialized); recovery needs an app without one.
-      final ok = await confirm(
-        context,
-        title: l.unfinishedDropTitle,
-        text: l.unfinishedDropText(app.cluster?.name ?? ''),
-        action: l.unfinishedDropAction,
-        destructive: true,
-      );
-      if (!ok || !mounted) return;
-      try {
-        await app.discardUnfinishedSetup();
-      } catch (e) {
-        if (mounted) showError(context, e);
-        return;
-      }
-      if (!mounted) return;
-    }
+    // A ready active network stays: the recovery makes a new one next to
+    // it (after a failed run the unfinished recovery is the active one,
+    // and a new run continues it).
+    final add = widget.add && app.isAdmin;
     final hosts = [for (final x in _logins) x.request()];
     setState(() {
       for (final x in _logins) {
@@ -129,7 +122,7 @@ class _RecoverScreenState extends State<RecoverScreen> {
       _cancelling = false;
     });
     _toTop();
-    final op = app.core.start('cluster.recover', {'hosts': hosts});
+    final op = app.core.start('cluster.recover', {'hosts': hosts, if (add) 'add': true});
     _op = op;
     _sub = op.progress.listen(_onProgress);
     try {

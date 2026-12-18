@@ -26,10 +26,15 @@ class CoreEvent {
 
 /// The result of a synchronous call with its log lines.
 class CallResult {
-  CallResult(this.result, this.log);
+  CallResult(this.result, this.log, {this.network = '', this.clusterId = ''});
 
   final Map<String, dynamic> result;
   final List<String> log;
+
+  /// The managed network the call worked on (`network`, `cluster_id` of
+  /// the envelope); empty for calls that are not about one.
+  final String network;
+  final String clusterId;
 }
 
 /// One `operation.progress` event of a long operation.
@@ -134,6 +139,11 @@ class Operation {
   final String id;
   final String method;
   final KvnCore _core;
+
+  /// The managed network the operation works on (from the response to
+  /// its start and its events); empty if it is not about one.
+  String network = '';
+  String clusterId = '';
   final _progress = StreamController<OperationProgress>.broadcast();
   final _result = Completer<Map<String, dynamic>>();
   final List<OperationProgress> _history = [];
@@ -234,7 +244,11 @@ class KvnCore {
     _ops[id] = op;
     () async {
       try {
-        await call(method, {...params, 'operation_id': id});
+        final r = await callWithLog(method, {...params, 'operation_id': id});
+        if (op.network.isEmpty) {
+          op.network = r.network;
+          op.clusterId = r.clusterId;
+        }
       } on CoreException catch (e) {
         _ops.remove(id);
         op._finish(null, e);
@@ -262,6 +276,10 @@ class KvnCore {
     if (ev.type.startsWith('operation.')) {
       final op = _ops[ev.data['operation_id']];
       if (op != null) {
+        if (ev.data['network'] case final String n when n.isNotEmpty) {
+          op.network = n;
+          op.clusterId = ev.data['cluster_id'] as String? ?? op.clusterId;
+        }
         switch (ev.type) {
           case 'operation.progress':
             final p = OperationProgress.fromData(ev.data);
@@ -272,7 +290,12 @@ class KvnCore {
           case 'operation.failed':
             _ops.remove(op.id);
             final err = (ev.data['error'] as Map?) ?? const {};
-            final e = CoreException(err['code'] as String? ?? 'failed', err['message'] as String? ?? '');
+            final e = CoreException(
+              err['code'] as String? ?? 'failed',
+              err['message'] as String? ?? '',
+              network: ev.data['network'] as String? ?? '',
+              clusterId: ev.data['cluster_id'] as String? ?? '',
+            );
             if (!_failures.isClosed) _failures.add(e);
             op._finish(null, e);
         }
@@ -285,7 +308,8 @@ class KvnCore {
 }
 
 /// Decodes a response envelope: `{"result": ...}` or
-/// `{"error": {"code", "message"}}`, with an optional `log`.
+/// `{"error": {"code", "message"}}`, with an optional `log` and, for calls
+/// about a managed network, `network` and `cluster_id`.
 CallResult decodeEnvelope(String raw) {
   final Object? decoded;
   try {
@@ -295,10 +319,23 @@ CallResult decodeEnvelope(String raw) {
   }
   if (decoded is! Map) throw CoreException('internal', 'the core returned a non-object');
   final log = (decoded['log'] as List?)?.whereType<String>().toList() ?? const <String>[];
+  final network = decoded['network'] is String ? decoded['network'] as String : '';
+  final clusterId = decoded['cluster_id'] is String ? decoded['cluster_id'] as String : '';
   final err = decoded['error'];
   if (err is Map) {
-    throw CoreException(err['code'] as String? ?? 'failed', err['message'] as String? ?? '', log: log);
+    throw CoreException(
+      err['code'] as String? ?? 'failed',
+      err['message'] as String? ?? '',
+      log: log,
+      network: network,
+      clusterId: clusterId,
+    );
   }
   final result = decoded['result'];
-  return CallResult(result is Map ? result.cast<String, dynamic>() : <String, dynamic>{}, log);
+  return CallResult(
+    result is Map ? result.cast<String, dynamic>() : <String, dynamic>{},
+    log,
+    network: network,
+    clusterId: clusterId,
+  );
 }

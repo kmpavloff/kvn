@@ -22,9 +22,13 @@ enum _JoinPhase { input, info, waiting }
 /// [AppController] so the screen may close; it goes on after a restart);
 /// then the network this device now manages, again with its ID.
 class AdminJoinScreen extends StatefulWidget {
-  const AdminJoinScreen({super.key, this.initialLink});
+  const AdminJoinScreen({super.key, this.initialLink, this.another = false});
 
   final String? initialLink;
+
+  /// Join another network (issue #17): start with the invitation even if
+  /// the active network's join is waiting (it goes on in the background).
+  final bool another;
 
   @override
   State<AdminJoinScreen> createState() => _AdminJoinScreenState();
@@ -44,7 +48,8 @@ class _AdminJoinScreenState extends State<AdminJoinScreen> {
   void initState() {
     super.initState();
     final app = AppScope.read(context);
-    _phase = app.cluster?.join != null || app.joined != null ? _JoinPhase.waiting : _JoinPhase.input;
+    final waiting = app.cluster?.join != null || app.joined != null;
+    _phase = waiting && widget.initialLink == null && !widget.another ? _JoinPhase.waiting : _JoinPhase.input;
     if (_phase == _JoinPhase.input && widget.initialLink != null) {
       _text.text = widget.initialLink!;
       WidgetsBinding.instance.addPostFrameCallback((_) => _inspect(widget.initialLink!));
@@ -93,24 +98,13 @@ class _AdminJoinScreenState extends State<AdminJoinScreen> {
       showMessage(context, l.joinNameRequired);
       return;
     }
-    if (app.setupUnfinished) {
-      // An unfinished "set up my own server" would make this app a network
-      // already (already_initialized).
-      final ok = await confirm(
-        context,
-        title: l.unfinishedDropTitle,
-        text: l.unfinishedDropText(app.cluster?.name ?? ''),
-        action: l.unfinishedDropAction,
-        destructive: true,
-      );
-      if (!ok || !mounted) return;
-    }
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      await app.discardUnfinishedSetup();
+      // The joined network is added next to the ones this device manages
+      // (an unfinished setup stays in the list too).
       Future<void> join() => app.core.call('admin.join', {
         'link': _link,
         'name': _name.text.trim(),
@@ -119,10 +113,15 @@ class _AdminJoinScreenState extends State<AdminJoinScreen> {
       try {
         await join();
       } on CoreException catch (e) {
-        // Another join waits (another invitation): replace it, if the
-        // person agrees.
-        if (e.code != ErrorCode.busy || !mounted) rethrow;
-        final other = app.cluster?.join?.clusterName ?? '';
+        // A join of the same network waits (another invitation): replace
+        // it, if the person agrees. Another `busy` (a server being set
+        // up) is said as it is.
+        final waiting = app.networks
+            .where((n) => n.state == 'joining' && n.clusterId == info.clusterId)
+            .firstOrNull;
+        final legacy = !app.networksSupported && app.cluster?.join != null;
+        if (e.code != ErrorCode.busy || !mounted || (waiting == null && !legacy)) rethrow;
+        final other = waiting?.join?.clusterName ?? app.cluster?.join?.clusterName ?? '';
         final ok = await confirm(
           context,
           title: l.joinReplaceTitle,
@@ -131,7 +130,7 @@ class _AdminJoinScreenState extends State<AdminJoinScreen> {
           destructive: true,
         );
         if (!ok) return;
-        await app.cancelJoin();
+        await app.cancelJoin(waiting?.id);
         await join();
       }
       await app.reloadCluster();

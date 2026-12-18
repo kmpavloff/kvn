@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../core/kvn_core.dart';
 import '../state/app_controller.dart';
+import 'admin_common.dart';
 import 'common.dart';
 import 'connect_self.dart';
 import 'format.dart';
@@ -32,6 +33,10 @@ class AddServerScreen extends StatefulWidget {
 }
 
 class _AddServerScreenState extends State<AddServerScreen> {
+  /// The network this screen works on (named in the title): the one
+  /// active when it opened; the operation stays on it.
+  late final String _network = AppScope.read(context).cluster?.name ?? '';
+
   final _form = GlobalKey<FormState>();
   final _login = SshLogin();
   final _name = TextEditingController();
@@ -194,7 +199,9 @@ class _AddServerScreenState extends State<AddServerScreen> {
         if (!didPop && _phase == _Phase.running) _cancel();
       },
       child: Scaffold(
-        appBar: AppBar(title: Text(l.serverAddTitle)),
+        appBar: AppBar(
+          title: NetworkTitle(title: l.serverAddTitle, name: _network, switcher: false),
+        ),
         bottomNavigationBar: _actions(context),
         body: SafeArea(
           child: SingleChildScrollView(

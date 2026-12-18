@@ -7,7 +7,11 @@ import 'common.dart';
 /// "Set up my own server", step one: name the network (cluster.create);
 /// then the add-server wizard.
 class CreateClusterScreen extends StatefulWidget {
-  const CreateClusterScreen({super.key});
+  const CreateClusterScreen({super.key, this.another = false});
+
+  /// Create another network next to the ones this device manages (issue
+  /// #17); without it an unfinished setup is continued instead.
+  final bool another;
 
   @override
   State<CreateClusterScreen> createState() => _CreateClusterScreenState();
@@ -27,7 +31,7 @@ class _CreateClusterScreenState extends State<CreateClusterScreen> {
   Future<void> _create() async {
     final name = _name.text.trim().isEmpty ? context.l.clusterNameDefault : _name.text.trim();
     final app = AppScope.read(context);
-    if (app.setupUnfinished) {
+    if (app.setupUnfinished && !widget.another) {
       // Started before and left without a server: go on with the server.
       await Navigator.of(context).pushReplacement(MaterialPageRoute<void>(builder: (_) => const AddServerScreen()));
       return;

@@ -32,7 +32,21 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
 
   /// The node's xray archives are inside the app (else downloaded).
   bool xrayBundled = false;
+
+  /// The active managed network's state (`cluster.state`): every admin
+  /// screen shows it.
   ClusterState? cluster;
+
+  /// Every network this device manages (`cluster.list`, issue #17), the
+  /// active one marked; empty with an older core.
+  List<ManagedNetwork> networks = const [];
+
+  /// The active managed network's ID in [networks] ('' when the device
+  /// manages none, or with an older core).
+  String activeNetwork = '';
+
+  /// The core lists managed networks (`cluster.list`).
+  bool networksSupported = false;
 
   /// The active connection's state; null when there is none (no invite
   /// accepted, the last connection removed).
@@ -84,6 +98,18 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   bool get isAdmin => cluster?.initialized == true;
   bool get isClient => profile != null;
 
+  /// The active managed network's entry of [networks].
+  ManagedNetwork? get activeManaged => networks.where((n) => n.active).firstOrNull;
+
+  /// Some network this device manages is ready for admin work (the active
+  /// one or another): the admin tabs are there, with a way to switch.
+  bool get managesAny => adminReady || networks.any((n) => n.usable);
+
+  /// The managed network with cluster ID [clusterId], if this device
+  /// manages it.
+  ManagedNetwork? managedFor(String clusterId) =>
+      clusterId.isEmpty ? null : networks.where((n) => n.clusterId == clusterId).firstOrNull;
+
   /// "Set up my own server" was started but no server exists yet: a
   /// network of this app's own with nothing in it. The app does not show
   /// the admin role for it (issue #16): the start choice stays, and
@@ -128,9 +154,10 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     return isAdmin && p != null && p.clusterId == cluster!.id && p.state != 'revoked';
   }
 
-  /// The device connects through another network than the one it
-  /// manages.
-  bool get foreignAccess => adminReady && profile != null && profile!.clusterId != cluster!.id;
+  /// The device connects through a network it does not manage (not the
+  /// active one, nor another of its networks).
+  bool get foreignAccess =>
+      adminReady && profile != null && profile!.clusterId != cluster!.id && managedFor(profile!.clusterId) == null;
 
   /// Offer "Connect this device": a network with a server, and this
   /// device has no connection through it yet (one through another network
@@ -238,32 +265,43 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  /// Every server refused this app's admin key (`admin_key_refused`):
-  /// revoked, the network moved to another key, or the clock is off. The
-  /// admin screens offer to forget the role (admin.leave).
-  bool adminAccessLost = false;
+  /// Every server refused this app's admin key (`admin_key_refused`) in
+  /// the active network: revoked, the network moved to another key, or the
+  /// clock is off. The admin screens offer to forget the role
+  /// (admin.leave). Kept per network: a refusal in one network is never
+  /// shown on another's screens.
+  bool get adminAccessLost => _lostNetworks.contains(activeNetwork);
+  final Set<String> _lostNetworks = {};
 
   /// Notes of `record.overwritten` (another admin replaced a recent
   /// change of this app), newest last.
   final List<OverwriteNote> overwrites = [];
   static const _maxOverwrites = 20;
 
-  /// The notes matching [test], newest first.
-  List<OverwriteNote> overwritesWhere(bool Function(OverwriteNote n) test) => overwrites.reversed.where(test).toList();
+  /// The notes of the active network matching [test], newest first.
+  List<OverwriteNote> overwritesWhere(bool Function(OverwriteNote n) test) =>
+      overwrites.reversed.where((n) => (n.network.isEmpty || n.network == activeNetwork) && test(n)).toList();
 
-  /// The wait of a pending join (admin.join_wait): one per app, kept here
-  /// so that the screen may close and open again.
-  Operation? joinOp;
+  /// The waits of pending joins (admin.join_wait), one per network that
+  /// is joining, kept here so that the screen may close and open again;
+  /// each waits in the background for its own network.
+  final Map<String, _JoinWait> _joins = {};
 
-  /// The last `join` progress: `waiting`, `unreachable`, `granted`,
-  /// `syncing`; empty before the first.
-  String joinState = '';
+  /// The wait of the active network's join.
+  Operation? get joinOp => _joins[activeNetwork]?.op;
 
-  /// Why the wait ended without the role (not `cancelled`).
-  CoreException? joinError;
+  /// The last `join` progress of the active network's wait: `waiting`,
+  /// `unreachable`, `granted`, `syncing`; empty before the first.
+  String get joinState => _joins[activeNetwork]?.state ?? '';
 
-  /// The network this app joined (set when the wait succeeds).
-  ClusterState? joined;
+  /// Why the active network's wait ended without the role (not
+  /// `cancelled`).
+  CoreException? get joinError => _joins[activeNetwork]?.error;
+
+  /// The network this app joined (set when the active network's wait
+  /// succeeds; the screen clears it).
+  ClusterState? get joined => _joins[activeNetwork]?.joined;
+  set joined(ClusterState? v) => _joins[activeNetwork]?.joined = v;
 
   StreamSubscription<CoreException>? _failureSub;
 
@@ -308,7 +346,14 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       phase = BootPhase.ready;
       bootError = null;
       await _loadServers();
-      if (joinPending) startJoinWait();
+      // Pending joins wait in the background, each for its own network.
+      if (networksSupported) {
+        for (final n in networks) {
+          if (n.state == 'joining') startJoinWait(n.id);
+        }
+      } else if (joinPending) {
+        startJoinWait();
+      }
     } on CoreException catch (e) {
       phase = BootPhase.failed;
       bootError = e;
@@ -367,59 +412,66 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void _onFailure(CoreException e) {
-    if (e.code == ErrorCode.adminKeyRefused && isAdmin && !adminAccessLost) {
-      adminAccessLost = true;
-      notifyListeners();
-    }
+    if (e.code != ErrorCode.adminKeyRefused) return;
+    // The network of the failed call (an older core does not say: then
+    // the active one).
+    final net = e.network.isNotEmpty ? e.network : activeNetwork;
+    if (net == activeNetwork && !isAdmin) return;
+    if (_lostNetworks.add(net)) notifyListeners();
   }
 
-  /// Forgets the admin role of this device (admin.leave: the core sets the
-  /// admin data aside, nothing is deleted). [force]: also for the main
-  /// device (an unfinished setup).
+  /// Makes managed network [id] the active one (cluster.use): the admin
+  /// screens show it from now on. The core answers `busy` while a server
+  /// is set up or upgraded, or a recovery or takeover runs.
+  Future<void> useNetwork(String id) async {
+    if (id == activeNetwork) return;
+    _setNetworks(await core.call('cluster.use', {'id': id}));
+    await _loadCluster();
+    notifyListeners();
+  }
+
+  /// Forgets the admin role of this device in the active network
+  /// (admin.leave: the core sets its data aside, nothing is deleted; the
+  /// network leaves the list, another one becomes active). [force]: also
+  /// for the main device (an unfinished setup) and an unfinished recovery.
   Future<void> forgetAdminRole({bool force = false}) async {
+    final net = activeNetwork;
     await core.call('admin.leave', {if (force) 'force': true});
-    adminAccessLost = false;
-    overwrites.clear();
+    _lostNetworks.remove(net);
+    overwrites.removeWhere((n) => n.network == net || n.network.isEmpty);
+    _joins.remove(net);
     await reloadCluster();
   }
 
-  /// Drops an unfinished "set up my own server" (no server, no person)
-  /// before another way in that needs an app without a network (joining
-  /// as an admin device, recovery).
-  Future<void> discardUnfinishedSetup() async {
-    if (!setupUnfinished) return;
-    await forgetAdminRole(force: true);
-  }
-
-  /// Starts (or restarts after a failure) the wait of a pending join;
-  /// nothing if it runs.
-  void startJoinWait() {
-    if (joinOp != null && !joinOp!.isFinished) return;
-    joinError = null;
-    joinState = '';
-    joined = null;
-    final op = core.start('admin.join_wait', {});
-    joinOp = op;
+  /// Starts (or restarts after a failure) the wait of the pending join of
+  /// network [id] (default: the active one); nothing if it runs.
+  void startJoinWait([String? id]) {
+    final net = id ?? activeNetwork;
+    final prev = _joins[net];
+    if (prev != null && !prev.op.isFinished) return;
+    final op = core.start('admin.join_wait', {if (networksSupported && net.isNotEmpty) 'id': net});
+    final w = _JoinWait(op);
+    _joins[net] = w;
     op.progress.listen((p) {
-      if (p is JoinProgress && p.state != joinState) {
-        joinState = p.state;
+      if (p is JoinProgress && p.state != w.state) {
+        w.state = p.state;
         notifyListeners();
       }
     });
     op.result.then(
       (r) async {
-        if (joinOp != op) return;
+        if (_joins[net] != w) return;
         await _loadCluster();
-        joined = cluster;
-        joinState = 'done';
+        w.joined = ClusterState.fromJson(r);
+        w.state = 'done';
         notifyListeners();
       },
       onError: (Object e) async {
-        if (joinOp != op) return;
+        if (_joins[net] != w) return;
         final err = e is CoreException ? e : CoreException('failed', '$e');
         // `busy`: a wait started earlier still runs in the core (the app
         // restarted its UI); its end comes as the cluster changes.
-        if (err.code != ErrorCode.cancelled) joinError = err;
+        if (err.code != ErrorCode.cancelled) w.error = err;
         await _loadCluster();
         notifyListeners();
       },
@@ -427,14 +479,13 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  /// Cancels the pending join: its keys and state are deleted.
-  Future<void> cancelJoin() async {
-    final op = joinOp;
-    joinOp = null;
-    joinState = '';
-    joinError = null;
+  /// Cancels the pending join of network [id] (default: the active one):
+  /// its keys and state are deleted, the network leaves the list.
+  Future<void> cancelJoin([String? id]) async {
+    final net = id ?? activeNetwork;
+    final op = _joins.remove(net)?.op;
     try {
-      await core.call('admin.join_cancel');
+      await core.call('admin.join_cancel', {if (networksSupported && net.isNotEmpty) 'id': net});
     } on CoreException catch (e) {
       if (e.code != ErrorCode.notFound) rethrow;
     }
@@ -460,6 +511,24 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       cluster = ClusterState.fromJson(const {'initialized': false});
       adminDataDamaged = true;
     }
+    await _loadNetworks();
+  }
+
+  Future<void> _loadNetworks() async {
+    try {
+      _setNetworks(await core.call('cluster.list'));
+      networksSupported = true;
+    } on CoreException {
+      // An older core: one network, the one cluster.state shows.
+      networks = const [];
+      activeNetwork = '';
+      networksSupported = false;
+    }
+  }
+
+  void _setNetworks(Map<String, dynamic> r) {
+    networks = ManagedNetwork.listFrom(r);
+    activeNetwork = r['active'] as String? ?? '';
   }
 
   Future<void> _loadProfile() async {
@@ -577,6 +646,8 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
         }
       case 'profile.list_changed':
         unawaited(reloadAccesses());
+      case 'cluster.list_changed':
+        unawaited(reloadCluster().catchError((Object _) {}));
       case 'vpn.state':
         final state = e.data['state'] as String? ?? vpn.state;
         vpn = vpn.copyWith(
@@ -712,6 +783,16 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     localeValue.dispose();
     super.dispose();
   }
+}
+
+/// The wait of one network's pending join.
+class _JoinWait {
+  _JoinWait(this.op);
+
+  final Operation op;
+  String state = '';
+  CoreException? error;
+  ClusterState? joined;
 }
 
 /// Gives the widget tree the [AppController].

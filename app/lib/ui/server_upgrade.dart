@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import '../core/kvn_core.dart';
 import '../state/app_controller.dart';
 import 'add_server.dart';
+import 'admin_common.dart';
 import 'common.dart';
 import 'messages.dart';
 import 'theme.dart';
@@ -33,6 +34,10 @@ class ServerUpgradeScreen extends StatefulWidget {
 }
 
 class _ServerUpgradeScreenState extends State<ServerUpgradeScreen> {
+  /// The network this screen works on (named in the title): the one
+  /// active when it opened; the operation stays on it.
+  late final String _network = AppScope.read(context).cluster?.name ?? '';
+
   _Phase _phase = _Phase.running;
   Operation? _op;
   StreamSubscription<OperationProgress>? _sub;
@@ -144,7 +149,9 @@ class _ServerUpgradeScreenState extends State<ServerUpgradeScreen> {
         if (!didPop && _phase == _Phase.running && !_cancelling) _cancel();
       },
       child: Scaffold(
-        appBar: AppBar(title: Text(l.upgradeTitle)),
+        appBar: AppBar(
+          title: NetworkTitle(title: l.upgradeTitle, name: _network, switcher: false),
+        ),
         bottomNavigationBar: SafeArea(
           child: Padding(
             padding: const EdgeInsets.fromLTRB(24, 8, 24, 16),
