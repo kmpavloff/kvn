@@ -503,6 +503,41 @@ class FakeRouting {
   /// Fields routing.get shows for a list (by ID) over what it computes.
   final Map<String, Map<String, Object?>> overrides = {};
 
+  /// The network's rules as routing.get shows them (`network`; null: the
+  /// network sets none): `mode` and `lists` with `source`, `action`,
+  /// `entries`... ([networkList] builds one); [networkUnreadable]: the
+  /// network has rules this version cannot read.
+  Map<String, Object?>? network;
+  bool networkUnreadable = false;
+
+  /// A list of the network's rules as routing.get shows it.
+  static Map<String, Object?> networkList({
+    required String id,
+    String name = '',
+    required String action,
+    String? preset,
+    String? host,
+    List<String>? entries,
+    int domains = 0,
+    int cidrs = 0,
+    String error = '',
+  }) => {
+    'id': id,
+    'name': name,
+    'action': action,
+    'source': preset != null ? 'preset' : (host != null ? 'url' : 'inline'),
+    'preset': ?preset,
+    'host': ?host,
+    'entries': ?entries,
+    'domains': domains,
+    'cidrs': cidrs,
+    if (error.isNotEmpty) 'error': error,
+  };
+
+  List<Map<String, Object?>> get _networkLists => [
+    for (final x in (network?['lists'] as List? ?? const [])) (x as Map).cast<String, Object?>(),
+  ];
+
   static const snapshotAt = '2026-12-18T18:24:23Z';
 
   static final catalogue = <Map<String, Object?>>[
@@ -591,7 +626,8 @@ class FakeRouting {
   bool _hasAction(String action) =>
       effective != 'all' &&
       (rules.any((r) => r['action'] == action) ||
-          lists.any((l) => l['enabled'] == true && l['action'] == action && _content(l) != null));
+          lists.any((l) => l['enabled'] == true && l['action'] == action && _content(l) != null) ||
+          _networkLists.any((l) => l['action'] == action && l['error'] == null));
 
   /// Ends the downloads under way: their content arrives (or their
   /// failure), routing.updated.
@@ -615,19 +651,28 @@ class FakeRouting {
     t?.emit('routing.updated', {'id': id, 'lists': res});
   }
 
-  String get effective => mode == 'network' ? 'all' : mode;
+  String get effective {
+    if (mode != 'network') return mode;
+    final m = network?['mode'];
+    return m == 'except' || m == 'only' ? m as String : 'all';
+  }
 
-  bool get direct =>
-      effective == 'only' ||
-      (effective == 'except' &&
-          (rules.any((r) => r['action'] == 'direct') ||
-              lists.any((l) => l['enabled'] == true && l['action'] == 'direct' && _content(l) != null)));
+  bool get direct => effective == 'only' || (effective == 'except' && _hasAction('direct'));
 
   Map<String, Object?> info() => {
     'id': id,
     'mode': mode,
     'mode_effective': effective,
-    'network': null,
+    'network': network == null
+        ? null
+        : {
+            'mode': network!['mode'] ?? '',
+            'updated_at': '2026-12-19T09:00:00Z',
+            'lists': [
+              for (final l in _networkLists) {...l, 'active': effective != 'all' && l['error'] == null},
+            ],
+          },
+    'network_unreadable': networkUnreadable,
     'device': {
       'rules': rules,
       'lists': [for (final l in lists) _listJson(l)],
@@ -831,6 +876,22 @@ class FakeRouting {
         };
       }
       if (effective != 'all') {
+        // The network's inline lists decide their entries (after the
+        // device's own rules; good enough for a fake).
+        for (final l in _networkLists) {
+          if ((l['entries'] as List? ?? const []).contains(q) && !rules.any((x) => x['entry'] == q)) {
+            return {
+              'query': q,
+              'kind': ip ? 'ip' : 'domain',
+              'action': l['action'],
+              'via': 'network_list',
+              'list': l['id'],
+              'name': l['name'],
+              'entry': ip ? q : 'domain:$q',
+              'by_name': !ip,
+            };
+          }
+        }
         // A preset decides "rutracker.org" (by name) and 203.0.113.9 (by
         // address) when it is on.
         for (final l in lists) {
@@ -880,6 +941,120 @@ class FakeRouting {
         'via': 'default',
         'by_name': false,
       };
+    },
+  };
+}
+
+/// The network's rules for its admin (cluster.routing_get,
+/// cluster.routing_set) with the core's codes: `bad_request` for an entry
+/// that does not parse or an unknown preset, `url_refused`,
+/// `limit_exceeded`; a save answers with its delivery; [notDelivered]
+/// makes the next save fail with `not_delivered` (saved locally).
+class FakeNetworkRules {
+  FakeNetworkRules({this.mode = '', List<Map<String, Object?>>? lists, List<Map<String, Object?>>? servers})
+    : lists = lists ?? [],
+      servers =
+          servers ??
+          [
+            {'name': 'vps1', 'node_id': 'n1', 'routing': true},
+          ];
+
+  String mode;
+  List<Map<String, Object?>> lists;
+  List<Map<String, Object?>> servers;
+  bool exists = false;
+  bool unreadable = false;
+  bool notDelivered = false;
+  int maxEntries = 2000;
+  FakeTransport? t;
+
+  /// How many servers got the last save.
+  int get delivered => servers.where((s) => s['routing'] != null).length;
+
+  Map<String, Object?> info({bool delivery = false}) => {
+    'routing': exists
+        ? {'mode': mode, 'lists': lists, 'updated_at': '2026-12-19T09:00:00Z', 'author': 'abcdef0123456789'}
+        : null,
+    'unreadable': unreadable,
+    'servers': servers,
+    'presets': FakeRouting.catalogue,
+    'limits': {'lists': 16, 'entries': maxEntries, 'bytes': 65536},
+    if (delivery) 'delivery': {'delivered': delivered, 'servers': servers.length},
+  };
+
+  Map<String, FakeMethod> methods() => {
+    'cluster.routing_get': (_) => info(),
+    'cluster.routing_set': (r) {
+      if (r['clear'] == true) {
+        mode = '';
+        lists = [];
+        exists = false;
+        return info(delivery: true);
+      }
+      final nextMode = r['mode'] as String? ?? mode;
+      var next = lists;
+      if (r['lists'] != null) {
+        next = [];
+        var entries = 0;
+        for (final x in r['lists'] as List) {
+          final l = (x as Map).cast<String, Object?>();
+          if (l['preset'] != null) {
+            final cat = FakeRouting.preset(l['preset'] as String);
+            if (cat == null) throw FakeError('bad_request', 'no such preset');
+            next.add({
+              'id': l['id'] ?? l['preset'],
+              'action': l['action'] ?? cat['action'],
+              'source': 'preset',
+              'preset': l['preset'],
+            });
+          } else if (l['url'] != null) {
+            final u = l['url'] as String;
+            if (!u.startsWith('https://') || u.contains('192.168.') || u.contains('localhost')) {
+              throw FakeError('url_refused', 'list 1: URL not allowed: not https');
+            }
+            next.add({
+              'id': l['id'],
+              'name': l['name'] ?? Uri.parse(u).host,
+              'action': l['action'],
+              'source': 'url',
+              'url': u,
+            });
+          } else {
+            final es = [for (final e in l['entries'] as List) e as String];
+            for (final e in es) {
+              if (!RegExp(r'^[a-z0-9.*:/\-]+$').hasMatch(e) || !e.contains('.') || e.endsWith('.local')) {
+                throw FakeError('bad_request', 'list: bad name in entry');
+              }
+            }
+            entries += es.length;
+            next.add({
+              'id': l['id'],
+              'name': l['name'] ?? '',
+              'action': l['action'],
+              'source': 'inline',
+              'entries': es,
+              'domains': es.length,
+              'cidrs': 0,
+            });
+          }
+        }
+        if (entries > maxEntries) {
+          throw FakeError('limit_exceeded', '$entries entries, more than the limit of $maxEntries', '', {
+            'what': 'entries',
+            'value': entries,
+            'max': maxEntries,
+          });
+        }
+      }
+      mode = nextMode;
+      lists = next;
+      exists = mode.isNotEmpty || lists.isNotEmpty;
+      unreadable = false;
+      if (notDelivered) {
+        notDelivered = false;
+        throw FakeError('not_delivered', 'no server received the change; it is saved locally');
+      }
+      return info(delivery: true);
     },
   };
 }

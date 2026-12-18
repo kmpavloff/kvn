@@ -654,6 +654,11 @@ func (a *Agent) Apply(recs []state.Record) agentapi.ApplyResponse {
 			reject(r, err)
 			continue
 		}
+		if r.Kind == model.KindRouting && r.ID != a.rep.ClusterID() {
+			// One per cluster, by the cluster ID (docs/M5.md, 4.1).
+			reject(r, errors.New("routing: the record's id must be the cluster id"))
+			continue
+		}
 		if d, ok := e.(*model.Device); ok {
 			devices = append(devices, dev{r, d})
 			continue
@@ -747,7 +752,7 @@ func (a *Agent) agentFeatures() []string {
 	if a.obsEnabled() {
 		f = append(f, agentapi.FeatureEnrollObs)
 	}
-	f = append(f, agentapi.FeatureNodeRemoval)
+	f = append(f, agentapi.FeatureNodeRemoval, agentapi.FeatureRouting)
 	if a.opt.AdminVLESSAddr != "" {
 		f = append(f, agentapi.FeatureAdminVLESS)
 	}

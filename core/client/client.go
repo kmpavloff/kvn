@@ -885,7 +885,8 @@ func (c *Client) State() (string, error) {
 
 // EngineProfile returns the engine profile (JSON, see package profile)
 // with the device's credentials, from the verified records, and the
-// compiled routing of the access's settings (routing.go).
+// compiled routing of the access's settings (routing.go) and the
+// network's rules (network.go).
 func (c *Client) EngineProfile() (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -902,7 +903,7 @@ func (c *Client) EngineProfile() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	p.Routing = c.engineRoutingLocked()
+	p.Routing = c.engineRoutingLocked(networkRulesOf(rep, view))
 	if p.Validate() != nil {
 		p.Routing = profile.Routing{} // not expected: compiled rules are valid
 	}

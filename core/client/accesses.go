@@ -353,8 +353,9 @@ func (a *Accesses) PruneLists() {
 	}
 }
 
-// pruneListsLocked deletes the list files no access of x refers to; if an
-// access's settings cannot be read, nothing is deleted.
+// pruneListsLocked deletes the list files no access of x refers to (by
+// its settings or its network's rules); if an access's settings or state
+// cannot be read, nothing is deleted.
 func (a *Accesses) pruneListsLocked(x *index) {
 	dir := filepath.Join(a.dir, ListsDir)
 	ents, err := os.ReadDir(dir)
@@ -375,6 +376,14 @@ func (a *Accesses) pruneListsLocked(x *index) {
 			return
 		}
 		for _, l := range s.Lists {
+			used[listFileName(l)] = true
+		}
+		// The network's lists share the cache (network.go).
+		nets, err := a.clientLocked(id).NetworkDownloads()
+		if err != nil && !errors.Is(err, ErrNotEnrolled) {
+			return
+		}
+		for _, l := range nets {
 			used[listFileName(l)] = true
 		}
 	}

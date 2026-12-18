@@ -132,22 +132,28 @@ func (c *Client) HasList(id string) bool {
 }
 
 // CompiledRouting compiles the access's settings with the network's
-// layer (nil: none; the network's routing record comes in M5.4).
-func (c *Client) CompiledRouting(net *routing.Network) (*routing.Compiled, error) {
+// layer (network.go). A state file that cannot be read gives no network
+// layer.
+func (c *Client) CompiledRouting() (*routing.Compiled, error) {
 	s, err := c.Routing()
 	if err != nil {
 		return nil, err
 	}
+	var net *routing.Network
+	if nr, err := c.NetworkRules(); err == nil {
+		net = c.network(nr)
+	}
 	return routing.Compile(s, net, c.Content), nil
 }
 
-// engineRouting is the compiled routing for the engine profile. Settings
-// that cannot be read give no routing (everything through the tunnel, the
-// safe way); routing.get reports the damage.
-func (c *Client) engineRoutingLocked() profile.Routing {
+// engineRouting is the compiled routing for the engine profile, with the
+// network's rules nr. Settings that cannot be read give no routing
+// (everything through the tunnel, the safe way); routing.get reports the
+// damage.
+func (c *Client) engineRoutingLocked(nr *NetworkRules) profile.Routing {
 	s, err := c.routingLocked()
 	if err != nil {
 		return profile.Routing{}
 	}
-	return routing.Compile(s, nil, c.Content).Routing
+	return routing.Compile(s, c.network(nr), c.Content).Routing
 }

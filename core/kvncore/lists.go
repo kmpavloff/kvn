@@ -10,6 +10,7 @@ import (
 	"kvn/core/internal/vpnhost"
 	"kvn/core/routing"
 	"kvn/core/routing/presets"
+	"kvn/internal/model"
 )
 
 // Presets and lists by URL (docs/M5.md, 6.2 and 7): the catalogue
@@ -148,10 +149,21 @@ func (c *Core) scheduledUpdate(ctx context.Context) {
 		return
 	}
 	s, err := cl.Routing()
-	if err != nil || routing.EffectiveMode(s.Mode, nil) == routing.ModeAll {
+	if err != nil || routing.EffectiveMode(s.Mode, networkOf(cl)) == routing.ModeAll {
 		return
 	}
 	c.updateLists(ctx, cl, id, client.UpdateOptions{Engine: e})
+}
+
+// networkOf is the network's layer of an access for its mode (nil: no
+// rules, or the state cannot be read); the lists' content is not looked
+// at.
+func networkOf(cl *client.Client) *routing.Network {
+	nr, err := cl.NetworkRules()
+	if err != nil || nr.Rules == nil {
+		return nil
+	}
+	return &routing.Network{Mode: nr.Rules.Mode}
 }
 
 // runningEngine is this core's engine if it runs access id.
@@ -171,6 +183,15 @@ func (c *Core) fetchNew(cl *client.Client, id string, info *routingInfo) {
 		if l.Enabled && l.Source != routing.SourceFile && l.Error == routing.ListNotLoaded && !l.Loading {
 			ids = append(ids, l.ID)
 			info.Device.Lists[i].Loading = true
+		}
+	}
+	// The network's lists without content, while the mode applies them.
+	if info.Network != nil && info.ModeEffective != routing.ModeAll {
+		for i, l := range info.Network.Lists {
+			if l.Source != model.RoutingSourceInline && l.Error == routing.ListNotLoaded && !l.Loading {
+				ids = append(ids, client.NetworkListPrefix+l.ID)
+				info.Network.Lists[i].Loading = true
+			}
 		}
 	}
 	if len(ids) == 0 {

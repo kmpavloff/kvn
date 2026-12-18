@@ -10,11 +10,13 @@ import (
 
 	"kvn/core/client"
 	"kvn/core/internal/callapi"
+	"kvn/core/internal/netrouting"
 	"kvn/core/internal/vpnhost"
 	"kvn/core/profile"
 	"kvn/core/routing"
 	"kvn/core/routing/fetch"
 	"kvn/core/routing/presets"
+	"kvn/internal/model"
 )
 
 // Split tunnelling by address (docs/M5.md, 12.1): routing.get, routing.set,
@@ -133,14 +135,55 @@ type routingList struct {
 	UpdateError *client.ListFailure `json:"update_error,omitempty"`
 }
 
+// netList is a list of the network's rules in routing.get (read
+// only on the device).
+type netList struct {
+	ID     string `json:"id"`
+	Name   string `json:"name,omitempty"`
+	Action string `json:"action"`
+	// Source: "preset", "url" or "inline".
+	Source string `json:"source"`
+	Preset string `json:"preset,omitempty"`
+	// Host is a list by URL's host (the URL itself stays out of the
+	// screen and diagnostics), Format its format.
+	Host   string `json:"host,omitempty"`
+	Format string `json:"format,omitempty"`
+	// Entries are an inline list's entries as a person writes them.
+	Entries []string `json:"entries,omitempty"`
+	Domains int      `json:"domains"`
+	CIDRs   int      `json:"cidrs"`
+	Active  bool     `json:"active"`
+	// Error, ErrorMessage, Limit and the download state: as for the
+	// device's lists (routingList); also url_refused and unsupported.
+	Error        string              `json:"error,omitempty"`
+	ErrorMessage string              `json:"error_message,omitempty"`
+	Limit        *callapi.Limit      `json:"limit,omitempty"`
+	UpdatedAt    *time.Time          `json:"updated_at,omitempty"`
+	Snapshot     bool                `json:"snapshot,omitempty"`
+	Stale        bool                `json:"stale,omitempty"`
+	Loading      bool                `json:"loading,omitempty"`
+	UpdateError  *client.ListFailure `json:"update_error,omitempty"`
+}
+
+// netRules is the network's rules in routing.get.
+type netRules struct {
+	// Mode is the network's default mode ("" when it sets none).
+	Mode      string    `json:"mode"`
+	UpdatedAt time.Time `json:"updated_at"`
+	Lists     []netList `json:"lists"`
+}
+
 // routingInfo is the result of routing.get and routing.set.
 type routingInfo struct {
 	ID            string `json:"id"`
 	Mode          string `json:"mode"`
 	ModeEffective string `json:"mode_effective"`
-	// Network: the network's rules (M5.4); null while there are none.
-	Network *struct{} `json:"network"`
-	Device  struct {
+	// Network: the network's rules (docs/M5.md, 4); null while there are
+	// none. NetworkUnreadable: the network has rules this version cannot
+	// read (they do not apply).
+	Network           *netRules `json:"network"`
+	NetworkUnreadable bool      `json:"network_unreadable,omitempty"`
+	Device            struct {
 		Rules []routing.Rule `json:"rules"`
 		Lists []routingList  `json:"lists"`
 	} `json:"device"`
@@ -175,6 +218,12 @@ type routingSummary struct {
 	// enabled lists by URL (docs/M5.md, 13.1: sources, not entries).
 	Presets   []string `json:"presets"`
 	ListHosts []string `json:"list_hosts"`
+	// The network's rules: its mode, how many lists, its presets and the
+	// hosts of its lists by URL.
+	NetworkMode      string   `json:"network_mode"`
+	NetworkLists     int      `json:"network_lists"`
+	NetworkPresets   []string `json:"network_presets"`
+	NetworkListHosts []string `json:"network_list_hosts"`
 }
 
 func (c *Core) registerRouting() {
@@ -229,7 +278,7 @@ func (c *Core) registerRouting() {
 		if err != nil {
 			return nil, err
 		}
-		comp, err := cl.CompiledRouting(nil)
+		comp, err := cl.CompiledRouting()
 		if err != nil {
 			return nil, err
 		}
@@ -282,7 +331,13 @@ func (c *Core) routingInfo(cl *client.Client, id string) (*routingInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	comp := routing.Compile(s, nil, cl.Content)
+	// A state file that cannot be read gives no network layer (the
+	// profile screens report it).
+	nr, net := &client.NetworkRules{}, (*routing.Network)(nil)
+	if r, n, err := cl.Network(); err == nil {
+		nr, net = r, n
+	}
+	comp := routing.Compile(s, net, cl.Content)
 	out := &routingInfo{ID: id, Mode: comp.Mode, ModeEffective: comp.ModeEffective, Totals: comp.Totals,
 		Limits: routing.AllLimits, Direct: comp.Direct(), Presets: catalogue()}
 	for _, r := range comp.Routing.Rules {
@@ -333,6 +388,45 @@ func (c *Core) routingInfo(cl *client.Client, id string) (*routingInfo, error) {
 		out.Device.Lists = append(out.Device.Lists, rl)
 	}
 	sum.ListsActive = active
+	sum.NetworkPresets, sum.NetworkListHosts = []string{}, []string{}
+	out.NetworkUnreadable = nr.Unreadable
+	if nr.Rules != nil {
+		ni := &netRules{Mode: nr.Rules.Mode, UpdatedAt: nr.UpdatedAt, Lists: []netList{}}
+		sum.NetworkMode = nr.Rules.Mode
+		for i, l := range client.NetworkListsOrdered(nr.Rules) {
+			nl := netList{ID: l.ID, Name: l.Name, Action: l.Action, Source: l.Source(), Preset: l.Preset, Format: l.Format}
+			switch nl.Source {
+			case model.RoutingSourceURL:
+				if u, err := url.Parse(l.URL); err == nil {
+					nl.Host = u.Hostname()
+					sum.NetworkListHosts = append(sum.NetworkListHosts, nl.Host)
+				}
+			case model.RoutingSourcePreset:
+				sum.NetworkPresets = append(sum.NetworkPresets, l.Preset)
+			case model.RoutingSourceInline:
+				nl.Entries = netrouting.DisplayEntries(l.Domains, l.CIDRs)
+			}
+			if i < len(comp.NetworkLists) {
+				st := comp.NetworkLists[i]
+				nl.Domains, nl.CIDRs, nl.Active, nl.Error, nl.ErrorMessage = st.Domains, st.CIDRs, st.Active, st.Code, st.Error
+				if st.Limit != nil {
+					w, v, m := st.Limit.LimitInfo()
+					nl.Limit = &callapi.Limit{What: w, Value: v, Max: m}
+				}
+			}
+			if nl.Source != model.RoutingSourceInline {
+				info := c.accesses.NetworkListInfo(cl, l)
+				if !info.UpdatedAt.IsZero() {
+					at := info.UpdatedAt.UTC()
+					nl.UpdatedAt = &at
+				}
+				nl.Snapshot, nl.Stale, nl.Loading, nl.UpdateError = info.Snapshot, info.Stale, info.Loading, info.Failure
+			}
+			ni.Lists = append(ni.Lists, nl)
+		}
+		sum.NetworkLists = len(ni.Lists)
+		out.Network = ni
+	}
 	out.Summary = sum
 	return out, nil
 }

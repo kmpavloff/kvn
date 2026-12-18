@@ -179,7 +179,7 @@ func TestListsUpdate(t *testing.T) {
 
 	// Before any download: the preset works from its snapshot, the list
 	// by URL waits for its first download.
-	comp, _ := c.CompiledRouting(nil)
+	comp, _ := c.CompiledRouting()
 	if comp.Lists[0].Code != routing.ListNotLoaded || !comp.Lists[1].Active || comp.Lists[1].Domains < 300 {
 		t.Fatalf("before: %+v", comp.Lists)
 	}
@@ -191,7 +191,7 @@ func TestListsUpdate(t *testing.T) {
 	if err != nil || len(res) != 2 || !res[0].Updated || !res[1].Updated || res[0].Failure != nil {
 		t.Fatalf("update: %+v %v", res, err)
 	}
-	comp, _ = c.CompiledRouting(nil)
+	comp, _ = c.CompiledRouting()
 	if !comp.Lists[0].Active || comp.Lists[0].Domains != 1 || comp.Lists[0].CIDRs != 1 {
 		t.Fatalf("url list after: %+v", comp.Lists[0]) // www.blocked-site.org is covered
 	}
@@ -236,7 +236,7 @@ func TestListsUpdate(t *testing.T) {
 	if len(res) != 2 || res[0].Failure == nil || res[0].Failure.Code != "fetch_failed" || strings.Contains(res[0].Failure.Message, "example.org") {
 		t.Fatalf("failed source: %+v", res)
 	}
-	comp, _ = c.CompiledRouting(nil)
+	comp, _ = c.CompiledRouting()
 	if !comp.Lists[0].Active || !comp.Lists[1].Active {
 		t.Fatalf("after a failure: %+v", comp.Lists)
 	}
@@ -266,7 +266,7 @@ func TestListsUpdate(t *testing.T) {
 	if info := a.ListInfo(c, urlList); !info.Stale {
 		t.Fatalf("not stale: %+v", info)
 	}
-	comp, _ = c.CompiledRouting(nil)
+	comp, _ = c.CompiledRouting()
 	if !comp.Lists[0].Active {
 		t.Fatal("a stale list stopped applying")
 	}
@@ -316,7 +316,7 @@ func TestListsLimits(t *testing.T) {
 		res[0].Failure.Limit.What != profile.LimitCIDRs || res[0].Failure.Limit.Value != profile.MaxCIDRs+1 {
 		t.Fatalf("over the limit: %+v", res)
 	}
-	comp, _ := c.CompiledRouting(nil)
+	comp, _ := c.CompiledRouting()
 	if st := comp.Lists[0]; st.Active || st.Code != routing.ListLimitExceeded || st.Limit == nil || st.Limit.Max != profile.MaxCIDRs {
 		t.Fatalf("compiled: %+v", st)
 	}
@@ -356,7 +356,7 @@ func TestListsOnlyThroughTunnel(t *testing.T) {
 	if n.conns.Load() != 0 {
 		t.Fatalf("the sources got %d connections", n.conns.Load())
 	}
-	comp, _ := c.CompiledRouting(nil)
+	comp, _ := c.CompiledRouting()
 	if comp.Lists[0].Code != routing.ListNotLoaded || comp.Lists[1].Code != routing.ListNotLoaded {
 		t.Fatalf("compiled: %+v", comp.Lists)
 	}

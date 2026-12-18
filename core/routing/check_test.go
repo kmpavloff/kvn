@@ -223,3 +223,75 @@ func pick(t *testing.T, router routing.Router, name string, ip netip.Addr) strin
 	}
 	return route.GetOutboundTag()
 }
+
+// All the layers of docs/M5.md 3.1 compiled together — the person's
+// sites, their lists, the network's lists (entries and a preset), the
+// mode's default — decide as xray's router does, and every layer decides
+// some of the cases.
+func TestCheckLayersMatchXray(t *testing.T) {
+	fs := files(map[string]*Content{
+		fileA:      {Domains: []string{"domain:example.ru", "keyword:shop"}, CIDRs: []string{"198.51.100.0/24"}},
+		"ru-local": {Domains: []string{"domain:ru", "domain:xn--p1ai"}, CIDRs: []string{"198.51.0.0/16"}},
+	})
+	dev := &Settings{Rules: []Rule{
+		{Entry: "bank.example.ru", Action: profile.ActionProxy},
+		{Entry: "203.0.113.0/28", Action: profile.ActionDirect},
+		{Entry: "full:www.example.org", Action: profile.ActionDirect},
+	}, Lists: []List{{ID: "mine", Name: "Mine", File: fileA, Action: profile.ActionDirect, Enabled: true}}}
+	net := &Network{Mode: ModeExcept, Lists: []NetworkList{
+		{ID: "work", Name: "Work", Action: profile.ActionProxy, Source: "inline", Domains: []string{"domain:shop.example.ru", "domain:example.org"},
+			CIDRs: []string{"198.51.100.128/25", "203.0.113.0/24"}},
+		{ID: "ru", Name: "Russian sites", Action: profile.ActionDirect, Source: "preset", Preset: "ru-local", Domains: []string{"domain:ru", "domain:xn--p1ai"},
+			CIDRs: []string{"198.51.0.0/16"}},
+	}}
+	names := []string{"bank.example.ru", "www.bank.example.ru", "example.ru", "shop.example.ru", "eshop.example.com", "www.example.org",
+		"example.org", "a.example.org", "mail.ru", "xn--e1afmkfd.xn--p1ai", "example.com", "kvn.example", "ru"}
+	ips := []netip.Addr{netip.MustParseAddr("198.51.100.7"), netip.MustParseAddr("198.51.100.200"), netip.MustParseAddr("198.51.7.1"),
+		netip.MustParseAddr("203.0.113.5"), netip.MustParseAddr("203.0.113.100"), netip.MustParseAddr("192.0.2.1"),
+		netip.MustParseAddr("10.0.0.1")}
+	seen := map[string]bool{}
+	for _, mode := range []string{ModeNetwork, ModeExcept, ModeOnly, ModeAll} {
+		s := *dev
+		s.Mode = mode
+		c := Compile(&s, net, fs)
+		router := xrayRouter(t, c.Routing)
+		check := func(name string, ip netip.Addr) {
+			t.Helper()
+			res := c.CheckTarget(name, ip)
+			seen[res.Via] = true
+			if got := pick(t, router, name, ip); xrayconf.TagFor(res.Action) != got {
+				t.Fatalf("mode %s: %q %v: Check says %s (%s %s), xray picks %s", mode, name, ip, res.Action, res.Via, res.List, got)
+			}
+		}
+		for _, n := range names {
+			check(n, netip.Addr{})
+			for _, ip := range ips {
+				check(n, ip)
+			}
+		}
+		for _, ip := range ips {
+			check("", ip)
+		}
+	}
+	for _, via := range []string{ViaLAN, ViaDeviceRule, ViaDeviceList, ViaNetworkList, ViaDefault} {
+		if !seen[via] {
+			t.Errorf("no decision by %s: %v", via, seen)
+		}
+	}
+	// The order itself: the person's entry before their list before the
+	// network's lists, the network's entries before its preset.
+	c := Compile(dev, net, fs)
+	for q, want := range map[string]string{
+		"bank.example.ru": ViaDeviceRule + "/", "shop.example.ru": ViaDeviceList + "/mine",
+		"a.example.org": ViaNetworkList + "/work", "mail.ru": ViaNetworkList + "/ru", "198.51.100.200": ViaDeviceList + "/mine",
+		"198.51.7.1": ViaNetworkList + "/ru", "example.com": ViaDefault + "/",
+	} {
+		r, _ := c.Check(q)
+		if r.Via+"/"+r.List != want {
+			t.Errorf("%s: %s/%s, want %s", q, r.Via, r.List, want)
+		}
+	}
+	if r, _ := c.Check("mail.ru"); r.Preset != "ru-local" || r.Name != "Russian sites" {
+		t.Errorf("network preset: %+v", r)
+	}
+}

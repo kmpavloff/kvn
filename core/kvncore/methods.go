@@ -581,6 +581,15 @@ type accessReq struct {
 	ID string `json:"id"`
 }
 
+// vpnConfigReq: WithoutRouting gives the profile without split
+// tunnelling (everything through the VPN): the Apple extension asks so
+// until it has a resolver of the local network (docs/M5.md, 10.2, step
+// M5.5), since the screen that would let the person override the
+// network's rules is not shown there either.
+type vpnConfigReq struct {
+	WithoutRouting bool `json:"without_routing,omitempty"`
+}
+
 func required(field, v string) error {
 	if strings.TrimSpace(v) == "" {
 		return badRequest("%s is required", field)
@@ -966,7 +975,7 @@ func (c *Core) register() {
 	}))
 
 	// vpn (vpn.start, vpn.stop, vpn.state are registered by vpnhost)
-	d.Register("vpn.config", method(c, func(ctx context.Context, _ *empty) (any, error) {
+	d.Register("vpn.config", method(c, func(ctx context.Context, r *vpnConfigReq) (any, error) {
 		cl, _, err := c.accesses.Active()
 		if err != nil {
 			return nil, err
@@ -974,6 +983,18 @@ func (c *Core) register() {
 		p, err := cl.EngineProfile()
 		if err != nil {
 			return nil, err
+		}
+		if r.WithoutRouting {
+			pp, err := profile.Parse([]byte(p))
+			if err != nil {
+				return nil, err
+			}
+			pp.Routing = profile.Routing{}
+			b, err := pp.JSON()
+			if err != nil {
+				return nil, err
+			}
+			p = string(b)
 		}
 		return map[string]any{"profile": json.RawMessage(p)}, nil
 	}))
@@ -1010,7 +1031,44 @@ func (c *Core) profileResult(id, stateJSON string, err error) (any, error) {
 			}
 		}
 	}
+	c.networkRulesSeen(id)
 	return st, nil
+}
+
+// networkRulesSeen follows the network's rules of access id after a
+// profile came: when they changed since this core last looked (or it
+// has not looked yet), routing.changed with "source": "network" (the
+// engine already got the new profile) and the network's lists without
+// content are downloaded.
+func (c *Core) networkRulesSeen(id string) {
+	cl, err := c.accesses.Get(id)
+	if err != nil {
+		return
+	}
+	nr, err := cl.NetworkRules()
+	if err != nil {
+		return
+	}
+	c.netMu.Lock()
+	if c.netStamps == nil {
+		c.netStamps = map[string]string{}
+	}
+	prev, seen := c.netStamps[id]
+	c.netStamps[id] = nr.Stamp
+	c.netMu.Unlock()
+	if seen && prev == nr.Stamp {
+		return
+	}
+	if seen {
+		c.d.Emit("routing.changed", map[string]string{"id": id, "source": "network"})
+	}
+	if nr.Rules == nil {
+		return
+	}
+	if info, err := c.routingInfo(cl, id); err == nil {
+		info.Device.Lists = nil // only the network's here
+		c.fetchNew(cl, id, info)
+	}
 }
 
 // activeChanged tells the platforms and the UI that another access is

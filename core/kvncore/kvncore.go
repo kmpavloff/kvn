@@ -41,6 +41,7 @@ import (
 	"kvn/core/engine"
 	"kvn/core/internal/admintunnel"
 	"kvn/core/internal/callapi"
+	"kvn/core/internal/netrouting"
 	"kvn/core/internal/vpnhost"
 	"kvn/core/profile"
 	"kvn/core/routing"
@@ -48,6 +49,7 @@ import (
 	"kvn/internal/adminlink"
 	"kvn/internal/adminops"
 	"kvn/internal/clientapi"
+	"kvn/internal/model"
 	"kvn/internal/secret"
 	"kvn/internal/version"
 	"kvn/internal/xraydist"
@@ -125,6 +127,10 @@ type Core struct {
 
 	// listNudge makes the schedule of list updates look now (lists.go).
 	listNudge chan struct{}
+	// netStamps: the version of each access's network rules this core
+	// last saw with a profile (methods.go, networkRulesSeen).
+	netMu     sync.Mutex
+	netStamps map[string]string
 }
 
 // openError is an Open failure; its message is the error JSON.
@@ -204,6 +210,7 @@ func open(cfg config, storageKey []byte, deliver func(string)) (*Core, error) {
 	c.register()
 	c.registerRouting()
 	c.registerLists()
+	c.registerClusterRouting()
 	return c, nil
 }
 
@@ -322,8 +329,12 @@ func classify(err error) string {
 	case errors.Is(err, admin.ErrCorrupt), errors.Is(err, client.ErrCorruptState),
 		errors.Is(err, secret.ErrDecrypt), errors.Is(err, secret.ErrNotSealed):
 		return CodeStorageCorrupt
-	case errors.As(err, new(*profile.LimitError)):
+	case errors.As(err, new(*profile.LimitError)), errors.As(err, new(*model.RoutingLimitError)):
 		return CodeLimitExceeded
+	case errors.As(err, new(*netrouting.Error)):
+		var ne *netrouting.Error
+		errors.As(err, &ne)
+		return ne.Code
 	case errors.Is(err, routing.ErrInvalid):
 		return CodeListInvalid
 	case errors.Is(err, client.ErrAppsEmpty):

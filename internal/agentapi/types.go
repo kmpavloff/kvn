@@ -52,6 +52,11 @@ const FeatureEnrollObs = "enroll_obs"
 // dropped, and a removed node that calls in is told it was removed.
 const FeatureNodeRemoval = "node_removal"
 
+// FeatureRouting: the agent hands the network's routing rules (the
+// routing record, docs/M5.md 4) to devices with their profile. Older
+// agents store and forward the record but do not hand it out.
+const FeatureRouting = "routing"
+
 // Has reports whether the agent announces feature f.
 func (i *Info) Has(f string) bool {
 	for _, x := range i.Features {

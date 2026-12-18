@@ -42,6 +42,7 @@ Map<String, Object?> _health({
   List<Map<String, Object?>> peers = const [],
   Map<String, Object?>? via,
   String version = '0.1.0',
+  List<String>? features,
 }) => {
   'node_id': 'n',
   'agent_version': version,
@@ -57,6 +58,7 @@ Map<String, Object?> _health({
   'time': _now.toIso8601String(),
   'peers': peers,
   'via': ?via,
+  'features': ?features,
 };
 
 /// The statuses of the fleet in [_fleet].
@@ -64,7 +66,10 @@ List<Map<String, Object?>> _statuses() => [
   {
     'name': 'vps1',
     'path': 'vless',
-    'health': _health(peers: [_peer('vps2'), _peer('vps3')]),
+    'health': _health(
+      peers: [_peer('vps2'), _peer('vps3')],
+      features: ['reenroll', 'peers', 'enroll_obs', 'node_removal', 'admin_vless', 'routing'],
+    ),
   },
   {
     'name': 'vps2',
@@ -75,7 +80,11 @@ List<Map<String, Object?>> _statuses() => [
       via: {'node_id': 'n-vps1', 'name': 'vps1', 'report_time': _now.toIso8601String(), 'age_sec': 40},
     ),
   },
-  {'name': 'vps3', 'outdated': true, 'health': _health(version: '0.0.9')},
+  {
+    'name': 'vps3',
+    'outdated': true,
+    'health': _health(version: '0.0.9', features: ['reenroll', 'peers']),
+  },
   {
     'name': 'vps4',
     'health': _health(
@@ -294,6 +303,7 @@ void main() {
       find.descendant(of: find.byKey(const Key('server.channel')), matching: find.text('the VPN channel (VLESS)')),
       findsOneWidget,
     );
+    expect(find.byKey(const Key('server.noRouting')), findsNothing);
     await tester.pageBack();
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const Key('server.vps2')));
@@ -304,6 +314,8 @@ void main() {
     await tester.tap(find.byKey(const Key('server.vps3')));
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('server.outdated')), findsOneWidget);
+    // Its agent does not hand the network's rules to devices (M5.4).
+    expect(find.text('Devices do not get the network’s rules through this server — update it.'), findsOneWidget);
     expect(find.byKey(const Key('server.upgrade')), findsOneWidget);
     await tester.pageBack();
     await tester.pumpAndSettle();

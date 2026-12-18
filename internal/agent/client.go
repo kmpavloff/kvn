@@ -358,6 +358,9 @@ func (a *Agent) buildProfile(deviceID, reqCluster string, nonce []byte, now time
 	for _, r := range a.rep.Records() {
 		switch {
 		case r.Kind == state.KindAdmin, r.Kind == model.KindCluster, r.Kind == model.KindNode,
+			// The network's rules (docs/M5.md, 4.2), live or deleted: a
+			// tombstone takes them away on the device (last writer wins).
+			r.Kind == model.KindRouting && r.ID == a.rep.ClusterID(),
 			r.Kind == model.KindDevice && r.ID == deviceID,
 			r.Kind == model.KindClient && r.ID == clientID && clientID != "",
 			r.Kind == model.KindPolicy && r.ID == policyID && policyID != "":

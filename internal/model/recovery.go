@@ -27,7 +27,7 @@ func Admins(rep *state.Replica) []AdminInfo {
 // with the new root, unsigned, with the same kind, ID, deletion and
 // payload, and the admin keys that lose access. Admin records are not
 // carried over (the new root grants anew), and the cluster settings record
-// moves to the new cluster ID. Tombstones of devices and nodes are carried
+// and the network's routing rules move to the new cluster ID. Tombstones of devices and nodes are carried
 // over with their content (docs/M3.md, 7.6): a revoked device's traffic
 // still counts for its client, a removed node's key keeps its reports and
 // enrollment observations verifiable. Other tombstones are not: nothing
@@ -47,9 +47,9 @@ func Reroot(recs []state.Record, oldClusterID, newClusterID string) (carry []sta
 			continue
 		case r.Deleted && r.Kind != KindDevice && r.Kind != KindNode, r.Kind == KindPeering, r.Kind == KindAdminInfo, r.Kind == KindServerSSH:
 			continue
-		case r.Kind == KindCluster && r.ID != oldClusterID:
+		case (r.Kind == KindCluster || r.Kind == KindRouting) && r.ID != oldClusterID:
 			continue
-		case r.Kind == KindCluster:
+		case r.Kind == KindCluster || r.Kind == KindRouting:
 			r.ID = newClusterID
 		}
 		carry = append(carry, state.Record{Kind: r.Kind, ID: r.ID, Deleted: r.Deleted, Payload: r.Payload})

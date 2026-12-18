@@ -720,6 +720,18 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
     return ListUpdate.listFrom(r['lists']);
   }
 
+  /// The network's rules for all its devices (admin of the active
+  /// network, `cluster.routing_get`; syncs with the servers).
+  Future<NetworkRules> loadNetworkRules() async => NetworkRules.fromJson(await core.call('cluster.routing_get'));
+
+  /// Changes the network's rules (`cluster.routing_set`): absent fields
+  /// keep their value; [lists] replaces all the lists; [clear] removes the
+  /// rules. The answer says on how many servers the change landed.
+  Future<NetworkRules> setNetworkRules({String? mode, List<Map<String, Object?>>? lists, bool clear = false}) async =>
+      NetworkRules.fromJson(
+        await core.call('cluster.routing_set', {'mode': ?mode, 'lists': ?lists, if (clear) 'clear': true}),
+      );
+
   /// The sources of the presets and their licences (`routing.presets`).
   Future<String> presetsNotice() async => (await core.call('routing.presets'))['notice'] as String? ?? '';
 

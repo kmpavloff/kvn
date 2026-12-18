@@ -376,6 +376,59 @@ FakeRouting _routingLists() {
   return r;
 }
 
+/// The network's rules on a device (step M5.4): the device follows the
+/// network ("everything except"), with the network's sites, a preset and
+/// a list by link.
+FakeRouting _routingNetwork() => FakeRouting()
+  ..network = {
+    'mode': 'except',
+    'lists': [
+      FakeRouting.networkList(
+        id: 'sites-proxy',
+        name: 'Сайты через VPN',
+        action: 'proxy',
+        entries: ['work.example.com', 'mail.example.org'],
+        domains: 2,
+      ),
+      FakeRouting.networkList(
+        id: 'url-1',
+        name: 'Заблокированное',
+        action: 'proxy',
+        host: 'lists.example.org',
+        domains: 1180,
+        cidrs: 24,
+      ),
+      FakeRouting.networkList(id: 'ru-direct', action: 'direct', preset: 'ru-direct', domains: 930, cidrs: 1130),
+    ],
+  };
+
+/// The network's rules for its admin: everything except Russian sites, a
+/// bank's site and a list by link; one server not updated yet.
+FakeNetworkRules _networkRules() => FakeNetworkRules(
+  mode: 'except',
+  lists: [
+    {
+      'id': 'sites-direct',
+      'name': 'Сайты напрямую',
+      'action': 'direct',
+      'source': 'inline',
+      'entries': ['bank.example.ru', 'gosuslugi.example.ru'],
+    },
+    {
+      'id': 'url-1',
+      'name': 'Заблокированное',
+      'action': 'proxy',
+      'source': 'url',
+      'url': 'https://lists.example.org/blocked.txt',
+    },
+    {'id': 'ru-direct', 'action': 'direct', 'source': 'preset', 'preset': 'ru-direct'},
+  ],
+  servers: [
+    {'name': 'Амстердам', 'node_id': 'n1', 'routing': true},
+    {'name': 'Франкфурт', 'node_id': 'n2', 'routing': false},
+  ],
+)..exists = true;
+
 final _screens = <(String, Future<void> Function(WidgetTester))>[
   ('01-connection-off', (tester) async => _pump(tester, _client())),
   (
@@ -456,6 +509,20 @@ final _screens = <(String, Future<void> Function(WidgetTester))>[
       // Further down: my sites and the list by link.
       final top = tester.getTopLeft(find.byKey(const Key('routing.preset.ru-direct'))).dy;
       await tester.drag(find.byType(ListView).last, Offset(0, 140 - top - 700));
+      await tester.pumpAndSettle();
+    },
+  ),
+  (
+    '04l-routing-network',
+    (tester) async {
+      await _pump(tester, {..._client(), ..._routingNetwork().methods()});
+      await tester.ensureVisible(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('connection.routing')));
+      await tester.pumpAndSettle();
+      // The mode "as the network sets" and the network's lists.
+      final top = tester.getTopLeft(find.byKey(const Key('routing.mode.network'))).dy;
+      await tester.drag(find.byType(ListView).last, Offset(0, 100 - top));
       await tester.pumpAndSettle();
     },
   ),
@@ -827,6 +894,34 @@ final _screens = <(String, Future<void> Function(WidgetTester))>[
     },
   ),
   ('11c-admins', (tester) async => _admins(tester)),
+  (
+    '11e-network-rules',
+    (tester) async {
+      await _pump(tester, {..._admin(), ..._networkRules().methods()});
+      await tester.tap(find.text('Настройки'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('settings.networkRules')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings.networkRules')));
+      await tester.pumpAndSettle();
+    },
+  ),
+  (
+    '11f-network-rules-lists',
+    (tester) async {
+      await _pump(tester, {..._admin(), ..._networkRules().methods()});
+      await tester.tap(find.text('Настройки'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.byKey(const Key('settings.networkRules')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings.networkRules')));
+      await tester.pumpAndSettle();
+      // The sites and the list by link.
+      final top = tester.getTopLeft(find.byKey(const Key('netrules.preset.ru-blocked-full'))).dy;
+      await tester.drag(find.byType(ListView).last, Offset(0, 100 - top));
+      await tester.pumpAndSettle();
+    },
+  ),
   (
     '11d-admin-revoke',
     (tester) async {

@@ -15,11 +15,17 @@ type View struct {
 	// Peering is the node-to-node credential (nil: none yet; nodes do not
 	// exchange records). Only the record whose ID is the cluster ID counts
 	// when the source knows its cluster ID.
-	Peering  *Peering
-	Nodes    map[string]*Node
-	Policies map[string]*Policy
-	Clients  map[string]*Client
-	Devices  map[string]*Device
+	Peering *Peering
+	// Routing is the network's split tunnelling rules (nil: none, or a
+	// record this version cannot read — RoutingErr says why). As for
+	// Peering, only the record whose ID is the cluster ID counts when the
+	// source knows its cluster ID.
+	Routing    *Routing
+	RoutingErr error
+	Nodes      map[string]*Node
+	Policies   map[string]*Policy
+	Clients    map[string]*Client
+	Devices    map[string]*Device
 	// RevokedDevices maps deleted devices to their client, from tombstones
 	// that name it (DeviceTombstone).
 	RevokedDevices map[string]string
@@ -78,13 +84,16 @@ func NewView(src Source) (*View, []error) {
 		clusterID = c.ClusterID()
 	}
 	var errs []error
-	for _, kind := range []string{KindCluster, KindNode, KindPolicy, KindClient, KindDevice, KindPeering} {
+	for _, kind := range []string{KindCluster, KindNode, KindPolicy, KindClient, KindDevice, KindPeering, KindRouting} {
 		for _, rec := range src.List(kind) {
-			if kind == KindPeering && clusterID != "" && rec.ID != clusterID {
+			if (kind == KindPeering || kind == KindRouting) && clusterID != "" && rec.ID != clusterID {
 				continue
 			}
 			e, err := Decode(rec)
 			if err != nil {
+				if kind == KindRouting {
+					v.RoutingErr = err
+				}
 				errs = append(errs, err)
 				continue
 			}
@@ -102,6 +111,8 @@ func NewView(src Source) (*View, []error) {
 				v.Devices[rec.ID] = x
 			case *Peering:
 				v.Peering = x
+			case *Routing:
+				v.Routing = x
 			}
 		}
 	}

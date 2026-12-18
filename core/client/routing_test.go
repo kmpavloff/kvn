@@ -37,12 +37,12 @@ func TestRoutingStorage(t *testing.T) {
 	if err := c.SetRouting(set); err != nil {
 		t.Fatal(err)
 	}
-	comp, err := c.CompiledRouting(nil)
+	comp, err := c.CompiledRouting()
 	if err != nil || len(comp.Routing.Rules) != 1 || !comp.Lists[0].Active {
 		t.Fatalf("compiled: %+v %v", comp, err)
 	}
 	c.mu.Lock()
-	r := c.engineRoutingLocked()
+	r := c.engineRoutingLocked(nil)
 	c.mu.Unlock()
 	if !r.Split() {
 		t.Fatal("engine routing without rules")
@@ -56,7 +56,7 @@ func TestRoutingStorage(t *testing.T) {
 		t.Fatalf("damaged settings: %v", err)
 	}
 	c.mu.Lock()
-	r = c.engineRoutingLocked()
+	r = c.engineRoutingLocked(nil)
 	c.mu.Unlock()
 	if r.Split() {
 		t.Fatalf("engine routing from damaged settings: %+v", r)

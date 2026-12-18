@@ -27,7 +27,7 @@ const (
 	RevokeServers = "servers" // node records: kept by default
 	RevokePeople  = "people"  // clients and their policies
 	RevokeDevices = "devices"
-	RevokeService = "service" // cluster, peering, server_ssh: always kept
+	RevokeService = "service" // cluster, peering, server_ssh, routing: always kept
 	RevokeAdmins  = "admins"  // admin_info: never kept
 	RevokeOther   = "other"   // kinds this version does not know
 )
@@ -78,7 +78,7 @@ func revokeGroup(kind string) string {
 		return RevokePeople
 	case model.KindDevice:
 		return RevokeDevices
-	case model.KindCluster, model.KindPeering, model.KindServerSSH:
+	case model.KindCluster, model.KindPeering, model.KindServerSSH, model.KindRouting:
 		return RevokeService
 	case model.KindAdminInfo:
 		return RevokeAdmins

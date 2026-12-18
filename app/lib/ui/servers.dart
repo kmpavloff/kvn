@@ -659,6 +659,14 @@ class _ServerDetailScreenState extends State<ServerDetailScreen> with Loading<Se
                 style: theme.textTheme.bodySmall?.copyWith(color: fg),
               ),
             ],
+            if (h.lacksNetworkRules) ...[
+              const SizedBox(height: 4),
+              Text(
+                l.serverNoRoutingNote,
+                key: const Key('server.noRouting'),
+                style: theme.textTheme.bodySmall?.copyWith(color: fg),
+              ),
+            ],
             if (h.hasHealth) ...[
               const SizedBox(height: 8),
               DefaultTextStyle.merge(

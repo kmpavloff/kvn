@@ -204,13 +204,29 @@ type Network struct {
 }
 
 // NetworkList is one list of the network with its content (empty with
-// Error set when the content is not available).
+// Error set when the content is not available: Code is a List* code,
+// Limit the limit a download exceeded).
 type NetworkList struct {
 	ID, Name, Action string
-	Source           string
-	Domains, CIDRs   []string
-	Error            string
+	// Source: "preset", "url" or "inline"; Preset the preset's ID.
+	Source         string
+	Preset         string
+	Domains, CIDRs []string
+	Error          string
+	Code           string
+	Limit          *LimitError
 }
+
+// Why a network list does not apply, besides the List* codes of the
+// device's lists.
+const (
+	// ListURLRefused: the list's URL is not one this device downloads
+	// from (CheckListURL).
+	ListURLRefused = "url_refused"
+	// ListUnsupported: the list asks for something this version cannot
+	// do (an action it does not know).
+	ListUnsupported = "unsupported"
+)
 
 // Content is a list's entries (a stored file, a preset, a download).
 type Content struct {
@@ -410,17 +426,21 @@ func Compile(s *Settings, net *Network, content ContentFunc) *Compiled {
 			if l.Action == profile.ActionDirect {
 				cidrs, _ = WithoutResolvers(cidrs)
 			}
-			st := ListState{ID: l.ID, Domains: len(l.Domains), CIDRs: len(cidrs), Error: l.Error}
+			st := ListState{ID: l.ID, Domains: len(l.Domains), CIDRs: len(cidrs), Error: l.Error, Code: l.Code, Limit: l.Limit}
+			if l.Error != "" && st.Code == "" {
+				st.Code = ListNotLoaded
+			}
 			if apply && l.Error == "" {
 				switch l.Action {
 				case profile.ActionProxy, profile.ActionDirect, profile.ActionBlock:
-					if lim := add(profile.Rule{Action: l.Action, Domains: l.Domains, CIDRs: cidrs}, Origin{Via: ViaNetworkList, List: l.ID, Name: l.Name}); lim == nil {
+					o := Origin{Via: ViaNetworkList, List: l.ID, Name: l.Name, Preset: l.Preset}
+					if lim := add(profile.Rule{Action: l.Action, Domains: l.Domains, CIDRs: cidrs}, o); lim == nil {
 						st.Active = true
 					} else {
 						st.Error, st.Code, st.Limit = "the lists together exceed the limits: "+lim.Error(), ListLimitExceeded, lim
 					}
 				default:
-					st.Error = "unknown action"
+					st.Error, st.Code = "unknown action", ListUnsupported
 				}
 			}
 			c.NetworkLists = append(c.NetworkLists, st)

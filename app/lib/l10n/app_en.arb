@@ -2708,5 +2708,113 @@
         "type": "String"
       }
     }
-  }
+  },
+  "routingModeNetwork": "As the network sets",
+  "routingModeNetworkText": "Now: “{mode}”, as the network’s administrator set it. Their lists apply after your own sites.",
+  "@routingModeNetworkText": {
+    "placeholders": {
+      "mode": {
+        "type": "String"
+      }
+    }
+  },
+  "routingModeNetworkNone": "The network’s administrator set no mode: everything goes through the VPN.",
+  "routingNetworkTitle": "Network rules",
+  "routingNetworkFrom": "from the network",
+  "routingNetworkExplain": "The network’s administrator set these lists. They apply in the modes “As the network sets”, “Everything except selected” and “Only selected through VPN”, after your own sites and lists, so your entries win. To turn them off on this device, choose “Everything through VPN”.",
+  "routingNetworkOff": "They do not apply now: “Everything through VPN” is chosen.",
+  "routingNetworkNoLists": "The network sets only the mode, no lists.",
+  "routingNetworkUnreadable": "The network has rules this version of the app does not understand; they do not apply. Update the app.",
+  "routingNetworkMore": "and {count} more",
+  "@routingNetworkMore": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "routingListUrlRefused": "Does not apply: the link is not allowed.",
+  "routingCheckNetworkPresetName": "By its name: the network’s list “{name}”.",
+  "@routingCheckNetworkPresetName": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "routingCheckNetworkPresetAddress": "By its address: the network’s list “{name}”.",
+  "@routingCheckNetworkPresetAddress": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "settingsNetworkRules": "Rules for all devices",
+  "settingsNetworkRulesText": "What goes through the VPN on the network’s devices",
+  "netRulesIntro": "The network’s devices get these rules with their next profile update. Everyone can override them on their own device: choose another mode, or “Everything through VPN”, and the network’s rules do not apply there.",
+  "netRulesLacking": "Devices do not get the network’s rules through these servers — update them: {servers}.",
+  "@netRulesLacking": {
+    "placeholders": {
+      "servers": {
+        "type": "String"
+      }
+    }
+  },
+  "netRulesUnknown": "Could not check: {servers}.",
+  "@netRulesUnknown": {
+    "placeholders": {
+      "servers": {
+        "type": "String"
+      }
+    }
+  },
+  "netRulesUnreadable": "The network’s rules were written by a newer version of kvn that this one does not understand. Saving here replaces them.",
+  "netRulesMode": "Mode for the devices",
+  "netRulesModeHelp": "Applies on devices where “As the network sets” is chosen (the default).",
+  "netRulesModeNone": "Not set",
+  "netRulesModeNoneText": "Everything goes through the VPN; the lists below apply only where people choose a mode with lists themselves.",
+  "netRulesModeAllText": "Everything through the server; the network’s lists do not apply.",
+  "netRulesModeExceptText": "Everything through the VPN except the sites that go direct.",
+  "netRulesModeOnlyText": "Only the sites marked “through VPN”; everything else goes direct, as without a VPN.",
+  "netRulesSites": "Sites and addresses",
+  "netRulesSitesEmpty": "Add a site that should go through the VPN or direct on every device.",
+  "netRulesSitesProxyName": "Sites through VPN",
+  "netRulesSitesDirectName": "Sites direct",
+  "netRulesUrlEmpty": "A list from the Internet: each device downloads it itself, only through the VPN, and updates it daily.",
+  "netRulesOther": "Other lists of the network",
+  "netRulesEntries": "entries: {count}",
+  "@netRulesEntries": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "netRulesSaved": "{servers, plural, one{Saved on {delivered} of {servers} server} other{Saved on {delivered} of {servers} servers}}",
+  "@netRulesSaved": {
+    "placeholders": {
+      "delivered": {
+        "type": "int"
+      },
+      "servers": {
+        "type": "int"
+      }
+    }
+  },
+  "netRulesUpdated": "Changed {date}",
+  "@netRulesUpdated": {
+    "placeholders": {
+      "date": {
+        "type": "String"
+      }
+    }
+  },
+  "netRulesNone": "The network sets nothing yet: every device decides for itself.",
+  "netRulesClear": "Remove the network’s rules",
+  "netRulesClearTitle": "Remove the rules for all devices?",
+  "netRulesClearText": "Devices go back to their own settings; where “As the network sets” is chosen, everything goes through the VPN.",
+  "netRulesCleared": "The network’s rules are removed",
+  "netRulesUrlDelete": "Remove the list?",
+  "serverNoRoutingNote": "Devices do not get the network’s rules through this server — update it."
 }

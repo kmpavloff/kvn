@@ -65,6 +65,10 @@ const (
 	CodeAgentBinary        = "agent_binary_missing"
 	CodeAgentTooOld        = "agent_too_old"
 	CodeXrayUnavailable    = "xray_unavailable"
+	// The network's routing rules (docs/M5.md, 4): a limit of the record,
+	// a list URL that is not allowed.
+	CodeLimitExceeded = "limit_exceeded"
+	CodeURLRefused    = "url_refused"
 	// Second admin devices (docs/ADMINS.md, 7).
 	CodePairingInvalid  = "pairing_invalid"
 	CodePairingExpired  = "pairing_expired"
@@ -751,13 +755,26 @@ func (c *cluster) sign(kind, id string, payload any, deleted bool) (state.Record
 // commit saves the local copy and delivers records to every connected
 // server. It fails if a server rejects a record or no server got them.
 func (c *cluster) commit(ctx context.Context, recs ...state.Record) error {
+	_, err := c.commitCounted(ctx, recs...)
+	return err
+}
+
+// Delivery is how many servers got a change (Servers: the servers of the
+// cluster the change was for).
+type Delivery struct {
+	Delivered int `json:"delivered"`
+	Servers   int `json:"servers"`
+}
+
+// commitCounted is commit that also says how many servers got the records.
+func (c *cluster) commitCounted(ctx context.Context, recs ...state.Record) (Delivery, error) {
 	if err := c.a.Home.SaveReplica(c.rep); err != nil {
-		return err
+		return Delivery{}, err
 	}
 	all := c.all()
 	if len(all) == 0 {
 		c.logf("no servers yet; saved locally, will be sent on \"server add\"")
-		return nil
+		return Delivery{}, nil
 	}
 	delivered := 0
 	var rejected []string
@@ -785,13 +802,14 @@ func (c *cluster) commit(ctx context.Context, recs ...state.Record) error {
 			}
 		}
 	}
+	d := Delivery{Delivered: delivered, Servers: len(all)}
 	if len(rejected) > 0 {
-		return errorf(CodeRejected, "rejected: %s", strings.Join(rejected, "; "))
+		return d, errorf(CodeRejected, "rejected: %s", strings.Join(rejected, "; "))
 	}
 	if delivered == 0 {
-		return errorf(CodeNotDelivered, "no server received the change; it is saved locally and will be sent on the next command")
+		return d, errorf(CodeNotDelivered, "no server received the change; it is saved locally and will be sent on the next command")
 	}
-	return nil
+	return d, nil
 }
 
 // findClient resolves a client by ID or unique name.

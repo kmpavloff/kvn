@@ -203,7 +203,10 @@ final class SystemVpn {
   /// with it). `work` queue.
   @discardableResult
   private func writeConfig() -> Bool {
-    let out = CoreHolder.shared.call("vpn.config", "{}")
+    // Without split tunnelling until the extension has a resolver of the
+    // local network (docs/M5.md, 10.2, step M5.5): the screen that lets
+    // the person override the network's rules is not shown on macOS yet.
+    let out = CoreHolder.shared.call("vpn.config", "{\"without_routing\": true}")
     guard let profile = Self.result(out)?["profile"] as? [String: Any] else { return false }
     let pinned = Self.result(CoreHolder.shared.call("vpn.servers", "{}"))?["pinned"] as? String ?? ""
     // The connection the profile belongs to (several connections, issue

@@ -42,6 +42,10 @@ func TestReroot(t *testing.T) {
 	// it moves.
 	sign(adminPriv, KindServerSSH, "n-1", []byte(`{"host":"203.0.113.5","port":22,"host_key":"ssh-ed25519 AAAA"}`), false)
 	sign(rootPriv, KindServerSSH, "n-gone", nil, true)
+	// The network's routing rules move to the new cluster ID, as the
+	// cluster settings do (docs/M5.md, 4.2).
+	sign(adminPriv, KindRouting, old, []byte(`{"mode":"except","lists":[]}`), false)
+	sign(rootPriv, KindRouting, "stale", []byte(`{"lists":[]}`), false)
 
 	if got := Admins(rep); len(got) != 3 || !got[0].Root || got[0].ID != old {
 		t.Fatalf("admins = %+v", got)
@@ -50,7 +54,7 @@ func TestReroot(t *testing.T) {
 	if !slices.Equal(dropped, []string{string(state.KeyIDOf(adminPub))}) {
 		t.Fatalf("dropped = %v", dropped)
 	}
-	if len(carry) != 4 {
+	if len(carry) != 5 {
 		t.Fatalf("carry = %+v", carry)
 	}
 	for _, r := range carry {
@@ -61,6 +65,10 @@ func TestReroot(t *testing.T) {
 		case KindCluster:
 			if r.ID != "newid" || string(r.Payload) != `{"name":"fam"}` {
 				t.Fatalf("cluster record = %+v", r)
+			}
+		case KindRouting:
+			if r.ID != "newid" || r.Deleted || string(r.Payload) != `{"mode":"except","lists":[]}` {
+				t.Fatalf("routing record = %+v", r)
 			}
 		case KindClient:
 			if r.ID != "c-1" || r.Deleted {

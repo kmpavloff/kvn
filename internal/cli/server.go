@@ -251,6 +251,9 @@ func cmdServerStatus(ctx context.Context, e *env, args []string) error {
 		if h.LastError != "" {
 			fmt.Fprintf(e.out, "  last error: %s\n", h.LastError)
 		}
+		if h.AgentVersion != "" && !h.Info.Has(agentapi.FeatureRouting) {
+			fmt.Fprintf(e.out, "  devices do not get the network's routing rules through this server yet: upgrade it\n")
+		}
 		// A report's sync times are on the node's clock when it made the
 		// report: show them as of then.
 		at := now

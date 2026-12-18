@@ -465,7 +465,18 @@ class ServerHealth {
       outdated = j['outdated'] == true,
       path = _str(j['path']),
       peers = _list((j['health'] as Map?)?['peers']).map(PeerSync.fromJson).toList(),
+      hasFeatures = (j['health'] as Map?)?['features'] is List,
+      features = ((j['health'] as Map?)?['features'] as List?)?.whereType<String>().toList() ?? const [],
       hasHealth = j['health'] is Map;
+
+  /// What the agent supports beyond M2.2 ([hasFeatures]: the health says;
+  /// fakes and very old agents do not).
+  final bool hasFeatures;
+  final List<String> features;
+
+  /// The agent does not hand the network's rules to devices (an agent
+  /// before M5.4; docs/M5.md 4.2).
+  bool get lacksNetworkRules => hasFeatures && !features.contains('routing');
 
   final String name;
 
@@ -829,12 +840,48 @@ class RoutingList {
       source = switch (_str(j['source'])) {
         'preset' => 'preset',
         'url' => 'url',
+        'inline' => 'inline',
         _ => 'file',
       },
+      fromNetwork = false,
+      entries = const [],
+      _host = '',
       file = _str(j['file']),
       preset = _str(j['preset']),
       url = _str(j['url']),
       format = _str(j['format']),
+      domains = _int(j['domains']),
+      cidrs = _int(j['cidrs']),
+      active = j['active'] == true,
+      error = _errorCode(_str(j['error'])),
+      errorMessage = _str(j['error_message']),
+      limit = ErrorLimit.fromJson(j['limit']),
+      updatedAt = _time(j['updated_at']),
+      snapshot = j['snapshot'] == true,
+      stale = j['stale'] == true,
+      loading = j['loading'] == true,
+      updateError = ListFailure.fromJson(j['update_error']);
+
+  /// A list of the network's rules (`routing.get` network.lists): always
+  /// on, read-only here; a list by URL shows only its host; an inline
+  /// list its entries.
+  RoutingList.network(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      name = _str(j['name']),
+      action = _str(j['action']),
+      enabled = true,
+      source = switch (_str(j['source'])) {
+        'preset' => 'preset',
+        'url' => 'url',
+        _ => 'inline',
+      },
+      file = '',
+      preset = _str(j['preset']),
+      url = '',
+      _host = _str(j['host']),
+      format = _str(j['format']),
+      entries = (j['entries'] as List?)?.whereType<String>().toList() ?? const [],
+      fromNetwork = true,
       domains = _int(j['domains']),
       cidrs = _int(j['cidrs']),
       active = j['active'] == true,
@@ -858,8 +905,16 @@ class RoutingList {
   final String action;
   final bool enabled;
 
-  /// `file`, `preset` or `url`.
+  /// `file`, `preset` or `url`; `inline` for a network's list with its
+  /// entries in the record.
   final String source;
+
+  /// The list comes from the network's rules ([RoutingList.network]).
+  final bool fromNetwork;
+
+  /// The entries of a network's inline list, as the screen shows them.
+  final List<String> entries;
+  final String _host;
 
   /// The stored file's ID (the SHA-256 of its text).
   final String file;
@@ -896,9 +951,10 @@ class RoutingList {
   bool get isFile => source == 'file';
   bool get isPreset => source == 'preset';
   bool get isUrl => source == 'url';
+  bool get isInline => source == 'inline';
 
   /// The host of a list by URL.
-  String get host => Uri.tryParse(url)?.host ?? url;
+  String get host => _host.isNotEmpty ? _host : (Uri.tryParse(url)?.host ?? url);
 
   /// The list as `routing.set` keeps it (its source), with changes.
   Map<String, Object?> toSet({bool? enabled, String? action}) => {
@@ -974,7 +1030,17 @@ class RoutingInfo {
       maxRules = _int((j['limits'] as Map?)?['rules']),
       maxLists = _int((j['limits'] as Map?)?['lists']),
       maxFileBytes = _int((j['limits'] as Map?)?['file_bytes']),
+      network = j['network'] is Map ? RoutingNetwork.fromJson((j['network'] as Map).cast<String, dynamic>()) : null,
+      networkUnreadable = j['network_unreadable'] == true,
       summary = (j['summary'] as Map?)?.cast<String, dynamic>() ?? const {};
+
+  /// The network's rules (docs/M5.md 4; null: the network sets none, or
+  /// an older core).
+  final RoutingNetwork? network;
+
+  /// The network has rules this app version cannot read (they do not
+  /// apply here).
+  final bool networkUnreadable;
 
   /// The connection (`a-…`).
   final String id;
@@ -1016,10 +1082,170 @@ class RoutingInfo {
     _ => 'all',
   };
 
+  /// The mode the screen shows as chosen: `network` ("as the network
+  /// sets") when the device follows the network and the network has rules;
+  /// else [shownMode] (without network rules "as the network sets" is
+  /// "everything", as in M5.1).
+  String get selectedMode => network != null && mode == 'network' ? 'network' : shownMode;
+
   /// The device's list of preset [id], if it has one.
   RoutingList? presetList(String id) => lists.where((l) => l.isPreset && l.preset == id).firstOrNull;
 
   List<Map<String, Object?>> listsToSet() => [for (final l in lists) l.toSet()];
+}
+
+/// The network's rules as a device sees them (`routing.get` network).
+class RoutingNetwork {
+  RoutingNetwork.fromJson(Map<String, dynamic> j)
+    : mode = switch (_str(j['mode'])) {
+        'all' || 'except' || 'only' => _str(j['mode']),
+        _ => '',
+      },
+      updatedAt = _time(j['updated_at']),
+      lists = _list(j['lists']).map(RoutingList.network).toList();
+
+  /// The network's default mode for devices "as the network sets"
+  /// (`all`, `except`, `only`; '' when the network sets none).
+  final String mode;
+  final DateTime? updatedAt;
+
+  /// The network's lists in the order they apply.
+  final List<RoutingList> lists;
+}
+
+/// A list of the network's rules as the admin edits them
+/// (`cluster.routing_get`).
+class NetworkRuleList {
+  const NetworkRuleList({
+    this.id = '',
+    this.name = '',
+    required this.action,
+    required this.source,
+    this.preset = '',
+    this.url = '',
+    this.format = '',
+    this.entries = const [],
+    this.domains = 0,
+    this.cidrs = 0,
+  });
+
+  NetworkRuleList.fromJson(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      name = _str(j['name']),
+      action = _str(j['action']),
+      source = switch (_str(j['source'])) {
+        'preset' => 'preset',
+        'url' => 'url',
+        _ => 'inline',
+      },
+      preset = _str(j['preset']),
+      url = _str(j['url']),
+      format = _str(j['format']),
+      entries = (j['entries'] as List?)?.whereType<String>().toList() ?? const [],
+      domains = _int(j['domains']),
+      cidrs = _int(j['cidrs']);
+
+  final String id;
+  final String name;
+
+  /// `proxy`, `direct` (`block` only from a record made elsewhere).
+  final String action;
+
+  /// `preset`, `url` or `inline`.
+  final String source;
+  final String preset;
+  final String url;
+  final String format;
+
+  /// An inline list's entries as the admin typed them (display form).
+  final List<String> entries;
+  final int domains;
+  final int cidrs;
+
+  bool get isPreset => source == 'preset';
+  bool get isUrl => source == 'url';
+  bool get isInline => source == 'inline';
+
+  String get host => Uri.tryParse(url)?.host ?? url;
+
+  /// The list as `cluster.routing_set` takes it.
+  Map<String, Object?> toSet() => {
+    if (id.isNotEmpty) 'id': id,
+    if (name.isNotEmpty) 'name': name,
+    'action': action,
+    if (isPreset) 'preset': preset,
+    if (isUrl) 'url': url,
+    if (isUrl && format.isNotEmpty) 'format': format,
+    if (isInline) 'entries': entries,
+  };
+}
+
+/// A server and whether it hands the network's rules to devices.
+class NetworkRuleServer {
+  NetworkRuleServer.fromJson(Map<String, dynamic> j)
+    : name = _str(j['name']),
+      nodeId = _str(j['node_id']),
+      routing = j['routing'] is bool ? j['routing'] as bool : null;
+
+  final String name;
+  final String nodeId;
+
+  /// true: it delivers the rules; false: its agent is too old; null:
+  /// unknown (not reached, no report).
+  final bool? routing;
+}
+
+/// The network's rules for its admin (`cluster.routing_get`,
+/// `cluster.routing_set`).
+class NetworkRules {
+  NetworkRules.fromJson(Map<String, dynamic> j)
+    : exists = j['routing'] is Map,
+      mode = switch (_str((j['routing'] as Map?)?['mode'])) {
+        'all' || 'except' || 'only' => _str((j['routing'] as Map?)?['mode']),
+        _ => '',
+      },
+      lists = _list((j['routing'] as Map?)?['lists']).map(NetworkRuleList.fromJson).toList(),
+      updatedAt = _time((j['routing'] as Map?)?['updated_at']),
+      unreadable = j['unreadable'] == true,
+      servers = _list(j['servers']).map(NetworkRuleServer.fromJson).toList(),
+      presets = _list(j['presets']).map(RoutingPreset.fromJson).toList(),
+      maxLists = _int((j['limits'] as Map?)?['lists']),
+      maxEntries = _int((j['limits'] as Map?)?['entries']),
+      delivered = (j['delivery'] as Map?) == null ? null : _int((j['delivery'] as Map)['delivered']),
+      deliveryServers = _int((j['delivery'] as Map?)?['servers']);
+
+  /// The network has rules (a live record).
+  final bool exists;
+
+  /// The default mode for devices "as the network sets" ('' none).
+  final String mode;
+  final List<NetworkRuleList> lists;
+  final DateTime? updatedAt;
+
+  /// The network has a rules record this app cannot read (a newer
+  /// version wrote it); saving here replaces it.
+  final bool unreadable;
+  final List<NetworkRuleServer> servers;
+  final List<RoutingPreset> presets;
+  final int maxLists;
+  final int maxEntries;
+
+  /// After a save: on how many of [deliveryServers] servers it landed
+  /// (null: not a save's answer).
+  final int? delivered;
+  final int deliveryServers;
+
+  /// Servers whose agent does not hand the rules to devices.
+  List<String> get lacking => [
+    for (final s in servers)
+      if (s.routing == false) s.name,
+  ];
+
+  /// Servers nobody could tell about.
+  List<String> get unknown => [
+    for (final s in servers)
+      if (s.routing == null) s.name,
+  ];
 }
 
 /// `routing.apps_get`: which apps go through the VPN (Android, one

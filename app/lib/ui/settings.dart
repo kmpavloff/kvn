@@ -15,6 +15,7 @@ import 'common.dart';
 import 'connect_self.dart';
 import 'connections.dart';
 import 'create_cluster.dart';
+import 'network_rules.dart';
 import 'networks.dart';
 import 'recover.dart';
 
@@ -111,6 +112,14 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                       subtitle: Text(l.settingsAdminsText),
                       onTap: () =>
                           Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AdminsScreen())),
+                    ),
+                    ListTile(
+                      key: const Key('settings.networkRules'),
+                      leading: const Icon(Icons.alt_route),
+                      title: Text(l.settingsNetworkRules),
+                      subtitle: Text(l.settingsNetworkRulesText),
+                      onTap: () =>
+                          Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const NetworkRulesScreen())),
                     ),
                     if (app.canConnectSelf)
                       ListTile(

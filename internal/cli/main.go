@@ -31,6 +31,9 @@ import (
 type Options struct {
 	// Tunnel opens the admin channel inside VLESS; nil: SSH only.
 	Tunnel adminops.Tunnel
+	// Routing reads the network's routing lists as the admin writes them
+	// (the app's syntax and presets); nil: plain ASCII only (routing.go).
+	Routing RoutingSyntax
 }
 
 // Main runs the CLI with the process's arguments and exits.
@@ -90,6 +93,16 @@ commands:
   device link DEVICE [--qr]
   device revoke DEVICE
   usage [--period YYYY-MM] [--json]
+  routing show [--json]                    the network's routing rules (split tunnelling for every
+                                           device) and the servers that do not hand them out yet
+  routing mode all|except|only|none        the mode of devices that follow the network: everything
+                                           through the VPN, all but the lists' "direct", only the
+                                           lists' "through the VPN"; none: the network sets no mode
+  routing add NAME --action direct|proxy (--preset ID | --url URL [--format F] | --file F [--format F] | --entry E ...)
+                                           add a list: a preset of the app, a list the devices download
+                                           through the VPN, or entries kept in the rules (2000 in all)
+  routing remove NAME                      remove a list
+  routing clear                            remove the network's rules (devices keep their own)
   admin recover --host HOST [--host HOST2 ...] [--user USER] [--identity FILE [--identity-passphrase-file F]] [--password-stdin]
                                            lost every admin key: move servers to a new root key made
                                            in this (empty) home, through root access to them; they
@@ -120,11 +133,12 @@ commands:
 // env carries what every command needs. The work is done by package
 // adminops; commands parse arguments and print results.
 type env struct {
-	home *admin.Home
-	ops  *adminops.Admin
-	in   io.Reader
-	out  io.Writer // results (links, IDs, tables)
-	log  io.Writer // progress and diagnostics
+	home    *admin.Home
+	ops     *adminops.Admin
+	routing RoutingSyntax
+	in      io.Reader
+	out     io.Writer // results (links, IDs, tables)
+	log     io.Writer // progress and diagnostics
 }
 
 func (e *env) logf(format string, a ...any) { fmt.Fprintf(e.log, format+"\n", a...) }
@@ -162,7 +176,10 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	ops := adminops.New(home)
 	ops.Tunnel = opts.Tunnel
 	ops.Platform = adminlink.PlatformCLI
-	e := &env{home: home, ops: ops, in: stdin, out: stdout, log: stderr}
+	e := &env{home: home, ops: ops, routing: opts.Routing, in: stdin, out: stdout, log: stderr}
+	if e.routing == nil {
+		e.routing = basicRouting{}
+	}
 	err := dispatch(adminops.WithReporter(ctx, reporter{e}), e, rest)
 	var ue usageError
 	switch {
@@ -238,6 +255,10 @@ func dispatch(ctx context.Context, e *env, args []string) error {
 		}
 	case "usage":
 		return cmdUsage(ctx, e, rest)
+	case "routing":
+		if len(rest) > 0 {
+			return cmdRouting(ctx, e, sub, rest[1:])
+		}
 	case "admin":
 		switch sub {
 		case "recover":

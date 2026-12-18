@@ -302,9 +302,11 @@ type UpdateOptions struct {
 }
 
 // UpdateLists downloads the access's enabled lists by URL and presets
-// that are due (or those UpdateOptions names), through the tunnel, one at
-// a time; updates of the app run one at a time. A failure keeps the last
-// good copy and is recorded with the list.
+// that are due (or those UpdateOptions names), and the network's lists
+// with a preset or a URL (their IDs are NetworkListPrefix + the network
+// list's), through the tunnel, one at a time; updates of the app run one
+// at a time. A failure keeps the last good copy and is recorded with the
+// list.
 func (a *Accesses) UpdateLists(ctx context.Context, c *Client, opts UpdateOptions) ([]ListResult, error) {
 	if opts.Done != nil {
 		defer opts.Done()
@@ -317,9 +319,16 @@ func (a *Accesses) UpdateLists(ctx context.Context, c *Client, opts UpdateOption
 	if err != nil {
 		return nil, err
 	}
+	// The device's lists, then the network's (docs/M5.md, 4.2): a list
+	// both have is downloaded once (the same cache key).
+	all := slices.Clone(s.Lists)
+	if nets, err := c.NetworkDownloads(); err == nil {
+		all = append(all, nets...)
+	}
 	var todo []routing.List
-	for _, l := range s.Lists {
-		if !l.Enabled || listKey(l) == "" || (l.Preset != "" && presets.Get(l.Preset) == nil) {
+	keys := map[string]bool{}
+	for _, l := range all {
+		if !l.Enabled || listKey(l) == "" || (l.Preset != "" && presets.Get(l.Preset) == nil) || keys[listKey(l)] {
 			continue
 		}
 		switch {
@@ -330,6 +339,7 @@ func (a *Accesses) UpdateLists(ctx context.Context, c *Client, opts UpdateOption
 		case !opts.All && !a.Due(c, l):
 			continue
 		}
+		keys[listKey(l)] = true
 		todo = append(todo, l)
 	}
 	if len(todo) == 0 {
@@ -384,8 +394,12 @@ func (a *Accesses) HoldLoading(c *Client, ids []string) (release func()) {
 	if err != nil {
 		return func() {}
 	}
+	all := slices.Clone(s.Lists)
+	if nets, err := c.NetworkDownloads(); err == nil {
+		all = append(all, nets...)
+	}
 	var ls []routing.List
-	for _, l := range s.Lists {
+	for _, l := range all {
 		if slices.Contains(ids, l.ID) && listKey(l) != "" {
 			ls = append(ls, l)
 		}

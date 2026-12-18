@@ -341,8 +341,8 @@ func (c *Cluster) Validate() error {
 }
 
 // Decode unmarshals and validates the payload of a live record. It returns
-// one of *Cluster, *Node, *Policy, *Client, *Device, *Peering; for unknown kinds
-// (including state.KindAdmin) it returns nil, nil.
+// one of *Cluster, *Node, *Policy, *Client, *Device, *Peering, *Routing; for
+// unknown kinds (including state.KindAdmin) it returns nil, nil.
 func Decode(rec state.Record) (any, error) {
 	if !ValidID(rec.ID) {
 		return nil, fmt.Errorf("%s: bad id %q", rec.Kind, rec.ID)
@@ -367,6 +367,11 @@ func Decode(rec state.Record) (any, error) {
 		v = &deviceV{}
 	case KindPeering:
 		v = &peeringV{}
+	case KindRouting:
+		if len(rec.Payload) > MaxRoutingBytes {
+			return nil, fmt.Errorf("%s/%s: %w", rec.Kind, rec.ID, &RoutingLimitError{What: "bytes", N: len(rec.Payload), Max: MaxRoutingBytes})
+		}
+		v = &routingV{}
 	default:
 		return nil, nil
 	}
@@ -389,6 +394,8 @@ func Decode(rec state.Record) (any, error) {
 		return &x.Device, nil
 	case *peeringV:
 		return &x.Peering, nil
+	case *routingV:
+		return &x.Routing, nil
 	}
 	panic("unreachable")
 }
@@ -399,6 +406,7 @@ type policyV struct{ Policy }
 type clientV struct{ Client }
 type deviceV struct{ Device }
 type peeringV struct{ Peering }
+type routingV struct{ Routing }
 
 func (x *clusterV) validate(string) error { return x.Cluster.Validate() }
 func (x *nodeV) validate(id string) error { return x.Node.Validate(id) }
@@ -406,6 +414,7 @@ func (x *policyV) validate(string) error  { return x.Policy.Validate() }
 func (x *clientV) validate(string) error  { return x.Client.Validate() }
 func (x *deviceV) validate(string) error  { return x.Device.Validate() }
 func (x *peeringV) validate(string) error { return x.Peering.Validate() }
+func (x *routingV) validate(string) error { return x.Routing.Validate() }
 
 // Period returns the usage period key ("YYYY-MM", UTC) for t.
 func Period(t time.Time) string { return t.UTC().Format("2006-01") }

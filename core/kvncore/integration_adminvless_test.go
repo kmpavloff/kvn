@@ -55,11 +55,17 @@ func itBuildOldAgent(t *testing.T, dir string) {
 	if ref == "" {
 		ref = itOldAgentRef
 	}
+	itBuildAgentAt(t, dir, ref)
+}
+
+// itBuildAgentAt builds the agent of revision ref into dir.
+func itBuildAgentAt(t *testing.T, dir, ref string) {
+	t.Helper()
 	src := t.TempDir()
 	archive := exec.Command("sh", "-c", `git archive --format=tar "$1" | tar -x -C "$2"`, "sh", ref, src)
 	archive.Dir = repoRoot
 	if out, err := archive.CombinedOutput(); err != nil {
-		t.Fatalf("git archive %s (set KVN_IT_OLD_AGENT_REF to a revision before M3.6 this clone has): %v\n%s", ref, err, out)
+		t.Fatalf("git archive %s (set KVN_IT_OLD_AGENT_REF or KVN_IT_PRE_ROUTING_REF to a revision this clone has): %v\n%s", ref, err, out)
 	}
 	arch := strings.TrimSpace(itMustSh(t, "", "docker", "info", "--format", "{{.Architecture}}"))
 	goarch := map[string]string{"aarch64": "arm64", "arm64": "arm64", "x86_64": "amd64", "amd64": "amd64"}[arch]
