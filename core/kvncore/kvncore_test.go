@@ -52,6 +52,13 @@ func (r *recorder) OnEvent(s string) {
 	}
 }
 
+// clear forgets the events so far.
+func (r *recorder) clear() {
+	r.mu.Lock()
+	r.events = nil
+	r.mu.Unlock()
+}
+
 func (r *recorder) all() []event {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -127,7 +134,7 @@ func openCore(t *testing.T, dir string, key []byte, node *fakenode.Node, agents 
 	if node != nil {
 		c.admin.Provision = node.Provision
 		c.admin.Connect = node.Connect
-		c.client.SetTunnel(node.Tunnel)
+		c.accesses.SetTunnel(node.Tunnel)
 	}
 	tc := &testCore{Core: c, t: t, rec: rec, dir: dir}
 	t.Cleanup(c.Close)
@@ -242,6 +249,7 @@ type clusterInfo struct {
 	Initialized bool   `json:"initialized"`
 	Name        string `json:"name"`
 	ID          string `json:"id"`
+	AdminKey    string `json:"admin_key"`
 	Root        bool   `json:"root"`
 	Servers     int    `json:"servers"`
 	Clients     int    `json:"clients"`
@@ -258,9 +266,11 @@ type deviceInfo struct {
 }
 
 type profileState struct {
-	DeviceID   string `json:"device_id"`
-	ClientName string `json:"client_name"`
-	Status     struct {
+	ClusterID   string `json:"cluster_id"`
+	ClusterName string `json:"cluster_name"`
+	DeviceID    string `json:"device_id"`
+	ClientName  string `json:"client_name"`
+	Status      struct {
 		State  string `json:"state"`
 		Reason string `json:"reason"`
 	} `json:"status"`
@@ -461,7 +471,15 @@ func TestAdminFlow(t *testing.T) {
 		t.Fatalf("profile.accept: %+v", ps)
 	}
 	b.rec.wait(5*time.Second, func(e event) bool { return e.Type == "profile.changed" })
-	b.fails("profile.accept", map[string]any{"link": phone.Invite.Link}, "already_enrolled")
+	// The same link again (a retry after a lost answer) updates the same
+	// access with the same key: the node gives the same answer.
+	b.must("profile.accept", map[string]any{"link": phone.Invite.Link}, &ps)
+	var pl struct {
+		Accesses []json.RawMessage `json:"accesses"`
+	}
+	if b.must("profile.list", nil, &pl); len(pl.Accesses) != 1 || ps.DeviceID != phone.DeviceID {
+		t.Fatalf("accept again: %d accesses, %+v", len(pl.Accesses), ps)
+	}
 	// A third app with the same link: the invite is used.
 	c3 := openCore(t, filepath.Join(t.TempDir(), "thief"), newKey(), node, "")
 	c3.fails("profile.accept", map[string]any{"link": phone.Invite.Link}, "invite_used")
@@ -644,13 +662,13 @@ func TestAdminFlow(t *testing.T) {
 		t.Fatalf("open with another key: %v", err)
 	}
 	// The private keys are sealed on disk.
-	for _, f := range []string{"admin/admin.key", "admin/cluster_ssh"} {
-		raw, err := os.ReadFile(filepath.Join(dirA, f))
+	for _, f := range []string{"admin.key", "cluster_ssh"} {
+		raw, err := os.ReadFile(filepath.Join(a.admin.Home.Dir, f))
 		if err != nil || !bytes.HasPrefix(raw, []byte("KVNSEAL1")) {
 			t.Fatalf("%s is not sealed: %v", f, err)
 		}
 	}
-	raw, err := os.ReadFile(filepath.Join(b.dir, "client", "device.key"))
+	raw, err := os.ReadFile(filepath.Join(accessDir(t, b), "device.key"))
 	if err != nil || !bytes.HasPrefix(raw, []byte("KVNSEAL1")) {
 		t.Fatalf("device key is not sealed: %v", err)
 	}

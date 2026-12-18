@@ -16,7 +16,8 @@ final class CoreHolder: NSObject, KvncoreEventListenerProtocol {
 
   private var profileObservers: [([String: Any]) -> Void] = []
 
-  /// Observes profile.changed events (the profile state); main thread.
+  /// Observes profile.changed events (their data: "id" of the connection
+  /// in use and its "state", absent when there is none); main thread.
   func addProfileObserver(_ f: @escaping ([String: Any]) -> Void) {
     DispatchQueue.main.async { self.profileObservers.append(f) }
   }
@@ -29,9 +30,9 @@ final class CoreHolder: NSObject, KvncoreEventListenerProtocol {
         let d = json.data(using: .utf8),
         let e = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
         e["type"] as? String == "profile.changed",
-        let state = (e["data"] as? [String: Any])?["state"] as? [String: Any]
+        let data = e["data"] as? [String: Any]
       {
-        for f in self.profileObservers { f(state) }
+        for f in self.profileObservers { f(data) }
       }
       if let sink = self.sink {
         sink(json)

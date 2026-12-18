@@ -58,6 +58,8 @@ that cache. Servers never download it.
 
 commands:
   init [--name NAME]                       create the admin key and cluster
+  cluster rename NAME                      rename the network (any admin); apps see the new name
+                                           with their next profile refresh
   server add --host HOST [--user USER] [flags]
                                            provision a server over SSH as root or a sudo user
                                            (see "kvn server add -h")
@@ -191,6 +193,10 @@ func dispatch(ctx context.Context, e *env, args []string) error {
 	case "version":
 		fmt.Fprintln(e.out, version.Version)
 		return nil
+	case "cluster":
+		if sub == "rename" {
+			return cmdClusterRename(ctx, e, rest[1:])
+		}
 	case "server":
 		switch sub {
 		case "add":
@@ -278,6 +284,23 @@ func newFlags(e *env, name string) *flag.FlagSet {
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	fs.SetOutput(e.log)
 	return fs
+}
+
+func cmdClusterRename(ctx context.Context, e *env, args []string) error {
+	fs := newFlags(e, "cluster rename")
+	pos, err := parseFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return usageError("cluster rename NAME")
+	}
+	info, err := e.ops.ClusterRename(ctx, pos[0])
+	if err != nil {
+		return err
+	}
+	e.logf("the network is now %q", info.Name)
+	return nil
 }
 
 func cmdInit(e *env, args []string) error {

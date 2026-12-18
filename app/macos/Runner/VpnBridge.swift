@@ -65,7 +65,7 @@ final class SystemVpn {
   static let refreshInterval: TimeInterval = 5 * 60
 
   private init() {
-    CoreHolder.shared.addProfileObserver { [weak self] state in self?.onProfile(state) }
+    CoreHolder.shared.addProfileObserver { [weak self] data in self?.onProfile(data) }
   }
 
   var tunnelBundleID: String { Bundle.main.object(forInfoDictionaryKey: TunnelShared.tunnelBundleKey) as? String ?? "" }
@@ -206,7 +206,10 @@ final class SystemVpn {
     let out = CoreHolder.shared.call("vpn.config", "{}")
     guard let profile = Self.result(out)?["profile"] as? [String: Any] else { return false }
     let pinned = Self.result(CoreHolder.shared.call("vpn.servers", "{}"))?["pinned"] as? String ?? ""
-    var cfg = TunnelConfig(profile: profile, access: "active", server: pinned)
+    // The connection the profile belongs to (several connections, issue
+    // #17): another one in use later must not find this one's credentials.
+    let accessID = Self.result(CoreHolder.shared.call("profile.list", "{}"))?["active"] as? String ?? ""
+    var cfg = TunnelConfig(profile: profile, access: "active", server: pinned, accessID: accessID)
     cfg.prefer = cfg.firstServerID
     do {
       try cfg.save()
@@ -460,8 +463,24 @@ final class SystemVpn {
 
   // MARK: access
 
-  private func onProfile(_ state: [String: Any]) {
+  /// profile.changed: the connection in use changed. Its profile goes to
+  /// the extension's file when it has access; a switch to a connection
+  /// without access, or none in use any more (the last removed, or it
+  /// cannot be read), removes the file: it would hold another connection's
+  /// credentials (the next connect writes it again after the access check).
+  private func onProfile(_ data: [String: Any]) {
+    let id = data["id"] as? String ?? ""
+    guard let state = data["state"] as? [String: Any] else {
+      TunnelConfig.remove()
+      guard let m = manager, m.connection.status == .connected || m.connection.status == .connecting else { return }
+      log.notice("access lost: no connection")
+      stop(notice: ["code": "access_lost", "state": "", "reason": ""]) { _ in }
+      return
+    }
     let access = Self.access(state)
+    if access != "active", let cfg = try? TunnelConfig.load(), !cfg.accessID.isEmpty, cfg.accessID != id {
+      TunnelConfig.remove()
+    }
     if access == "active" {
       // Keep the extension's profile fresh (nodes may have changed); only
       // if the app already handed one over. A running extension takes it

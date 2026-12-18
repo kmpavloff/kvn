@@ -17,6 +17,9 @@
 // file (records with the device's VLESS credentials) through a
 // secret.Store: the app seals both with its storage key (NewWithStores);
 // FileKeyStore and plain files remain for tests and tools.
+//
+// A Client is one access (one network). The app keeps several, one
+// active, in an Accesses list (accesses.go, issue #17).
 package client
 
 import (
@@ -107,6 +110,9 @@ type Client struct {
 
 	mu        sync.Mutex // the state on disk
 	refreshMu sync.Mutex // one refresh at a time (taken before mu)
+	// gone: the access was removed (Accesses.Remove); nothing is read or
+	// written any more. Guarded by mu.
+	gone bool
 }
 
 // New opens (creating if needed) the client directory dir, with the device
@@ -239,6 +245,9 @@ func corruptState(err error) error {
 var ErrInviteExpired = errors.New("client: the invite has expired; ask for a new one")
 
 func (c *Client) load() (*stored, error) {
+	if c.gone {
+		return nil, ErrNoAccess
+	}
 	b, err := c.data.Read(filepath.Join(c.dir, stateFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, ErrNotEnrolled
@@ -254,6 +263,9 @@ func (c *Client) load() (*stored, error) {
 }
 
 func (c *Client) save(s *stored) error {
+	if c.gone {
+		return ErrNoAccess
+	}
 	b, err := json.Marshal(s)
 	if err != nil {
 		return err

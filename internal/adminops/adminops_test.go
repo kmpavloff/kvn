@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"kvn/internal/admin"
+	"kvn/internal/model"
 	"kvn/internal/provision"
 )
 
@@ -89,5 +90,47 @@ func TestConcurrentClientAdds(t *testing.T) {
 	}
 	if !strings.HasPrefix(list[0].ID, "c-") {
 		t.Fatal(list[0].ID)
+	}
+}
+
+// ClusterRename signs a new cluster settings record (keeping the
+// enrollment user) and the home's configuration follows; bad names are
+// refused before anything is signed.
+func TestClusterRename(t *testing.T) {
+	h := &admin.Home{Dir: t.TempDir()}
+	a := New(h)
+	ctx := context.Background()
+	if _, err := a.ClusterRename(ctx, "x"); CodeOf(err) != CodeNotInitialized {
+		t.Fatalf("rename without a cluster: %v", err)
+	}
+	if _, err := a.CreateCluster(ctx, "fam"); err != nil {
+		t.Fatal(err)
+	}
+	// An invite makes the cluster record with the enrollment user.
+	if _, err := a.ClientAdd(ctx, "alice", Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	rep, _ := h.Replica()
+	before, _ := model.NewView(rep)
+	for _, bad := range []string{"", " x", "x\n", strings.Repeat("ю", 17)} {
+		if _, err := a.ClusterRename(ctx, bad); CodeOf(err) != CodeBadRequest {
+			t.Fatalf("rename to %q: %v", bad, err)
+		}
+	}
+	info, err := a.ClusterRename(ctx, "Дом")
+	if err != nil || info.Name != "Дом" {
+		t.Fatalf("rename: %+v %v", info, err)
+	}
+	if cfg, _ := h.Config(); cfg.ClusterName != "Дом" {
+		t.Fatalf("config: %+v", cfg)
+	}
+	rep, _ = h.Replica()
+	v, _ := model.NewView(rep)
+	if v.ClusterName != "Дом" || (before.Cluster != nil && before.Cluster.Enrollment != nil &&
+		(v.Cluster.Enrollment == nil || v.Cluster.Enrollment.VLESSUUID != before.Cluster.Enrollment.VLESSUUID)) {
+		t.Fatalf("cluster record: %+v", v.Cluster)
+	}
+	if info, err := a.ClusterState(ctx); err != nil || info.Name != "Дом" {
+		t.Fatalf("state: %+v %v", info, err)
 	}
 }

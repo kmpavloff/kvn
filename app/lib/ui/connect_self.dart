@@ -4,6 +4,7 @@ import '../core/models.dart';
 import '../state/app_controller.dart';
 import 'admin_common.dart';
 import 'common.dart';
+import 'connections.dart';
 import 'theme.dart';
 
 /// "Connect this device" (issue #16): the admin uses the VPN of the
@@ -11,10 +12,9 @@ import 'theme.dart';
 /// invitation to see, copy or scan. The app adds a person (or takes the one
 /// with that name) and an app device for it, and accepts the device's
 /// invitation itself (client.add, device.add with an invite,
-/// profile.accept). If this device already connects through another
-/// network, that access is replaced after a question: access that ended
-/// at once, access that still works with `replace` (a VPN that is on
-/// reconnects through this network, [AppController.acceptInvite]).
+/// profile.accept). Connections through other networks stay: this one is
+/// added next to them and becomes the one in use (a VPN that is on
+/// reconnects through it, [AppController.acceptInvite]; issue #17).
 class ConnectSelfScreen extends StatefulWidget {
   const ConnectSelfScreen({super.key});
 
@@ -61,20 +61,6 @@ class _ConnectSelfScreenState extends State<ConnectSelfScreen> {
       showMessage(context, l.connectSelfNamesRequired);
       return;
     }
-    final p = app.profile;
-    // Access that still works is replaced only with the user's yes.
-    final replace = app.hasLiveAccess;
-    if (p != null && !app.profileDamaged) {
-      // Ask first, naming the access replaced: one that ended (revoked,
-      // moved to another installation) or one that still works.
-      final ok = await confirm(
-        context,
-        title: replace ? l.connectSelfReplaceLiveTitle : l.connectSelfReplaceTitle,
-        text: replace ? l.connectSelfReplaceLiveText(p.clusterName) : l.connectSelfReplaceText(p.clusterName),
-        action: l.connectSelfReplaceAction,
-      );
-      if (!ok || !mounted) return;
-    }
     setState(() {
       _busy = true;
       _error = null;
@@ -100,7 +86,7 @@ class _ConnectSelfScreenState extends State<ConnectSelfScreen> {
         _deviceId = d.deviceId;
         link = d.invite?.link ?? '';
       }
-      await app.acceptInvite(link, replace: replace);
+      await app.acceptInvite(link);
       await app.reloadCluster();
       if (!mounted) return;
       showMessage(context, l.connectSelfDone(app.cluster?.name ?? ''));
@@ -118,7 +104,8 @@ class _ConnectSelfScreenState extends State<ConnectSelfScreen> {
     final theme = Theme.of(context);
     final app = AppScope.of(context);
     final network = app.cluster?.name ?? '';
-    final own = app.hasOwnAccess;
+    final own = app.ownAccess != null;
+    final other = app.profileDamaged ? null : app.profile;
     return PopScope(
       canPop: !_busy,
       child: Scaffold(
@@ -143,13 +130,12 @@ class _ConnectSelfScreenState extends State<ConnectSelfScreen> {
                       text: l.connectSelfAlready(network),
                     )
                   else ...[
-                    if (app.hasLiveAccess) ...[
+                    if (other != null) ...[
                       NoteCard(
                         key: const Key('connectSelf.foreign'),
-                        icon: Icons.swap_horiz,
-                        tone: Tone.warn,
-                        title: l.foreignAccessTitle(app.profile!.clusterName),
-                        text: l.connectSelfReplacesLive,
+                        icon: Icons.add_link,
+                        tone: Tone.neutral,
+                        text: l.connectSelfAdds(other.clusterName),
                       ),
                       const SizedBox(height: 16),
                     ],
@@ -233,7 +219,7 @@ class ConnectSelfCard extends StatelessWidget {
             Text(
               other == null
                   ? l.connectSelfCardText
-                  : app.hasLiveAccess
+                  : app.profile!.state != 'revoked'
                   ? l.connectSelfCardForeign(other)
                   : l.connectSelfCardEnded(other),
               style: Theme.of(context).textTheme.bodyMedium?.copyWith(color: p.onAccentSoft),
@@ -256,7 +242,8 @@ class ConnectSelfCard extends StatelessWidget {
 
 /// The connection goes through another network than the one this device
 /// manages (issue #16): said on the connection screen, with the switch to
-/// the own network ("Connect this device", which asks first).
+/// the own network — a plain switch if this device has a connection
+/// through it already, else "Connect this device", which adds one.
 class ForeignAccessCard extends StatelessWidget {
   const ForeignAccessCard({super.key});
 
@@ -274,11 +261,19 @@ class ForeignAccessCard extends StatelessWidget {
         tone: Tone.warn,
         title: l.foreignAccessTitle(p.clusterName),
         text: l.foreignAccessText(app.cluster?.name ?? ''),
-        action: TextButton(
-          key: const Key('foreignAccess.switch'),
-          onPressed: () => Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const ConnectSelfScreen())),
-          child: Text(l.foreignAccessSwitch(app.cluster?.name ?? '')),
-        ),
+        action: switch (app.ownAccess) {
+          final own? when own.id.isNotEmpty => TextButton(
+            key: const Key('foreignAccess.use'),
+            onPressed: () => switchToAccess(context, own),
+            child: Text(l.foreignAccessUse(app.cluster?.name ?? '')),
+          ),
+          _ => TextButton(
+            key: const Key('foreignAccess.switch'),
+            onPressed: () =>
+                Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const ConnectSelfScreen())),
+            child: Text(l.foreignAccessSwitch(app.cluster?.name ?? '')),
+          ),
+        },
       ),
     );
   }

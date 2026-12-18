@@ -22,16 +22,18 @@ let dir = FileManager.default.temporaryDirectory.appendingPathComponent("tc-\(UU
 try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 let url = dir.appendingPathComponent("tunnel-config.json")
 let profile: [String: Any] = ["version": 1, "servers": [["id": "vless:n1", "vless": ["address": "10.0.2.2"]], ["id": "vless:n2", "vless": ["address": "h.example"]]]]
-var cfg = TunnelConfig(profile: profile, access: "active", server: "vless:n2")
+var cfg = TunnelConfig(profile: profile, access: "active", server: "vless:n2", accessID: "a-000000000001")
 cfg.prefer = cfg.firstServerID
 try! cfg.save(to: url)
 let back = try! TunnelConfig.load(from: url)
-check(back.server == "vless:n2" && back.prefer == "vless:n1" && back.access == "active", "config round trip")
+check(
+  back.server == "vless:n2" && back.prefer == "vless:n1" && back.access == "active" && back.accessID == "a-000000000001",
+  "config round trip")
 check(back.serverHosts == ["10.0.2.2", "h.example"], "server hosts")
 let attrs = try! FileManager.default.attributesOfItem(atPath: url.path)
 check((attrs[.posixPermissions] as? Int) == 0o600, "config mode 0600")
 // A file of an older app (no server/prefer): automatic.
 try! JSONSerialization.data(withJSONObject: ["version": 1, "profile": profile, "access": "active"]).write(to: url)
 let old = try! TunnelConfig.load(from: url)
-check(old.server == "" && old.prefer == "", "older file is automatic")
+check(old.server == "" && old.prefer == "" && old.accessID == "", "older file is automatic, of no known connection")
 exit(failures == 0 ? 0 : 1)

@@ -13,6 +13,7 @@ import 'admin_join.dart';
 import 'admins.dart';
 import 'common.dart';
 import 'connect_self.dart';
+import 'connections.dart';
 import 'create_cluster.dart';
 import 'recover.dart';
 
@@ -81,6 +82,13 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                       ),
                     ),
                     ListTile(
+                      key: const Key('settings.rename'),
+                      leading: const Icon(Icons.edit_outlined),
+                      title: Text(l.renameNetwork),
+                      subtitle: Text(l.renameNetworkText),
+                      onTap: () => renameNetwork(context),
+                    ),
+                    ListTile(
                       key: const Key('settings.admins'),
                       leading: const Icon(Icons.admin_panel_settings_outlined),
                       title: Text(l.settingsAdmins),
@@ -108,13 +116,22 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                       ),
                   ],
                   SectionTitle(l.settingsMore),
+                  if (app.isClient || app.accesses.isNotEmpty)
+                    ListTile(
+                      key: const Key('settings.connections'),
+                      leading: const Icon(Icons.hub_outlined),
+                      title: Text(l.connectionsTitle),
+                      subtitle: Text(l.settingsConnectionsText),
+                      onTap: () =>
+                          Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const ConnectionsScreen())),
+                    ),
                   // Always: a new invitation must be reachable also on a
                   // device that connects already.
                   ListTile(
                     key: const Key('settings.invite'),
                     leading: const Icon(Icons.mail_outline),
                     title: Text(l.welcomeHaveInvite),
-                    subtitle: Text(app.isClient ? l.settingsInviteReplaceText : l.settingsInviteText),
+                    subtitle: Text(app.isClient ? l.settingsInviteAddText : l.settingsInviteText),
                     onTap: () =>
                         Navigator.push(context, MaterialPageRoute<void>(builder: (_) => const AcceptInviteScreen())),
                   ),
@@ -124,15 +141,12 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
                       leading: const Icon(Icons.dns_outlined),
                       title: Text(app.setupUnfinished ? l.welcomeSetupContinue : l.welcomeSetup),
                       subtitle: Text(
-                        app.setupUnfinished
-                            ? l.welcomeSetupContinueText(cluster?.name ?? '')
-                            : l.settingsSetupText,
+                        app.setupUnfinished ? l.welcomeSetupContinueText(cluster?.name ?? '') : l.settingsSetupText,
                       ),
                       onTap: () => Navigator.push(
                         context,
                         MaterialPageRoute<void>(
-                          builder: (_) =>
-                              app.setupUnfinished ? const AddServerScreen() : const CreateClusterScreen(),
+                          builder: (_) => app.setupUnfinished ? const AddServerScreen() : const CreateClusterScreen(),
                         ),
                       ),
                     ),
@@ -195,6 +209,71 @@ class _SettingsScreenState extends State<SettingsScreen> with Loading<SettingsSc
       ),
     );
   }
+}
+
+/// Asks for the network's new name and renames it (cluster.rename): any
+/// administrator may; the family's apps see it with their next check.
+Future<void> renameNetwork(BuildContext context) async {
+  final app = AppScope.read(context);
+  final l = context.l;
+  final ctl = TextEditingController(text: app.cluster?.name ?? '');
+  final name = await showDialog<String>(
+    context: context,
+    builder: (_) {
+      String? error;
+      return StatefulBuilder(
+        builder: (dialog, setState) {
+          void submit() {
+            final v = ctl.text.trim();
+            if (v.isEmpty || utf8.encode(v).length > 32) {
+              setState(() => error = l.renameNetworkInvalid);
+              return;
+            }
+            Navigator.pop(dialog, v);
+          }
+
+          return AlertDialog(
+            title: Text(l.renameNetwork),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(l.renameNetworkText),
+                const SizedBox(height: 16),
+                TextField(
+                  key: const Key('rename.name'),
+                  controller: ctl,
+                  autofocus: true,
+                  textCapitalization: TextCapitalization.sentences,
+                  decoration: InputDecoration(labelText: l.clusterNameLabel, errorText: error),
+                  onChanged: (_) {
+                    if (error != null) setState(() => error = null);
+                  },
+                  onSubmitted: (_) => submit(),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: Text(MaterialLocalizations.of(dialog).cancelButtonLabel),
+              ),
+              FilledButton(key: const Key('rename.ok'), onPressed: submit, child: Text(l.renameNetworkAction)),
+            ],
+          );
+        },
+      );
+    },
+  );
+  // The controller is left to the garbage collector: the dialog may still
+  // be animating out.
+  if (name == null || name == app.cluster?.name || !context.mounted) return;
+  final done = await runBusy(context, () async {
+    await app.core.call('cluster.rename', {'name': name});
+    await app.reloadCluster();
+    return true;
+  });
+  if (done == true && context.mounted) showMessage(context, l.renameNetworkDone(name));
 }
 
 /// Builds the diagnostics report from what the core offers without

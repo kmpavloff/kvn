@@ -9,6 +9,7 @@ import 'accept_invite.dart';
 import 'admin_join.dart';
 import 'common.dart';
 import 'connect_self.dart';
+import 'connections.dart';
 import 'format.dart';
 import 'messages.dart';
 import 'server_sheet.dart';
@@ -110,6 +111,7 @@ class _ConnectionScreenState extends State<ConnectionScreen> {
                         children: [
                           const JoinPendingCard(),
                           const ForeignAccessCard(),
+                          const AccessRow(),
                           _StatusCard(profile: p),
                           const SizedBox(height: 16),
                           _ConnectCard(

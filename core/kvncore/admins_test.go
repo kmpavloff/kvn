@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -206,11 +207,28 @@ func TestCoreSecondAdmin(t *testing.T) {
 	if !strings.Contains(ow.Raw, `"kind":"client"`) || !strings.Contains(ow.Raw, `"name":"alice"`) || !strings.Contains(ow.Raw, `"by_name":"Pixel 9"`) {
 		t.Fatalf("record.overwritten: %s", ow.Raw)
 	}
+	// Any admin renames the network (the cluster settings record), the
+	// helper too; the main app sees it after its next sync.
+	var renamed clusterInfo
+	b.must("cluster.rename", map[string]any{"name": "Семья"}, &renamed)
+	if renamed.Name != "Семья" {
+		t.Fatalf("cluster.rename: %+v", renamed)
+	}
+	a.must("client.list", nil, nil)
+	if a.must("cluster.state", nil, &renamed); renamed.Name != "Семья" {
+		t.Fatalf("the main app after a sync: %+v", renamed)
+	}
+	if cfg, _ := b.admin.Home.Config(); cfg.ClusterName != "Семья" {
+		t.Fatalf("the helper's config: %+v", cfg)
+	}
+	for _, bad := range []string{"", " fam", "fam ", "a\x00b", "a\u200bb", strings.Repeat("я", 17)} {
+		b.fails("cluster.rename", map[string]any{"name": bad}, "bad_request")
+	}
 	b.fails("admin.pair", nil, "not_root")
 	b.fails("admin.join", map[string]any{"link": pair.Link}, "already_initialized")
 
 	// The main app's invites are sealed with the rest of its data.
-	raw, err := os.ReadFile(filepath.Join(a.dir, "admin", "pairings.json"))
+	raw, err := os.ReadFile(filepath.Join(a.admin.Home.Dir, "pairings.json"))
 	if err != nil || !secret.IsSealed(raw) {
 		t.Fatalf("pairings.json not sealed: %v", err)
 	}
@@ -249,7 +267,10 @@ func TestCoreSecondAdmin(t *testing.T) {
 		SSHPending []string `json:"ssh_pending"`
 	}
 	a.must("admin.revoke", map[string]any{"key": g.Key, "discard": true, "keep": []string{bob}}, &rv)
-	if len(rv.Kept) != 1 || rv.Kept[0] != bob || len(rv.Dropped) == 0 || rv.SSH || rv.SSHPending == nil {
+	// The cluster settings record the helper signed (its rename) is a
+	// service record: always kept, re-signed by the root.
+	if len(rv.Kept) != 2 || !slices.Contains(rv.Kept, bob) || !slices.ContainsFunc(rv.Kept, func(r string) bool { return strings.HasPrefix(r, "cluster/") }) ||
+		len(rv.Dropped) == 0 || rv.SSH || rv.SSHPending == nil {
 		t.Fatalf("admin.revoke: %+v", rv)
 	}
 	b.fails("client.list", nil, "admin_key_refused")
@@ -259,7 +280,7 @@ func TestCoreSecondAdmin(t *testing.T) {
 	}
 	b.must("admin.leave", nil, &left)
 	b.must("cluster.state", nil, &st)
-	if st.Initialized || !strings.HasPrefix(left.Aside, "admin.previous-") {
+	if st.Initialized || !strings.HasPrefix(left.Aside, "admins/n-") || !strings.Contains(left.Aside, ".previous-") {
 		t.Fatalf("after admin.leave: %+v %+v", st, left)
 	}
 	if _, err := os.Stat(filepath.Join(dirB, left.Aside, "admin.key")); err != nil {
@@ -272,7 +293,7 @@ func TestCoreSecondAdmin(t *testing.T) {
 	b.must("admin.join", map[string]any{"link": pair.Link, "name": "Pixel"}, nil)
 	b.must("admin.join_cancel", nil, nil)
 	b.fails("admin.join_cancel", nil, "not_found")
-	if _, err := os.Stat(filepath.Join(dirB, "admin", "join.key")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(b.admin.Home.Dir, "join.key")); !os.IsNotExist(err) {
 		t.Fatalf("join.key left: %v", err)
 	}
 	var pc struct {

@@ -399,6 +399,15 @@ func (h *Host) check(ctx context.Context, prof *profile.Profile, srv profile.Ser
 	return err == nil
 }
 
+// ResetServers forgets the results of the candidate checks: the full core
+// calls it when another access (another network, with other servers)
+// becomes active, so no check of one access shows in another's list.
+func (h *Host) ResetServers() {
+	h.resMu.Lock()
+	h.results = map[string]probeResult{}
+	h.resMu.Unlock()
+}
+
 func (h *Host) record(id string, up bool, d time.Duration) {
 	h.resMu.Lock()
 	h.results[id] = probeResult{up: up, latency: d, at: time.Now().UTC()}

@@ -599,13 +599,45 @@ class InviteInfo {
       deviceId = _str(j['device_id']),
       expiresAt = _time(j['expires_at']),
       expired = j['expired'] == true,
-      nodes = _list(j['nodes']).map((n) => _str(n['address'])).toList();
+      nodes = _list(j['nodes']).map((n) => _str(n['address'])).toList(),
+      accessId = _str(j['access_id']);
 
   final String clusterId;
   final String deviceId;
   final DateTime? expiresAt;
   final bool expired;
   final List<String> nodes;
+
+  /// The stored connection accepting it would renew (same network and
+  /// device, or an ended connection of that network); empty: it is added.
+  final String accessId;
+}
+
+/// A connection of this device (an entry of `profile.list`): one network
+/// it can connect through, with its own device key and state. [state] is
+/// null when its data cannot be read ([errorCode] says why).
+class AccessEntry {
+  AccessEntry.fromJson(Map<String, dynamic> j)
+    : id = _str(j['id']),
+      active = j['active'] == true,
+      state = j['state'] is Map ? ProfileState.fromJson((j['state'] as Map).cast<String, dynamic>()) : null,
+      errorCode = _str((j['error'] as Map?)?['code']);
+
+  const AccessEntry({required this.id, this.active = false, this.state, this.errorCode = ''});
+
+  final String id;
+  final bool active;
+  final ProfileState? state;
+  final String errorCode;
+
+  AccessEntry copyWith({bool? active, ProfileState? state}) => AccessEntry(
+    id: id,
+    active: active ?? this.active,
+    state: state ?? this.state,
+    errorCode: state != null ? '' : errorCode,
+  );
+
+  static List<AccessEntry> listFrom(Map<String, dynamic> j) => _list(j['accesses']).map(AccessEntry.fromJson).toList();
 }
 
 /// The client profile state (`profile.state`, `profile.accept`,

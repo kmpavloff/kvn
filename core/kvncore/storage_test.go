@@ -146,22 +146,103 @@ func assertNoPlain(t *testing.T, dir string, secrets []string) {
 	}
 }
 
-// assertSealed checks that every data file present is sealed and the
-// storage is in the current format.
+// assertSealed checks that every file of the app's data is sealed (all
+// but the public SSH keys and the xray cache) and the storage is in the
+// current format.
 func assertSealed(t *testing.T, dir string, key []byte) {
 	t.Helper()
 	s, _ := secret.NewSealed(key)
-	for _, rel := range dataFiles() {
-		raw, err := os.ReadFile(filepath.Join(dir, rel))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
+	filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			if d != nil && d.IsDir() && d.Name() == "cache" {
+				return filepath.SkipDir
+			}
+			return err
 		}
-		if err != nil || !secret.IsSealed(raw) {
-			t.Errorf("%s is not sealed (%v)", rel, err)
+		if strings.HasSuffix(path, ".pub") {
+			return nil
 		}
-	}
+		if raw, err := os.ReadFile(path); err != nil || !secret.IsSealed(raw) {
+			t.Errorf("%s is not sealed (%v)", path, err)
+		}
+		return nil
+	})
 	if v, err := s.Read(filepath.Join(dir, checkFile)); err != nil || string(v) != string(checkValue(storageFormat)) {
 		t.Errorf("storage.check: %q %v", v, err)
+	}
+}
+
+// activeIn reads the active entry of a sealed index (accesses or
+// networks) of a closed app directory.
+func activeIn(t *testing.T, path string, key []byte) string {
+	t.Helper()
+	s, _ := secret.NewSealed(key)
+	b, err := s.Read(path)
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	var x struct {
+		Active string `json:"active"`
+	}
+	if err := json.Unmarshal(b, &x); err != nil {
+		t.Fatal(err)
+	}
+	return x.Active
+}
+
+// accessDirIn is the active access's directory of an app directory.
+func accessDirIn(t *testing.T, dir string, key []byte) string {
+	t.Helper()
+	return filepath.Join(dir, "client", activeIn(t, filepath.Join(dir, "client", "accesses.json"), key))
+}
+
+// homeDirIn is the active managed network's directory of an app directory.
+func homeDirIn(t *testing.T, dir string, key []byte) string {
+	t.Helper()
+	return filepath.Join(dir, "admins", activeIn(t, filepath.Join(dir, "admins", "networks.json"), key))
+}
+
+// accessDir is the active access's directory of an open test core.
+func accessDir(t *testing.T, c *testCore) string {
+	t.Helper()
+	_, id, err := c.accesses.Active()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(c.dir, "client", id)
+}
+
+// toV2 turns an app directory of the current format with one access and
+// one managed network into what an app of storage format 2 left: the
+// same sealed files, byte for byte, in client/ and admin/ (a takeover in
+// progress in admin.takeover/), no indexes, storage.check of format 2.
+func toV2(t *testing.T, dir string, key []byte) {
+	t.Helper()
+	s, _ := secret.NewSealed(key)
+	if _, err := os.Stat(filepath.Join(dir, "client", "accesses.json")); err == nil {
+		adir := accessDirIn(t, dir, key)
+		for _, f := range []string{"state.json", "device.key"} {
+			if err := os.Rename(filepath.Join(adir, f), filepath.Join(dir, "client", f)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Remove(adir); err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(filepath.Join(dir, "client", "accesses.json"))
+	}
+	if _, err := os.Stat(filepath.Join(dir, "admins", "networks.json")); err == nil {
+		home := homeDirIn(t, dir, key)
+		for _, m := range [][2]string{{home, "admin"}, {home + ".takeover", "admin.takeover"}} {
+			if err := os.Rename(m[0], filepath.Join(dir, m[1])); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+		os.Remove(filepath.Join(dir, "admins", "networks.json"))
+		os.Remove(filepath.Join(dir, "admins"))
+	}
+	if err := s.Write(filepath.Join(dir, checkFile), []byte("kvn storage key check v2")); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -187,8 +268,9 @@ func snapshot(t *testing.T, p *populated) string {
 // of format 1.
 func downgrade(t *testing.T, dir string, key []byte) {
 	t.Helper()
+	toV2(t, dir, key)
 	s, _ := secret.NewSealed(key)
-	for _, rel := range dataFiles() {
+	for _, rel := range legacyDataFiles() {
 		p := filepath.Join(dir, rel)
 		b, err := s.Read(p)
 		if errors.Is(err, os.ErrNotExist) {
@@ -229,8 +311,9 @@ func TestStorageSealed(t *testing.T) {
 		assertNoPlain(t, d.dir, p.secrets)
 	}
 	// The sealed base names are unique (the name is what is authenticated).
-	seen := map[string]bool{checkFile: true, "admin.key": true, "cluster_ssh": true, "recovery.key": true, "join.key": true, "join_ssh": true, "device.key": true}
-	for _, rel := range dataFiles() {
+	seen := map[string]bool{checkFile: true, "admin.key": true, "cluster_ssh": true, "recovery.key": true, "join.key": true, "join_ssh": true,
+		"device.key": true, "accesses.json": true, "networks.json": true}
+	for _, rel := range legacyDataFiles() {
 		if seen[filepath.Base(rel)] {
 			t.Fatalf("sealed base name %s used twice", filepath.Base(rel))
 		}
@@ -281,7 +364,7 @@ func TestStorageMigration(t *testing.T) {
 		t.Fatalf("interrupted open: %v", err)
 	}
 	var plain, sealed int
-	for _, rel := range dataFiles() {
+	for _, rel := range legacyDataFiles() {
 		raw, err := os.ReadFile(filepath.Join(p.dirA, rel))
 		if err != nil {
 			continue
@@ -311,10 +394,10 @@ func TestStorageMigration(t *testing.T) {
 		assertSealed(t, d.dir, d.key)
 		assertNoPlain(t, d.dir, p.secrets)
 	}
-	// Opening again changes nothing (format 2 already).
-	raw1, _ := os.ReadFile(filepath.Join(p.dirA, "admin", "records.json"))
+	// Opening again changes nothing (the current format already).
+	raw1, _ := os.ReadFile(filepath.Join(p.a.admin.Home.Dir, "records.json"))
 	p.reopen(t)
-	if raw2, _ := os.ReadFile(filepath.Join(p.dirA, "admin", "records.json")); !bytes.Equal(raw1, raw2) {
+	if raw2, _ := os.ReadFile(filepath.Join(p.a.admin.Home.Dir, "records.json")); !bytes.Equal(raw1, raw2) {
 		t.Fatal("records rewritten by a second open")
 	}
 }
@@ -326,8 +409,8 @@ func TestStorageMigration(t *testing.T) {
 // (cluster.recover sets the damaged home aside, nothing is deleted).
 func TestStorageDamage(t *testing.T) {
 	p := populate(t)
-	recs := filepath.Join(p.dirA, "admin", "records.json")
-	servers := filepath.Join(p.dirA, "admin", "servers.json")
+	recs := filepath.Join(p.a.admin.Home.Dir, "records.json")
+	servers := filepath.Join(p.a.admin.Home.Dir, "servers.json")
 	good, _ := os.ReadFile(recs)
 	goodServers, _ := os.ReadFile(servers)
 	restore := func() {
@@ -370,7 +453,7 @@ func TestStorageDamage(t *testing.T) {
 	restore()
 
 	// The client: a damaged state is no "not enrolled".
-	state := filepath.Join(p.dirB, "client", "state.json")
+	state := filepath.Join(accessDir(t, p.b), "state.json")
 	st, _ := os.ReadFile(state)
 	st[len(st)/2] ^= 0x40
 	os.WriteFile(state, st, 0o600)
@@ -382,7 +465,7 @@ func TestStorageDamage(t *testing.T) {
 		t.Fatalf("vpn.start on a damaged state: %s", raw)
 	}
 	// A damaged device key too: the new invite brings a new one.
-	dk := filepath.Join(p.dirB, "client", "device.key")
+	dk := filepath.Join(accessDir(t, p.b), "device.key")
 	k, _ := os.ReadFile(dk)
 	k[len(k)-1] ^= 1
 	os.WriteFile(dk, k, 0o600)
@@ -413,7 +496,7 @@ func TestStorageDamage(t *testing.T) {
 	if end.Type != "operation.failed" {
 		t.Fatalf("recovery: %s", end.Raw)
 	}
-	asides, _ := filepath.Glob(filepath.Join(p.dirA, "admin.damaged-*"))
+	asides, _ := filepath.Glob(p.a.admin.Home.Dir + ".damaged-*")
 	if len(asides) != 1 {
 		t.Fatalf("set aside: %v", asides)
 	}

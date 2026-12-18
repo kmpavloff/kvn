@@ -431,3 +431,23 @@ func TestInviteOffline(t *testing.T) {
 		t.Fatalf("device after reset: %+v (before %+v)", nd, d)
 	}
 }
+
+func TestClusterRename(t *testing.T) {
+	home := t.TempDir()
+	if _, _, code := kvn(t, home, "", "init", "--name", "fam"); code != 0 {
+		t.Fatal("init failed")
+	}
+	if _, errOut, code := kvn(t, home, "", "cluster", "rename", "Дом"); code != 0 || !strings.Contains(errOut, `"Дом"`) {
+		t.Fatalf("rename: %d %s", code, errOut)
+	}
+	cfg, err := (&admin.Home{Dir: home}).Config()
+	if err != nil || cfg.ClusterName != "Дом" {
+		t.Fatalf("config: %+v %v", cfg, err)
+	}
+	if _, _, code := kvn(t, home, "", "cluster", "rename"); code != 2 {
+		t.Fatalf("rename without a name: %d", code)
+	}
+	if _, _, code := kvn(t, home, "", "cluster", "rename", " x"); code != 2 {
+		t.Fatalf("rename to a bad name: %d", code)
+	}
+}

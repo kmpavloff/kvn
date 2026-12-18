@@ -8,6 +8,7 @@ import 'admin_common.dart';
 import 'admin_join.dart';
 import 'admin_pair.dart';
 import 'common.dart';
+import 'connections.dart';
 import 'format.dart';
 
 final _linkPattern = RegExp(r'kvn://[^\s"<>]+');
@@ -20,10 +21,9 @@ String? extractInviteLink(String? text) => text == null ? null : _linkPattern.fi
 /// what the link says; then registration on the node. An admin invitation
 /// (`kvn://a/`) goes to the joining of this device as an admin device, a
 /// new admin device's answer (`kvn://r/`) to its confirmation on the main
-/// device. Reachable in every state: a device that already connects is
-/// told which access the invite would replace, and asked first; access
-/// that still works is replaced only after that yes (profile.accept with
-/// `replace`).
+/// device. Reachable in every state: the invitation's connection is added
+/// next to the ones the device has (issue #17), or renews the one of the
+/// same network; the confirmation says which.
 class AcceptInviteScreen extends StatefulWidget {
   const AcceptInviteScreen({super.key, this.initialLink});
 
@@ -105,24 +105,12 @@ class _AcceptInviteScreenState extends State<AcceptInviteScreen> {
 
   Future<void> _accept() async {
     final app = AppScope.read(context);
-    final l = context.l;
-    final current = app.profile;
-    final replace = app.hasLiveAccess;
-    if (current != null && !app.profileDamaged) {
-      final ok = await confirm(
-        context,
-        title: l.inviteReplaceTitle,
-        text: replace ? l.inviteReplaceLiveText(current.clusterName) : l.inviteReplaceText(current.clusterName),
-        action: l.inviteReplaceAction,
-      );
-      if (!ok || !mounted) return;
-    }
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      await app.acceptInvite(_link!, replace: replace);
+      await app.acceptInvite(_link!);
       if (!mounted) return;
       showMessage(context, context.l.inviteAccepted);
       Navigator.of(context).popUntil((route) => route.isFirst);
@@ -246,7 +234,14 @@ class _AcceptInviteScreenState extends State<AcceptInviteScreen> {
     final l = context.l;
     final theme = Theme.of(context);
     final app = AppScope.of(context);
-    final current = app.profileDamaged ? null : app.profile;
+    final renews = info.accessId.isEmpty ? null : app.accesses.where((a) => a.id == info.accessId).firstOrNull;
+    final others = [
+      for (final a in app.accesses)
+        if (a.state != null) accessName(l, a),
+    ];
+    if (others.isEmpty && app.accesses.isEmpty && app.profile != null && !app.profileDamaged) {
+      others.add(app.profile!.clusterName);
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -272,15 +267,21 @@ class _AcceptInviteScreenState extends State<AcceptInviteScreen> {
           ),
         ),
         if (info.expired) ...[const SizedBox(height: 16), InlineError(error: CoreException('invite_expired', ''))],
-        if (current != null) ...[
+        if (renews != null) ...[
           const SizedBox(height: 16),
           NoteCard(
-            key: const Key('invite.replaces'),
-            icon: Icons.swap_horiz,
-            tone: Tone.warn,
-            text: app.hasLiveAccess
-                ? l.inviteReplaceLiveNote(current.clusterName)
-                : l.inviteReplaceNote(current.clusterName),
+            key: const Key('invite.renews'),
+            icon: Icons.autorenew,
+            tone: Tone.neutral,
+            text: l.inviteUpdatesNote(accessName(l, renews)),
+          ),
+        ] else if (others.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          NoteCard(
+            key: const Key('invite.adds'),
+            icon: Icons.add_link,
+            tone: Tone.neutral,
+            text: l.inviteAddsNote(others.join(', ')),
           ),
         ],
         if (_error != null) ...[const SizedBox(height: 16), InlineError(error: _error!)],

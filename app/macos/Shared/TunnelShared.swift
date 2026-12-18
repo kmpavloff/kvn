@@ -122,6 +122,9 @@ struct TunnelConfig {
   /// The server to try first in automatic mode: the last working one,
   /// the first of the core's profile (vpn.start "prefer").
   var prefer: String = ""
+  /// The app's connection this profile belongs to (core profile.list
+  /// "active"); the extension does not use it.
+  var accessID: String = ""
 
   enum LoadError: Error {
     case noContainer, missing, damaged
@@ -140,7 +143,7 @@ struct TunnelConfig {
     else { throw LoadError.damaged }
     return TunnelConfig(
       profile: profile, access: obj["access"] as? String ?? "", server: obj["server"] as? String ?? "",
-      prefer: obj["prefer"] as? String ?? "")
+      prefer: obj["prefer"] as? String ?? "", accessID: obj["access_id"] as? String ?? "")
   }
 
   /// Writes the file atomically, readable by the user only.
@@ -152,6 +155,7 @@ struct TunnelConfig {
   func save(to url: URL) throws {
     let data = try JSONSerialization.data(withJSONObject: [
       "version": Self.version, "profile": profile, "access": access, "server": server, "prefer": prefer,
+      "access_id": accessID,
     ])
     let tmp = url.deletingLastPathComponent().appendingPathComponent(".\(TunnelShared.configName).tmp")
     _ = try? FileManager.default.removeItem(at: tmp)
@@ -162,6 +166,12 @@ struct TunnelConfig {
       _ = try? FileManager.default.removeItem(at: tmp)
       throw LoadError.damaged
     }
+  }
+
+  /// Deletes the file (nothing to do when there is none).
+  static func remove() {
+    guard let url = TunnelShared.configURL() else { return }
+    _ = try? FileManager.default.removeItem(at: url)
   }
 
   /// Updates only the access state of an existing file (nothing to do

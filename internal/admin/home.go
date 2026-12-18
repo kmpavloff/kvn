@@ -294,6 +294,20 @@ func (h *Home) Config() (*Config, error) {
 	return &c, h.readJSON(fileConfig, &c)
 }
 
+// SetClusterName changes the network's name in the configuration (the
+// name the cluster settings record carries wins where there is one).
+func (h *Home) SetClusterName(name string) error {
+	c, err := h.Config()
+	if err != nil {
+		return err
+	}
+	if c.ClusterName == name {
+		return nil
+	}
+	c.ClusterName = name
+	return h.writeJSON(fileConfig, c)
+}
+
 // AdminKey returns the admin private key of this home: the cluster root
 // key, or a granted admin key (Config.RootKey set).
 func (h *Home) AdminKey() (ed25519.PrivateKey, error) {

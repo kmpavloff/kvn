@@ -18,9 +18,9 @@
 // that is not the main thread.
 //
 // Storage: everything lives in base_dir (the app's private directory).
-// The private keys (admin key, cluster SSH key, device key) and the data
+// The private keys (admin key, cluster SSH key, device keys) and the data
 // files (admin records, servers, configuration, recovery state; the
-// client's state) are sealed with the 32-byte storage key the platform
+// client's access list and the state of each access) are sealed with the 32-byte storage key the platform
 // keeps in Keychain/Keystore and passes to Open (package
 // kvn/internal/secret; storage.go). The SSH password of server.add is
 // used for the login only: never stored, logged, put into events or error
@@ -34,6 +34,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"time"
 
 	"kvn/core/client"
@@ -108,11 +109,17 @@ type config struct {
 
 // Core is an opened kvn core.
 type Core struct {
-	cfg    config
-	d      *callapi.Dispatcher
-	admin  *adminops.Admin
-	client *client.Client
-	vpn    *vpnhost.Host
+	cfg      config
+	d        *callapi.Dispatcher
+	admin    *adminops.Admin
+	accesses *client.Accesses
+	vpn      *vpnhost.Host
+
+	vpnMu sync.Mutex
+	// vpnAccess is the access whose profile the VPN of this core was last
+	// started with: its refreshes update the running VPN, and the link
+	// monitor checks through it.
+	vpnAccess string
 }
 
 // openError is an Open failure; its message is the error JSON.
@@ -153,12 +160,17 @@ func open(cfg config, storageKey []byte, deliver func(string)) (*Core, error) {
 	if err := openStorage(cfg.BaseDir, sealed); err != nil {
 		return nil, err
 	}
-	cl, err := client.NewWithStores(filepath.Join(cfg.BaseDir, "client"),
-		&sealedKeyStore{s: sealed, path: filepath.Join(cfg.BaseDir, "client", "device.key")}, sealed)
+	acc, err := client.OpenAccesses(filepath.Join(cfg.BaseDir, "client"), sealed, func(dir string) client.KeyStore {
+		return &sealedKeyStore{s: sealed, path: filepath.Join(dir, client.DeviceKeyFile)}
+	})
 	if err != nil {
 		return nil, openErr(CodeStorage, err.Error())
 	}
-	home := &admin.Home{Dir: filepath.Join(cfg.BaseDir, "admin"), Secrets: sealed, Data: sealed}
+	homeDir, err := activeHomeDir(cfg.BaseDir, sealed)
+	if err != nil {
+		return nil, openErr(CodeStorage, err.Error())
+	}
+	home := &admin.Home{Dir: homeDir, Secrets: sealed, Data: sealed}
 	xray := &xraydist.Source{Override: cfg.XrayDir, Cache: xraydist.CacheDir(cfg.BaseDir)}
 	if cfg.XrayDownload != nil && !*cfg.XrayDownload {
 		xray.Cache = "" // only xray_dir: no cache, no download
@@ -175,12 +187,12 @@ func open(cfg config, storageKey []byte, deliver func(string)) (*Core, error) {
 		}
 		return adminops.AgentBinaryFromDir(cfg.AgentDir, goarch)
 	}
-	c := &Core{cfg: cfg, admin: ops, client: cl}
+	c := &Core{cfg: cfg, admin: ops, accesses: acc}
 	c.d = callapi.NewDispatcher(deliver, classify)
 	c.vpn = vpnhost.New(c.d.Emit)
 	c.vpn.SetProber(c.probe)
-	c.vpn.SetPinStore(cl)
-	c.vpn.SetCandidateCheck(cl.Probe)
+	c.vpn.SetPinStore(activePins{acc})
+	c.vpn.SetCandidateCheck(acc.Probe)
 	c.vpn.Register(c.d, c.vpnProfile)
 	c.register()
 	return c, nil
@@ -217,14 +229,19 @@ const probeCallTimeout = 10 * time.Second
 // lost" (the node says why through the enrollment user; profile.changed
 // carries it to the platform, which stops the VPN) from "no answer".
 func (c *Core) probe(ctx context.Context, e *engine.Engine) vpnhost.ProbeResult {
-	st, err := c.client.CheckThrough(ctx, e, probeCallTimeout)
+	id := c.runningAccess()
+	cl, err := c.accesses.Get(id)
+	if err != nil {
+		return vpnhost.ProbeDown
+	}
+	st, err := cl.CheckThrough(ctx, e, probeCallTimeout)
 	if err != nil {
 		if client.NodeAnswered(err) {
 			return vpnhost.ProbeUp
 		}
 		return vpnhost.ProbeDown
 	}
-	c.profileResult(st, nil)
+	c.profileResult(id, st, nil)
 	var s struct {
 		Status struct {
 			State string `json:"state"`
@@ -264,6 +281,26 @@ func (k *sealedKeyStore) LoadDeviceKey() ([]byte, error) {
 
 func (k *sealedKeyStore) SaveDeviceKey(seed []byte) error { return k.s.Write(k.path, seed) }
 
+// activePins keeps the chosen server with the active access
+// (vpnhost.PinStore): each access has its own.
+type activePins struct{ a *client.Accesses }
+
+func (p activePins) Pinned() (string, error) {
+	cl, _, err := p.a.Active()
+	if err != nil {
+		return "", err
+	}
+	return cl.Pinned()
+}
+
+func (p activePins) SetPinned(server string) error {
+	cl, _, err := p.a.Active()
+	if err != nil {
+		return err
+	}
+	return cl.SetPinned(server)
+}
+
 // classify maps errors of the libraries to codes.
 func classify(err error) string {
 	if code := adminops.CodeOf(err); code != "" {
@@ -278,6 +315,8 @@ func classify(err error) string {
 		return CodeStorageCorrupt
 	case errors.Is(err, client.ErrNotEnrolled):
 		return CodeNotEnrolled
+	case errors.Is(err, client.ErrNoAccess):
+		return callapi.CodeNotFound
 	case errors.Is(err, client.ErrAlreadyEnrolled):
 		return CodeAlreadyEnrolled
 	case errors.Is(err, client.ErrInviteExpired):

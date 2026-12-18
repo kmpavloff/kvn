@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"kvn/internal/adminlink"
 	"kvn/internal/model"
 	"kvn/internal/sshx"
 	"kvn/internal/state"
@@ -63,6 +64,52 @@ func (a *Admin) CreateCluster(ctx context.Context, name string) (*ClusterInfo, e
 		return nil, errorf(CodeBusy, "this device is joining a network as an admin; cancel that first")
 	}
 	if _, err := a.Home.Init(name); err != nil {
+		return nil, err
+	}
+	return a.clusterInfo()
+}
+
+// ClusterRename gives the network a new name: a new version of the
+// cluster settings record, signed by this home's admin key — the root key
+// or a granted admin's, as for every cluster settings change (the trust
+// rules make no difference between admins) — and delivered to the
+// servers. The apps of the network take the name from that record with
+// their next profile; this home's configuration follows at once. The
+// name is 1-32 bytes of text without control or format characters and
+// without spaces at the ends (adminlink.ValidName).
+func (a *Admin) ClusterRename(ctx context.Context, name string) (*ClusterInfo, error) {
+	if !adminlink.ValidName(name) {
+		return nil, errorf(CodeBadRequest, "name must be 1-%d bytes of text without control characters or spaces at the ends", adminlink.MaxNameLen)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.recovering {
+		return nil, errorf(CodeBusy, "an operation on the admin data is running")
+	}
+	c, err := a.open(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	cl := model.Cluster{}
+	if v := c.view(); v.Cluster != nil {
+		cl = *v.Cluster
+	}
+	if cl.Name != name {
+		cl.Name = name
+		rec, err := c.sign(model.KindCluster, c.rep.ClusterID(), cl, false)
+		if err != nil {
+			return nil, err
+		}
+		// The configuration first: a commit that reaches no server keeps
+		// the record locally (not_delivered) and sends it later.
+		if err := a.Home.SetClusterName(name); err != nil {
+			return nil, err
+		}
+		if err := c.commit(ctx, rec); err != nil {
+			return nil, err
+		}
+	} else if err := a.Home.SetClusterName(name); err != nil {
 		return nil, err
 	}
 	return a.clusterInfo()

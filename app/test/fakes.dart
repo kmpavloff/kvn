@@ -240,3 +240,109 @@ String testOpenSshKey(String cipher) {
   ];
   return '-----BEGIN OPENSSH PRIVATE KEY-----\n${lines.join('\n')}\n-----END OPENSSH PRIVATE KEY-----';
 }
+
+/// The core's list of connections (issue #17) for fakes: profile.list,
+/// profile.use, profile.remove, profile.accept that adds (or renews the
+/// same network's), profile.state and profile.refresh of the active one,
+/// with the events the core sends. Methods refuse with `vpn_running`
+/// while [vpnOn] says the core's VPN runs, as the core does.
+class FakeAccesses {
+  FakeAccesses({List<Map<String, Object?>>? states, this.active = ''}) {
+    for (final s in states ?? const <Map<String, Object?>>[]) {
+      add(s);
+    }
+    if (active.isEmpty && ids.isNotEmpty) active = ids.first;
+  }
+
+  final List<String> ids = [];
+  final Map<String, Map<String, Object?>> states = {};
+  String active;
+  FakeTransport? t;
+  bool Function() vpnOn = () => false;
+
+  /// The next profile.accept fails with this code (then clears).
+  String? failNextAccept;
+
+  /// The state the next profile.accept enrolls with.
+  Map<String, Object?> Function(Map<String, dynamic> request) acceptState = (_) => profileJson();
+
+  int _n = 0;
+
+  String add(Map<String, Object?> state) {
+    final id = 'a-${(++_n).toString().padLeft(12, '0')}';
+    ids.add(id);
+    states[id] = state;
+    return id;
+  }
+
+  Map<String, Object?> list() => {
+    'accesses': [
+      for (final id in ids) {'id': id, 'active': id == active, 'added_at': '2026-12-18T10:00:00Z', 'state': states[id]},
+    ],
+    'active': active,
+  };
+
+  void _changed() {
+    t?.emit('profile.changed', {'id': active, if (active.isNotEmpty) 'state': states[active]});
+    t?.emit('profile.list_changed', {'active': active, 'ids': ids});
+  }
+
+  Map<String, FakeMethod> methods() => {
+    'profile.list': (_) => list(),
+    'profile.state': (_) => active.isEmpty ? throw FakeError('not_enrolled', 'no access') : states[active],
+    'profile.refresh': (r) {
+      final id = (r['id'] as String?) ?? active;
+      if (!states.containsKey(id)) throw FakeError(id.isEmpty ? 'not_enrolled' : 'not_found', 'no such access');
+      final s = {...states[id]!, 'updated_at': '2026-12-18T12:00:00Z'};
+      states[id] = s;
+      if (id == active) t?.emit('profile.changed', {'id': id, 'state': s});
+      return s;
+    },
+    'profile.accept': (r) {
+      if (vpnOn()) throw FakeError('vpn_running', 'stop the VPN first');
+      if (failNextAccept != null) {
+        final c = failNextAccept!;
+        failNextAccept = null;
+        throw FakeError(c, 'enroll failed');
+      }
+      final s = acceptState(r);
+      final same = ids.where((id) => states[id]!['cluster_id'] == s['cluster_id']).firstOrNull;
+      final id = same ?? add(s);
+      states[id] = s;
+      active = id;
+      _changed();
+      return s;
+    },
+    'profile.use': (r) {
+      final id = r['id'] as String;
+      if (!states.containsKey(id)) throw FakeError('not_found', 'no such access');
+      if (id != active) {
+        if (vpnOn()) throw FakeError('vpn_running', 'stop the VPN first');
+        active = id;
+        _changed();
+      }
+      return list();
+    },
+    'profile.remove': (r) {
+      final id = r['id'] as String;
+      if (!states.containsKey(id)) throw FakeError('not_found', 'no such access');
+      if (id == active && vpnOn()) throw FakeError('vpn_running', 'stop the VPN first');
+      ids.remove(id);
+      states.remove(id);
+      if (id == active) {
+        active = ids.isEmpty ? '' : ids.first;
+        _changed();
+      } else {
+        t?.emit('profile.list_changed', {'active': active, 'ids': ids});
+      }
+      return list();
+    },
+  };
+}
+
+/// A profile of another network.
+Map<String, Object?> otherProfile(String id, String name, {String state = 'active'}) => {
+  ...profileJson(state: state),
+  'cluster_id': id,
+  'cluster_name': name,
+};

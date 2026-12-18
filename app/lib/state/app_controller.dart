@@ -34,15 +34,21 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   bool xrayBundled = false;
   ClusterState? cluster;
 
-  /// Null until an invite was accepted.
+  /// The active connection's state; null when there is none (no invite
+  /// accepted, the last connection removed).
   ProfileState? profile;
+
+  /// Every connection of this device (`profile.list`), the active one
+  /// marked; empty with an older core.
+  List<AccessEntry> accesses = const [];
 
   /// The core cannot read this app's stored admin data (`storage_corrupt`
   /// from `cluster.state`): the app starts without the admin role, the
   /// screens explain, and a root recovery sets the damaged data aside.
   bool adminDataDamaged = false;
 
-  /// The same for the client profile; a new invite replaces it.
+  /// The same for the active connection; a new invite adds a working one
+  /// (the damaged one can be removed under Connections).
   bool profileDamaged = false;
   VpnState vpn = const VpnState();
 
@@ -99,41 +105,126 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
   /// This app waits to become a second admin device (admin.join).
   bool get joinPending => !isAdmin && cluster?.join != null;
 
-  /// The device's own access goes through the network this app manages.
+  /// The device's own connection: one through the network this app
+  /// manages that has not ended (active or not).
+  AccessEntry? get ownAccess {
+    final c = cluster;
+    if (!isAdmin || c == null) return null;
+    for (final a in accesses) {
+      final s = a.state;
+      if (s != null && s.clusterId == c.id && s.state != 'revoked') return a;
+    }
+    // An older core without the list: the active connection.
+    final p = profile;
+    if (accesses.isEmpty && p != null && p.clusterId == c.id && p.state != 'revoked') {
+      return AccessEntry(id: '', active: true, state: p);
+    }
+    return null;
+  }
+
+  /// The active connection goes through the network this app manages.
   bool get hasOwnAccess {
     final p = profile;
     return isAdmin && p != null && p.clusterId == cluster!.id && p.state != 'revoked';
   }
-
-  /// The device has access that still works (whatever its network): an
-  /// invite replaces it only after the user confirmed that
-  /// ([acceptInvite] with `replace`).
-  bool get hasLiveAccess => profile != null && profile!.state != 'revoked' && !profileDamaged;
 
   /// The device connects through another network than the one it
   /// manages.
   bool get foreignAccess => adminReady && profile != null && profile!.clusterId != cluster!.id;
 
   /// Offer "Connect this device": a network with a server, and this
-  /// device does not use it (also when it connects through another
-  /// network: that access is replaced after a question).
-  bool get canConnectSelf => adminReady && (cluster?.servers ?? 0) > 0 && !hasOwnAccess;
+  /// device has no connection through it yet (one through another network
+  /// stays: the own one is added next to it).
+  bool get canConnectSelf => adminReady && (cluster?.servers ?? 0) > 0 && ownAccess == null;
 
-  /// Accepts an invitation (profile.accept). [replace]: the user confirmed
-  /// replacing access that still works. The core refuses that while its
-  /// VPN runs the device profile, so a VPN that is on is stopped first and
-  /// started again afterwards, through the new access, or through the old
-  /// one if the accept failed (the core then keeps the old access as it
-  /// was).
-  Future<ProfileState> acceptInvite(String link, {bool replace = false}) async {
-    final wasOn = replace && (vpn.state == 'running' || vpn.state == 'starting');
+  bool get _vpnOn => vpn.state == 'running' || vpn.state == 'starting';
+
+  /// Accepts an invitation (profile.accept): its connection is added next
+  /// to the others (or renews the one of the same network) and becomes
+  /// the one in use. The core refuses that while its VPN runs, so a VPN
+  /// that is on is stopped first and started again afterwards — through
+  /// the new connection, or through the previous one if the accept failed
+  /// (the core then keeps everything as it was).
+  Future<ProfileState> acceptInvite(String link) async {
+    final wasOn = _vpnOn;
     if (wasOn) await disconnectVpn();
     try {
-      final p = ProfileState.fromJson(await core.call('profile.accept', {'link': link, if (replace) 'replace': true}));
+      final p = ProfileState.fromJson(await core.call('profile.accept', {'link': link}));
       setProfile(p);
+      await _loadAccesses();
+      await _loadServers();
+      notifyListeners();
       return p;
     } finally {
       if (wasOn) await _reconnect();
+    }
+  }
+
+  /// Makes connection [id] the one in use (profile.use). A VPN that is on
+  /// is stopped first and connects again through the chosen one (the same
+  /// on every platform; the core refuses a switch under its running VPN).
+  Future<void> useAccess(String id) async {
+    final wasOn = _vpnOn;
+    if (wasOn) await disconnectVpn();
+    try {
+      _setAccesses(AccessEntry.listFrom(await core.call('profile.use', {'id': id})));
+      servers = const ServerList();
+      await _loadProfile();
+      await _loadServers();
+      notifyListeners();
+    } finally {
+      if (wasOn) await _reconnect();
+    }
+  }
+
+  /// Forgets connection [id] on this device (profile.remove). Removing the
+  /// one in use while the VPN is on turns the VPN off; it stays off.
+  Future<void> removeAccess(String id) async {
+    final active = accesses.where((a) => a.active).firstOrNull?.id;
+    if (id == active && _vpnOn) await disconnectVpn();
+    _setAccesses(AccessEntry.listFrom(await core.call('profile.remove', {'id': id})));
+    if (id == active) {
+      servers = const ServerList();
+      await _loadProfile();
+      await _loadServers();
+    }
+    notifyListeners();
+  }
+
+  /// Asks the node for connection [id]'s state now (an inactive one goes
+  /// through short tunnels of its own; the VPN is not touched).
+  Future<void> refreshAccess(String id) async {
+    final st = ProfileState.fromJson(await core.call('profile.refresh', {'id': id}));
+    _setAccesses([for (final a in accesses) a.id == id ? a.copyWith(state: st) : a]);
+    if (accesses.any((a) => a.id == id && a.active)) profile = st;
+    notifyListeners();
+  }
+
+  /// Refreshes the connections not in use (when the list is opened):
+  /// each in turn; one that does not answer keeps its last state.
+  Future<void> refreshInactive() async {
+    await Future.wait([
+      for (final a in accesses)
+        if (!a.active && a.state != null) refreshAccess(a.id).then((_) {}, onError: (Object _) {}),
+    ]);
+  }
+
+  void _setAccesses(List<AccessEntry> l) {
+    accesses = l;
+  }
+
+  Future<void> reloadAccesses() async {
+    await _loadAccesses();
+    notifyListeners();
+  }
+
+  Future<void> _loadAccesses() async {
+    try {
+      _setAccesses(AccessEntry.listFrom(await core.call('profile.list')));
+    } on CoreException {
+      // An older core, or a damaged list: the active connection still
+      // shows through profile.state.
+      _setAccesses(const []);
     }
   }
 
@@ -206,6 +297,7 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       baseDir = open['base_dir'] as String? ?? '';
       await _loadCluster();
       await _loadProfile();
+      await _loadAccesses();
       vpn = VpnState.fromJson(await core.call('vpn.state'));
       if (systemVpn) {
         // A VPN started earlier (or by the system) may be on already.
@@ -469,12 +561,22 @@ class AppController extends ChangeNotifier with WidgetsBindingObserver {
       case 'profile.changed':
         final st = e.data['state'];
         if (st is Map) {
-          profile = ProfileState.fromJson(st.cast<String, dynamic>());
+          final p = ProfileState.fromJson(st.cast<String, dynamic>());
+          profile = p;
           profileDamaged = false;
+          final id = e.data['id'];
+          if (id is String && id.isNotEmpty) {
+            _setAccesses([for (final a in accesses) a.id == id ? a.copyWith(state: p) : a]);
+          }
           notifyListeners();
           // Servers may have come or gone.
           unawaited(_loadServers().then((_) => notifyListeners()));
+        } else {
+          // No connection in use any more, or it cannot be read.
+          unawaited(_loadProfile().then((_) => notifyListeners()));
         }
+      case 'profile.list_changed':
+        unawaited(reloadAccesses());
       case 'vpn.state':
         final state = e.data['state'] as String? ?? vpn.state;
         vpn = vpn.copyWith(

@@ -74,7 +74,7 @@ func twoNodeClient(t *testing.T) (b *testCore, dir string, key []byte, ids, name
 	cl := fakenode.NewCluster(byHost["vps1.invalid"], byHost["vps2.invalid"])
 	dir, key = filepath.Join(t.TempDir(), "client"), newKey()
 	b = openCore(t, dir, key, nil, "")
-	b.client.SetTunnel(cl.Tunnel)
+	b.accesses.SetTunnel(cl.Tunnel)
 	b.must("profile.accept", map[string]any{"link": dev.Invite.Link}, nil)
 	var r serversResult
 	b.must("vpn.servers", nil, &r)
@@ -142,7 +142,7 @@ func TestServerChoice(t *testing.T) {
 	// The choice is the device's, kept on disk.
 	b.Close()
 	b = openCore(t, dir, key, nil, "")
-	b.client.SetTunnel(fakenode.NewCluster(nodes[ids[0]], nodes[ids[1]]).Tunnel)
+	b.accesses.SetTunnel(fakenode.NewCluster(nodes[ids[0]], nodes[ids[1]]).Tunnel)
 	b.must("vpn.servers", nil, &r)
 	if r.Pinned != ids[1] {
 		t.Fatalf("pin after reopen: %+v", r)

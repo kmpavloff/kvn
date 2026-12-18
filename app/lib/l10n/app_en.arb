@@ -1714,7 +1714,6 @@
     }
   },
   "settingsJoinText": "Manage your network from this device too",
-  "settingsInviteReplaceText": "Scan or paste a new invitation",
   "unfinishedDropTitle": "Drop the unfinished setup?",
   "unfinishedDropText": "The network “{name}” was started on this device but has no server. It is set aside, and this device continues without it.",
   "@unfinishedDropText": {
@@ -1896,26 +1895,6 @@
       }
     }
   },
-  "connectSelfReplaceTitle": "Replace the old access?",
-  "connectSelfReplaceText": "This device had access through “{network}”, which no longer works. It is replaced by access through your network.",
-  "@connectSelfReplaceText": {
-    "placeholders": {
-      "network": {
-        "type": "String"
-      }
-    }
-  },
-  "connectSelfReplaceLiveTitle": "Replace the working access?",
-  "connectSelfReplaceLiveText": "This device connects through “{network}”, and that access works. It is replaced by access through your network; if the VPN is on, it reconnects through your network. The device stays listed in “{network}” until its administrator removes it. If connecting fails, the access through “{network}” stays.",
-  "@connectSelfReplaceLiveText": {
-    "placeholders": {
-      "network": {
-        "type": "String"
-      }
-    }
-  },
-  "connectSelfReplacesLive": "The access through that network still works. Connecting this device to your network replaces it; the app asks first.",
-  "connectSelfReplaceAction": "Replace",
   "connectSelfCardTitle": "Use the VPN on this device too",
   "connectSelfCardText": "Connect this device to your network in one step.",
   "connectSelfCardEnded": "The access through “{network}” no longer works. Connect this device to your own network instead.",
@@ -1926,7 +1905,7 @@
       }
     }
   },
-  "connectSelfCardForeign": "This device connects through “{network}”. Switch it to your own network.",
+  "connectSelfCardForeign": "This device connects through “{network}”. Add your own network too; you choose which one to use.",
   "@connectSelfCardForeign": {
     "placeholders": {
       "network": {
@@ -1959,40 +1938,6 @@
     }
   },
   "inviteIsAnswer": "This is a new administrator device’s code: open it on the main device (Settings → Administrators).",
-  "inviteReplaceTitle": "Replace the access of this device?",
-  "inviteReplaceText": "This device had access through “{network}”. The new invitation replaces it.",
-  "@inviteReplaceText": {
-    "placeholders": {
-      "network": {
-        "type": "String"
-      }
-    }
-  },
-  "inviteReplaceLiveText": "This device connects through “{network}”, and that access works. The new invitation replaces it; if the VPN is on, it reconnects through the new network. If the invitation does not work, the access through “{network}” stays.",
-  "@inviteReplaceLiveText": {
-    "placeholders": {
-      "network": {
-        "type": "String"
-      }
-    }
-  },
-  "inviteReplaceAction": "Replace",
-  "inviteReplaceNote": "This device had access through “{network}”; it no longer works and this invitation replaces it.",
-  "@inviteReplaceNote": {
-    "placeholders": {
-      "network": {
-        "type": "String"
-      }
-    }
-  },
-  "inviteReplaceLiveNote": "This device connects through “{network}”, and that access works. This invitation replaces it once you confirm.",
-  "@inviteReplaceLiveNote": {
-    "placeholders": {
-      "network": {
-        "type": "String"
-      }
-    }
-  },
   "networkOf": "Network “{name}”",
   "@networkOf": {
     "placeholders": {
@@ -2081,5 +2026,129 @@
         "type": "String"
       }
     }
-  }
+  },
+  "settingsInviteAddText": "Add a connection with an invitation",
+  "connectSelfAdds": "This device also connects through “{network}”. Your network is added next to it, nothing is replaced; under Connections you choose which one to use.",
+  "@connectSelfAdds": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "inviteAddsNote": "The connection is added next to the ones this device has ({networks}); they stay. Under Connections you choose which one to use.",
+  "@inviteAddsNote": {
+    "placeholders": {
+      "networks": {
+        "type": "String"
+      }
+    }
+  },
+  "inviteUpdatesNote": "This invitation renews the connection through “{network}”.",
+  "@inviteUpdatesNote": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectionsTitle": "Connections",
+  "connectionsIntro": "Networks this device can connect through. The VPN goes through the one in use.",
+  "connectionsInUse": "In use",
+  "connectionsAsOf": "as of {time}",
+  "@connectionsAsOf": {
+    "placeholders": {
+      "time": {
+        "type": "String"
+      }
+    }
+  },
+  "connectionsUse": "Use this network",
+  "connectionsCheck": "Check now",
+  "connectionsRemove": "Remove from this device",
+  "connectionsAdd": "Add by invitation",
+  "connectionsEmpty": "No connections yet. Add one with an invitation.",
+  "connectionsDamaged": "This connection cannot be read",
+  "connectionsDamagedText": "Its data on this device is damaged. Remove it; to connect again, ask for a new invitation.",
+  "connectionsStateOk": "Works",
+  "connectionsStatePaused": "Paused",
+  "connectionsStateOff": "No access",
+  "connectionsYours": "Your network",
+  "connectionsSwitchTitle": "Switch to “{network}”?",
+  "@connectionsSwitchTitle": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectionsSwitchText": "The VPN is on. It turns off for a moment and connects again through “{network}”.",
+  "@connectionsSwitchText": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectionsSwitchAction": "Switch",
+  "connectionsSwitched": "Now connecting through “{network}”",
+  "@connectionsSwitched": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectionsRemoveTitle": "Remove “{network}”?",
+  "@connectionsRemoveTitle": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectionsRemoveText": "This device forgets this connection. In the network “{network}” the device stays listed until its administrator removes it. To connect through it again, you need a new invitation.",
+  "@connectionsRemoveText": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectionsRemoveVpn": "The VPN is on through this connection; it turns off.",
+  "connectionsRemoveAction": "Remove",
+  "connectionsRemoved": "Connection removed",
+  "connectionsDamagedName": "Damaged connection",
+  "connectionThrough": "Through “{network}”",
+  "@connectionThrough": {
+    "placeholders": {
+      "network": {
+        "type": "String"
+      }
+    }
+  },
+  "connectionChange": "Change",
+  "connectionsSheetTitle": "Connect through",
+  "connectionsAll": "All connections",
+  "settingsConnectionsText": "Networks this device connects through",
+  "foreignAccessUse": "Use “{own}”",
+  "@foreignAccessUse": {
+    "placeholders": {
+      "own": {
+        "type": "String"
+      }
+    }
+  },
+  "renameNetwork": "Rename the network",
+  "renameNetworkText": "Everyone in the network sees the new name when their app next checks access.",
+  "renameNetworkAction": "Rename",
+  "renameNetworkDone": "The network is now “{name}”",
+  "@renameNetworkDone": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "renameNetworkInvalid": "The name is empty or too long."
 }

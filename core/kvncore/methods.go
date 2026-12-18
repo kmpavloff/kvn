@@ -10,6 +10,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 
+	"kvn/core/client"
 	"kvn/core/engine"
 	"kvn/core/internal/callapi"
 	"kvn/core/internal/vpnhost"
@@ -404,15 +405,22 @@ type linkReq struct {
 
 type acceptReq struct {
 	Link string `json:"link"`
-	// Replace: also replace access that still works (the user confirmed
-	// it); without it such access is refused with already_enrolled.
+	// Replace is accepted for compatibility (apps before issue #17) and
+	// ignored: an invite adds an access next to the others.
 	Replace bool `json:"replace,omitempty"`
 }
 
 type refreshReq struct {
 	// Server: ask this profile server first ("vless:<node ID>"): the one
 	// a VPN running outside this core (the Apple extension) goes through.
+	// Only for the active access.
 	Server string `json:"server,omitempty"`
+	// ID: the access to refresh; empty: the active one.
+	ID string `json:"id,omitempty"`
+}
+
+type accessReq struct {
+	ID string `json:"id"`
 }
 
 func required(field, v string) error {
@@ -440,6 +448,9 @@ func (c *Core) register() {
 		return a.CreateCluster(ctx, strings.TrimSpace(r.Name))
 	}))
 	d.Register("cluster.state", method(c, func(ctx context.Context, _ *empty) (any, error) { return a.ClusterState(ctx) }))
+	d.Register("cluster.rename", method(c, func(ctx context.Context, r *clusterCreateReq) (any, error) {
+		return a.ClusterRename(ctx, r.Name)
+	}))
 	d.Register("cluster.recover", longMethod(c, func(r *recoverReq) string { return r.OperationID },
 		func(r *recoverReq) (string, error) {
 			// A home that cannot be read is no cluster to keep: recovery
@@ -722,7 +733,11 @@ func (c *Core) register() {
 		if err := a.AdminLeave(ctx, aside, r.Force); err != nil {
 			return nil, err
 		}
-		return map[string]any{"aside": filepath.Base(aside)}, nil
+		rel, err := filepath.Rel(c.cfg.BaseDir, aside)
+		if err != nil {
+			rel = filepath.Base(aside)
+		}
+		return map[string]any{"aside": filepath.ToSlash(rel)}, nil
 	}))
 
 	// xray for servers
@@ -744,43 +759,108 @@ func (c *Core) register() {
 		}))
 
 	// profile (client side)
-	d.Register("profile.inspect", method(c, func(ctx context.Context, r *linkReq) (any, error) { return inspectInvite(r.Link) }))
+	d.Register("profile.inspect", method(c, func(ctx context.Context, r *linkReq) (any, error) { return c.inspectInvite(r.Link) }))
 	d.Register("profile.accept", method(c, func(ctx context.Context, r *acceptReq) (any, error) {
 		link := strings.TrimSpace(r.Link)
 		if _, err := profile.ParseInviteLink(link); err != nil {
 			return nil, callapi.Errorf(CodeInviteInvalid, "not a valid kvn invite link: %v", err)
 		}
-		if !r.Replace {
-			return c.profileResult(c.client.AcceptInvite(link))
+		// The accepted access becomes the active one: the VPN of this core
+		// runs the active access's profile, so the app stops it first
+		// (simplest and predictable) and starts it again afterwards.
+		if c.vpnRunning() {
+			return nil, callapi.Errorf(vpnhost.CodeRunning, "the VPN is on; stop it before accepting an invite")
 		}
-		// The VPN of this core runs the device profile being replaced: the
-		// app stops it first (simplest and predictable; a VPN started
-		// meanwhile follows the new profile, as after any accept).
-		if st := c.vpn.Status(); st.Source == vpnhost.SourceEnrolled && st.State != "stopped" && st.State != "failed" {
-			return nil, callapi.Errorf(vpnhost.CodeRunning, "the VPN is %s with this device's access; stop it before replacing that access", st.State)
+		_, before, _ := c.accesses.Active()
+		id, st, err := c.accesses.Accept(link)
+		if err != nil {
+			return nil, err
 		}
-		return c.profileResult(c.client.ReplaceWithInvite(link))
+		if id != before {
+			c.vpn.ResetServers()
+		}
+		c.d.Emit("profile.list_changed", c.listEvent())
+		return c.profileResult(id, st, nil)
 	}))
 	d.Register("profile.refresh", method(c, func(ctx context.Context, r *refreshReq) (any, error) {
-		if e := c.vpn.RunningWith(vpnhost.SourceEnrolled); e != nil {
-			return c.profileResult(c.client.RefreshThrough(e))
+		cl, id, active, err := c.access(r.ID)
+		if err != nil {
+			return nil, err
 		}
-		if node, ok := strings.CutPrefix(r.Server, "vless:"); ok && node != "" {
-			return c.profileResult(c.client.RefreshFrom(node))
+		var st string
+		e := c.vpn.RunningWith(vpnhost.SourceEnrolled)
+		node, ok := strings.CutPrefix(r.Server, "vless:")
+		switch {
+		case e != nil && id == c.runningAccess():
+			st, err = cl.RefreshThrough(e)
+		case ok && node != "" && active:
+			st, err = cl.RefreshFrom(node)
+		default:
+			st, err = cl.Refresh()
 		}
-		return c.profileResult(c.client.Refresh())
+		return c.profileResult(id, st, err)
 	}))
 	d.Register("profile.state", method(c, func(ctx context.Context, _ *empty) (any, error) {
-		s, err := c.client.State()
+		cl, _, err := c.accesses.Active()
+		if err != nil {
+			return nil, err
+		}
+		s, err := cl.State()
 		if err != nil {
 			return nil, err
 		}
 		return json.RawMessage(s), nil
 	}))
+	d.Register("profile.list", method(c, func(ctx context.Context, _ *empty) (any, error) { return c.list() }))
+	d.Register("profile.use", method(c, func(ctx context.Context, r *accessReq) (any, error) {
+		if err := required("id", r.ID); err != nil {
+			return nil, err
+		}
+		if _, err := c.accesses.Get(r.ID); err != nil {
+			return nil, err
+		}
+		_, before, _ := c.accesses.Active()
+		if r.ID == before {
+			return c.list()
+		}
+		if c.vpnRunning() {
+			return nil, callapi.Errorf(vpnhost.CodeRunning, "the VPN is on; stop it before switching to another connection")
+		}
+		if err := c.accesses.Use(r.ID); err != nil {
+			return nil, err
+		}
+		c.activeChanged()
+		return c.list()
+	}))
+	d.Register("profile.remove", method(c, func(ctx context.Context, r *accessReq) (any, error) {
+		if err := required("id", r.ID); err != nil {
+			return nil, err
+		}
+		if _, err := c.accesses.Get(r.ID); err != nil {
+			return nil, err
+		}
+		_, before, _ := c.accesses.Active()
+		if r.ID == before && c.vpnRunning() {
+			return nil, callapi.Errorf(vpnhost.CodeRunning, "the VPN is on with this connection; stop it before removing it")
+		}
+		if _, err := c.accesses.Remove(r.ID); err != nil {
+			return nil, err
+		}
+		if r.ID == before {
+			c.activeChanged()
+		} else {
+			c.d.Emit("profile.list_changed", c.listEvent())
+		}
+		return c.list()
+	}))
 
 	// vpn (vpn.start, vpn.stop, vpn.state are registered by vpnhost)
 	d.Register("vpn.config", method(c, func(ctx context.Context, _ *empty) (any, error) {
-		p, err := c.client.EngineProfile()
+		cl, _, err := c.accesses.Active()
+		if err != nil {
+			return nil, err
+		}
+		p, err := cl.EngineProfile()
 		if err != nil {
 			return nil, err
 		}
@@ -798,40 +878,148 @@ func wrap[T any](key string, list []T, err error) (any, error) {
 	return map[string]any{key: list}, nil
 }
 
-// profileResult emits profile.changed with a new client state, and gives
-// a VPN running the enrolled profile the device's profile as it is now
-// (servers may have come or gone: vpnhost.UpdateProfile).
-func (c *Core) profileResult(stateJSON string, err error) (any, error) {
+// profileResult returns the new state of access id. For the active
+// access it emits profile.changed; a VPN running that access's profile
+// gets the device's profile as it is now (servers may have come or gone:
+// vpnhost.UpdateProfile). An inactive access's refresh changes neither:
+// the platforms act on profile.changed (a state without access stops
+// their VPN).
+func (c *Core) profileResult(id, stateJSON string, err error) (any, error) {
 	if err != nil {
 		return nil, err
 	}
 	st := json.RawMessage(stateJSON)
-	c.d.Emit("profile.changed", map[string]any{"state": st})
-	if c.vpn.RunningWith(vpnhost.SourceEnrolled) != nil {
-		if p, err := c.client.EngineProfile(); err == nil {
-			c.vpn.UpdateProfile(p)
+	if _, active, _ := c.accesses.Active(); active == id {
+		c.d.Emit("profile.changed", map[string]any{"id": id, "state": st})
+	}
+	if id == c.runningAccess() && c.vpn.RunningWith(vpnhost.SourceEnrolled) != nil {
+		if cl, err := c.accesses.Get(id); err == nil {
+			if p, err := cl.EngineProfile(); err == nil {
+				c.vpn.UpdateProfile(p)
+			}
 		}
 	}
 	return st, nil
 }
 
+// activeChanged tells the platforms and the UI that another access is
+// active (or none): profile.changed with its state (without one if there
+// is none or it cannot be read), profile.list_changed; the servers checked
+// for the previous access are forgotten.
+func (c *Core) activeChanged() {
+	c.vpn.ResetServers()
+	ev := map[string]any{"id": ""}
+	if cl, id, err := c.accesses.Active(); err == nil {
+		ev["id"] = id
+		if s, err := cl.State(); err == nil {
+			ev["state"] = json.RawMessage(s)
+		}
+	}
+	c.d.Emit("profile.changed", ev)
+	c.d.Emit("profile.list_changed", c.listEvent())
+}
+
+func (c *Core) listEvent() map[string]any {
+	ids := []string{}
+	active := ""
+	if l, err := c.accesses.List(); err == nil {
+		for _, a := range l {
+			ids = append(ids, a.ID)
+			if a.Active {
+				active = a.ID
+			}
+		}
+	}
+	return map[string]any{"active": active, "ids": ids}
+}
+
+// accessInfo is an entry of profile.list.
+type accessInfo struct {
+	ID      string          `json:"id"`
+	Active  bool            `json:"active"`
+	AddedAt time.Time       `json:"added_at"`
+	State   json.RawMessage `json:"state,omitempty"`
+	Error   *callapi.Error  `json:"error,omitempty"`
+}
+
+func (c *Core) list() (any, error) {
+	l, err := c.accesses.List()
+	if err != nil {
+		return nil, err
+	}
+	out := []accessInfo{}
+	active := ""
+	for _, a := range l {
+		e := accessInfo{ID: a.ID, Active: a.Active, AddedAt: a.AddedAt}
+		if a.Active {
+			active = a.ID
+		}
+		if s, err := a.Client.State(); err == nil {
+			e.State = json.RawMessage(s)
+		} else {
+			code := classify(err)
+			if code == "" {
+				code = callapi.CodeFailed
+			}
+			e.Error = &callapi.Error{Code: code, Message: err.Error()}
+		}
+		out = append(out, e)
+	}
+	return map[string]any{"accesses": out, "active": active}, nil
+}
+
+// access resolves a request's access ID: empty is the active one.
+func (c *Core) access(id string) (cl *client.Client, resolved string, active bool, err error) {
+	cl, cur, err := c.accesses.Active()
+	if id == "" || id == cur {
+		return cl, cur, true, err
+	}
+	cl, err = c.accesses.Get(id)
+	return cl, id, false, err
+}
+
+// vpnRunning reports whether this core's VPN runs (or starts) with an
+// access's profile.
+func (c *Core) vpnRunning() bool {
+	st := c.vpn.Status()
+	return st.Source == vpnhost.SourceEnrolled && st.State != "stopped" && st.State != "failed"
+}
+
+// runningAccess is the access the VPN of this core was last started with.
+func (c *Core) runningAccess() string {
+	c.vpnMu.Lock()
+	defer c.vpnMu.Unlock()
+	return c.vpnAccess
+}
+
 // vpnProfile picks the profile for vpn.start: the request's, else the
-// enrolled device's.
+// active access's.
 func (c *Core) vpnProfile(req *vpnhost.StartRequest) (string, string, error) {
 	if len(req.Profile) > 0 {
 		return string(req.Profile), vpnhost.SourceRequest, nil
 	}
-	p, err := c.client.EngineProfile()
+	cl, id, err := c.accesses.Active()
 	if err != nil {
 		return "", "", err
 	}
+	p, err := cl.EngineProfile()
+	if err != nil {
+		return "", "", err
+	}
+	c.vpnMu.Lock()
+	c.vpnAccess = id
+	c.vpnMu.Unlock()
 	return p, vpnhost.SourceEnrolled, nil
 }
 
 // inviteInfo is what an invite link says, for showing before accepting.
 type inviteInfo struct {
-	ClusterID string       `json:"cluster_id"`
-	DeviceID  string       `json:"device_id"`
+	ClusterID string `json:"cluster_id"`
+	DeviceID  string `json:"device_id"`
+	// AccessID: the stored access accepting it would update (the same
+	// network and device, or an ended access of that network); empty: it
+	// would be added.
+	AccessID  string       `json:"access_id,omitempty"`
 	ExpiresAt time.Time    `json:"expires_at"`
 	Expired   bool         `json:"expired"`
 	Nodes     []inviteNode `json:"nodes"`
@@ -843,13 +1031,15 @@ type inviteNode struct {
 	SNI     string `json:"sni"`
 }
 
-func inspectInvite(link string) (any, error) {
-	inv, err := profile.ParseInviteLink(strings.TrimSpace(link))
+func (c *Core) inspectInvite(link string) (any, error) {
+	link = strings.TrimSpace(link)
+	inv, err := profile.ParseInviteLink(link)
 	if err != nil {
 		return nil, callapi.Errorf(CodeInviteInvalid, "not a valid kvn invite link: %v", err)
 	}
 	out := inviteInfo{ClusterID: inv.ClusterID(), DeviceID: inv.DeviceID, ExpiresAt: inv.ExpiresAt,
 		Expired: !time.Now().Before(inv.ExpiresAt), Nodes: []inviteNode{}}
+	out.AccessID, _ = c.accesses.Match(link)
 	for _, n := range inv.Nodes {
 		out.Nodes = append(out.Nodes, inviteNode{Address: n.Address, Port: n.Port, SNI: n.SNI})
 	}
