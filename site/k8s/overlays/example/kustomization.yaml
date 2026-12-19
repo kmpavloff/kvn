@@ -39,6 +39,20 @@ patches:
       - op: replace
         path: /metadata/annotations/cert-manager.io~1cluster-issuer
         value: letsencrypt
+  # If the cluster's cert-manager starts its HTTP-01 solver pod without the
+  # "restricted" security context (the challenge then reports "violates
+  # PodSecurity"), enforce "baseline" in the namespace; the site's own pod
+  # still meets "restricted".
+  # - target:
+  #     kind: Namespace
+  #     name: kvn-site
+  #   patch: |-
+  #     - op: replace
+  #       path: /metadata/labels/pod-security.kubernetes.io~1enforce
+  #       value: baseline
+  #     - op: add
+  #       path: /metadata/labels/pod-security.kubernetes.io~1warn
+  #       value: restricted
   # With components/pvc: the storage class.
   # - target:
   #     kind: PersistentVolumeClaim

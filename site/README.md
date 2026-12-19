@@ -155,6 +155,12 @@ curl -sI https://kvn.4qube.ru/releases.json
 
 Проверить манифесты без кластера: `kubectl kustomize site/k8s/overlays/local`.
 
+Что выяснилось при первом развёртывании (2026-12-19, microk8s на одном узле amd64):
+
+- **Архитектура образа.** Образ собирается под архитектуру машины релиза; если узел другой — `SITE_PLATFORM=linux/amd64` (в образе только nginx и файлы, сборка под чужую архитектуру быстрая). Иначе под падает с `exec format error`.
+- **Push во встроенный реестр с другой машины.** Реестр microk8s слушает по HTTP на `<узел>:32000`, а Docker без настройки ходит по HTTP только на `localhost`. На macOS с Docker Desktop достаточно временного проброса внутри его ВМ: `docker run -d --rm --name regfwd --network host alpine/socat TCP-LISTEN:32000,fork,reuseaddr TCP:<адрес узла>:32000`, затем обычный `make site-push SITE_IMAGE=localhost:32000/kvn-site SITE_PLATFORM=linux/amd64` и `docker stop regfwd`. Имя образа при этом то же, под которым его видит узел.
+- **cert-manager и профиль безопасности.** Пространство имён в `base` требует профиль `restricted`. Если cert-manager кластера запускает под проверки HTTP-01 без такого контекста (старые версии), сертификат не выдаётся: в `kubectl -n kvn-site describe challenge` — `violates PodSecurity "restricted"`. Тогда в overlay ослабить `enforce` до `baseline` (закомментированный патч в `overlays/example`); под сайта по-прежнему соответствует `restricted`.
+
 **Откат:** `kubectl -n kvn-site rollout undo deploy/kvn-site` (или прежний тег в overlay и `kubectl apply -k`). Отозвать версию: убрать её каталог из входа генератора и выкатить новый образ.
 
 **Где хранятся опубликованные релизы.** На машине, где делается релиз, — `build/release/<версия>/` (`make clean` его не трогает; держите резервную копию вне репозитория). Генератору нужны все версии, которые должны остаться на сайте. Если каталог пропал, его можно достать из текущего образа:

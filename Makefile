@@ -130,6 +130,9 @@ app-test:
 SITE_OUT ?= build/site
 SITE_RELEASES ?= $(shell ls -d build/release/[0-9]* 2>/dev/null)
 SITE_IMAGE ?= kvn-site
+# The image platform, when the cluster node differs from this machine
+# (e.g. SITE_PLATFORM=linux/amd64 on an Apple Silicon Mac).
+SITE_PLATFORM ?=
 ifndef SITE_TAG
 SITE_TAG := $(shell ls build/release 2>/dev/null | grep -E '^[0-9]' | sort -V | tail -1)-$(shell date -u +%Y%m%d-%H%M%S)
 endif
@@ -141,7 +144,7 @@ site:
 	go run ./site -out $(SITE_OUT) $(SITE_RELEASES)
 
 site-image: site
-	docker build -t $(SITE_IMAGE):$(SITE_TAG) $(SITE_OUT)
+	docker build $(if $(SITE_PLATFORM),--platform $(SITE_PLATFORM)) -t $(SITE_IMAGE):$(SITE_TAG) $(SITE_OUT)
 	@echo "image: $(SITE_IMAGE):$(SITE_TAG)"
 
 site-push: site-image
