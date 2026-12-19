@@ -1,0 +1,49 @@
+# Example overlay: copy to overlays/local (in .gitignore), fill in the
+# values for the cluster and run "kubectl apply -k site/k8s/overlays/local".
+# Everything cluster-specific is here; the values below are examples.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../base
+components:
+  # TLS from cert-manager (else create the secret kvn-site-tls yourself).
+  - ../../components/cert-manager
+  # Files on a PersistentVolume instead of in the image:
+  # - ../../components/pvc
+images:
+  - name: kvn-site
+    # The image built by "make site-image" and pushed to the registry the
+    # cluster pulls from (microk8s built-in registry: localhost:32000).
+    newName: localhost:32000/kvn-site
+    newTag: "0.1.0-20261219-120000"
+patches:
+  - target:
+      kind: Ingress
+      name: kvn-site
+    patch: |-
+      # Ingress class (microk8s ingress addon: "public"; ingress-nginx: "nginx").
+      - op: replace
+        path: /spec/ingressClassName
+        value: public
+      - op: replace
+        path: /spec/rules/0/host
+        value: kvn.4qube.ru
+      - op: replace
+        path: /spec/tls/0/hosts/0
+        value: kvn.4qube.ru
+      # TLS secret (filled by cert-manager, or created by hand).
+      - op: replace
+        path: /spec/tls/0/secretName
+        value: kvn-site-tls
+      # cert-manager issuer (with components/cert-manager).
+      - op: replace
+        path: /metadata/annotations/cert-manager.io~1cluster-issuer
+        value: letsencrypt
+  # With components/pvc: the storage class.
+  # - target:
+  #     kind: PersistentVolumeClaim
+  #     name: kvn-site-www
+  #   patch: |-
+  #     - op: add
+  #       path: /spec/storageClassName
+  #       value: microk8s-hostpath

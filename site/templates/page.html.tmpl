@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="{{.T.Lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#F2F4F7" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0F141A" media="(prefers-color-scheme: dark)">
+<meta name="referrer" content="no-referrer">
+<title>{{.T.Title}}</title>
+<meta name="description" content="{{.T.Desc}}">
+<link rel="alternate" hreflang="{{.OtherLang}}" href="{{.OtherURL}}">
+<link rel="icon" href="{{.Root}}{{index .Assets "icon.svg"}}" type="image/svg+xml">
+<link rel="apple-touch-icon" href="{{.Root}}{{index .Assets "touch-icon.png"}}">
+<link rel="stylesheet" href="{{.Root}}{{index .Assets "style.css"}}">
+<script src="{{.Root}}{{index .Assets "platform.js"}}" defer></script>
+</head>
+<body>
+<a class="skip" href="#downloads">{{.T.Skip}}</a>
+<header class="top">
+  <div class="wrap top-row">
+    <a class="brand" href="{{if .Root}}{{.Root}}{{else}}./{{end}}"><img src="{{.Root}}{{index .Assets "icon.svg"}}" alt="" width="32" height="32"><span>kvn</span></a>
+    <a class="lang" href="{{.OtherURL}}" hreflang="{{.OtherLang}}" lang="{{.OtherLang}}">{{.T.OtherLang}}</a>
+  </div>
+</header>
+<main>
+  <section class="hero wrap" aria-labelledby="hero-title">
+    <h1 id="hero-title">{{.T.Tagline}}</h1>
+    <p class="about">{{index .T.About 0}} {{index .T.About 1}}</p>
+    {{- with .Primary}}
+    <p class="cta"><a class="button" href="{{$.Root}}{{.URL}}" download>
+      <svg class="button-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 3v11m0 0-4.5-4.5M12 14l4.5-4.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>{{$.T.Download}}</span></a></p>
+    <p class="cta-meta">APK · {{.Size}} · {{$.T.Version}} {{$.Latest.Version}} · <time datetime="{{$.Latest.ISODate}}">{{$.Latest.Date}}</time></p>
+    {{- end}}
+    <p class="note" data-for="ios" hidden>{{.T.NoteIOS}}</p>
+    <p class="note" data-for="macos windows linux" hidden>{{.T.NoteDesk}}</p>
+    <p class="more"><a href="#downloads">{{.T.AllFiles}} ↓</a></p>
+  </section>
+
+  <section class="wrap" id="downloads" aria-labelledby="downloads-title">
+    <h2 id="downloads-title">{{.T.Downloads}} <span class="sub">{{.T.Version}} {{.Latest.Version}} · <time datetime="{{.Latest.ISODate}}">{{.Latest.Date}}</time></span></h2>
+    <ul class="cards" id="cards">
+    {{- range .Cards}}
+      <li class="card{{if .Available}} available{{else}} soon{{end}}" id="card-{{.ID}}" data-os="{{.ID}}">
+        <div class="card-head">
+          <h3>{{.Text.Title}}</h3>
+          <span class="here" hidden>{{$.T.YourOS}}</span>
+          {{if .Available}}<span class="badge ok">{{$.T.Available}}</span>{{else}}<span class="badge wip">{{$.T.InProgress}}</span>{{end}}
+        </div>
+        {{- if .Available}}
+        <p>{{.Text.Lead}}</p>
+        <ul class="files">
+          {{- range .Files}}
+          <li class="file" data-os="{{.OS}}">
+            <a class="file-link" href="{{$.Root}}{{.URL}}" download><span class="file-label">{{.Label}}</span><span class="file-meta">{{.Name}} · {{.Size}}</span></a>
+            <details class="sha"><summary>{{$.T.SHA}}</summary><code>{{.SHA256}}</code></details>
+          </li>
+          {{- end}}
+        </ul>
+        {{- if .Text.Steps}}
+        <details class="steps"><summary>{{$.T.HowInstall}}</summary>
+          <ol>{{range .Text.Steps}}<li>{{.}}</li>{{end}}</ol>
+        </details>
+        {{- end}}
+        {{- else}}
+        <p>{{.Text.Soon}}</p>
+        {{- end}}
+      </li>
+    {{- end}}
+    </ul>
+  </section>
+
+  <section class="wrap" id="verify" aria-labelledby="verify-title">
+    <h2 id="verify-title">{{.T.Verify}}</h2>
+    {{range .T.VerifyText}}<p>{{.}}</p>{{end}}
+    <dl class="cmds">
+      {{- range .T.VerifyCmd}}
+      <dt>{{index . 0}}</dt><dd><code>{{index . 1}}</code></dd>
+      {{- end}}
+    </dl>
+    <p><a href="{{.Root}}{{.Latest.Sums}}">{{.T.Sums}}</a> · <a href="{{.Root}}{{.Latest.Manifest}}">{{.T.Manifest}}</a> ({{.T.Version}} {{.Latest.Version}})</p>
+    {{- if .Signer}}
+    <p>{{.T.SignerText}}</p>
+    <p><code class="fingerprint">{{.Signer}}</code></p>
+    {{- end}}
+  </section>
+
+  <section class="wrap" id="honest" aria-labelledby="honest-title">
+    <h2 id="honest-title">{{.T.Honest}}</h2>
+    <ul class="points">{{range .T.HonestText}}<li>{{.}}</li>{{end}}</ul>
+  </section>
+
+  <section class="wrap" id="older" aria-labelledby="older-title">
+    <h2 id="older-title">{{.T.Older}}</h2>
+    {{- if .Older}}
+    {{- range .Older}}
+    <details class="release">
+      <summary>{{.Version}} · <time datetime="{{.ISODate}}">{{.Date}}</time></summary>
+      <ul class="files compact">
+        {{- range .Files}}
+        <li><a href="{{$.Root}}{{.URL}}" download>{{.Name}}</a> <span class="file-meta">{{.Size}}</span></li>
+        {{- end}}
+      </ul>
+      <p><a href="{{$.Root}}{{.Sums}}">{{$.T.Sums}}</a> · <a href="{{$.Root}}{{.Manifest}}">{{$.T.Manifest}}</a></p>
+    </details>
+    {{- end}}
+    {{- else}}
+    <p>{{.T.NoOlder}}</p>
+    {{- end}}
+  </section>
+</main>
+<footer class="foot">
+  <div class="wrap">
+    <p><a href="{{.RepoURL}}" rel="noreferrer">{{.T.Source}}</a> · <a href="{{.Root}}releases.json">{{.T.Index}}: releases.json</a></p>
+    <p class="muted">kvn {{.Latest.Version}} · <time datetime="{{.Latest.ISODate}}">{{.Latest.Date}}</time></p>
+  </div>
+</footer>
+</body>
+</html>

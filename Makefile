@@ -1,8 +1,10 @@
-VERSION ?= 0.1.0-dev
+# The release version lives in the VERSION file (site/README.md); builds
+# from the tree are VERSION-dev, tool/release.sh passes the bare version.
+VERSION ?= $(shell cat VERSION)-dev
 LDFLAGS := -s -w -X kvn/internal/version.Version=$(VERSION)
 
 .PHONY: build agents test check integration integration-clean clean mobile-tools android apple mobile \
-	app-assets app-macos app-android app-test presets
+	app-assets app-macos app-android app-test presets release site site-image site-push
 
 # CLI for this machine plus agents for both node architectures, side by side
 # in bin/ (kvn finds kvn-agent-linux-* next to itself). The CLI is built
@@ -96,6 +98,8 @@ mobile: android apple
 # Outputs: app/build/macos/Build/Products/Release/kvn.app,
 # app/build/app/outputs/flutter-apk/app-{arm64-v8a,x86_64}-release.apk.
 FLUTTER ?= flutter
+# Extra flutter build arguments (tool/release.sh: --build-name, --build-number).
+FLUTTER_ARGS ?=
 XRAY ?= bundle
 CORE_SRC := $(shell find core internal -name '*.go' ! -name '*_test.go') $(wildcard core/routing/presets/data/*) \
 	go.mod go.sum core/go.mod core/go.sum
@@ -110,13 +114,39 @@ app-assets:
 	cd app && VERSION=$(VERSION) XRAY=$(XRAY) tool/node_assets.sh
 
 app-macos: $(MOBILE_DIR)/Kvn.xcframework/Info.plist app-assets
-	cd app && $(FLUTTER) build macos --release
+	cd app && $(FLUTTER) build macos --release $(FLUTTER_ARGS)
 
 app-android: $(MOBILE_DIR)/kvn.aar app-assets
-	cd app && $(FLUTTER) build apk --release --split-per-abi --target-platform android-arm64,android-x64
+	cd app && $(FLUTTER) build apk --release --split-per-abi --target-platform android-arm64,android-x64 $(FLUTTER_ARGS)
 
 app-test:
 	cd app && $(FLUTTER) analyze && $(FLUTTER) test
 
+# Releases and the download site (site/README.md). tool/release.sh builds
+# build/release/<VERSION>/ (clean tree, Android release key); "site"
+# generates the site from every build/release/<version>/ into build/site;
+# "site-image" builds the nginx image from it, "site-push" also pushes it
+# (SITE_IMAGE=<registry>/kvn-site, e.g. localhost:32000/kvn-site).
+SITE_OUT ?= build/site
+SITE_RELEASES ?= $(shell ls -d build/release/[0-9]* 2>/dev/null)
+SITE_IMAGE ?= kvn-site
+ifndef SITE_TAG
+SITE_TAG := $(shell ls build/release 2>/dev/null | grep -E '^[0-9]' | sort -V | tail -1)-$(shell date -u +%Y%m%d-%H%M%S)
+endif
+
+release:
+	tool/release.sh
+
+site:
+	go run ./site -out $(SITE_OUT) $(SITE_RELEASES)
+
+site-image: site
+	docker build -t $(SITE_IMAGE):$(SITE_TAG) $(SITE_OUT)
+	@echo "image: $(SITE_IMAGE):$(SITE_TAG)"
+
+site-push: site-image
+	docker push $(SITE_IMAGE):$(SITE_TAG)
+
+# build/release (published releases, the site's input) is kept.
 clean:
-	rm -rf bin build
+	rm -rf bin $(filter-out build/release,$(wildcard build/*))

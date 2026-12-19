@@ -1,0 +1,21 @@
+# The kvn download site (site/README.md). Cluster-specific values (host,
+# ingress class, TLS, image registry, storage) are set in an overlay:
+# copy overlays/example to overlays/local (not in git) and edit it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: kvn-site
+labels:
+  - pairs:
+      app.kubernetes.io/name: kvn-site
+      app.kubernetes.io/part-of: kvn
+    includeSelectors: true
+resources:
+  - namespace.yaml
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml
+images:
+  # Replaced in the overlay (registry and the tag of the image built by
+  # "make site-image").
+  - name: kvn-site
+    newTag: latest

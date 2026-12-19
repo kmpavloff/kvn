@@ -1,0 +1,24 @@
+# Host, ingress class and TLS secret are placeholders, set in the overlay.
+# The ingress terminates TLS and adds HSTS (ingress-nginx does for TLS
+# hosts by default).
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: kvn-site
+spec:
+  ingressClassName: INGRESS_CLASS
+  tls:
+    - hosts:
+        - site.example.invalid
+      secretName: kvn-site-tls
+  rules:
+    - host: site.example.invalid
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: kvn-site
+                port:
+                  name: http

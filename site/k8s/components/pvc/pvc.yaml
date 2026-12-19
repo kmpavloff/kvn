@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kvn-site-www
+spec:
+  accessModes: ["ReadWriteOnce"]
+  # storageClassName is set in the overlay (microk8s: microk8s-hostpath).
+  resources:
+    requests:
+      storage: 10Gi

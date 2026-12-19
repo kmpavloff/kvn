@@ -211,6 +211,7 @@ API агента не выставляется отдельным портом �
 - iOS: ad hoc (до 100 устройств, профиль на год) и TestFlight как запасной путь.
 - macOS: подписанная и нотаризованная сборка вне App Store.
 - Android: APK. Windows: установщик.
+- **Релизы и сайт** (issue #15, `site/README.md`). Версия релиза — файл `VERSION` в корне (сборки из дерева — `VERSION-dev`). `tool/release.sh` (`make release`) из чистого дерева собирает `build/release/<версия>/`: APK для arm64 и x86_64, подписанные ключом релиза (скрипт падает на отладочном ключе), архивы CLI для macOS, Linux и Windows с агентами узлов рядом, `SHA256SUMS` и `release.json`. Android `versionCode` = MAJOR·10⁶ + MINOR·10³ + PATCH (Flutter прибавляет ABI·1000). Файлы раздаёт сайт `kvn.4qube.ru` (статическая страница, `go run ./site`), а не релизы GitHub: образ nginx с файлами всех версий в кластере microk8s, манифесты — `site/k8s`; `releases.json` на сайте — список версий для будущей проверки обновлений в приложении.
 
 ### 10.4 VPN-движок клиента
 

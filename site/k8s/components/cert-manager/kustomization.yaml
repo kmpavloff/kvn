@@ -1,0 +1,13 @@
+# TLS from cert-manager: it fills the ingress's TLS secret. Set the issuer
+# name in the overlay (a patch of this annotation), see overlays/example.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+patches:
+  - target:
+      kind: Ingress
+      name: kvn-site
+    patch: |-
+      - op: add
+        path: /metadata/annotations
+        value:
+          cert-manager.io/cluster-issuer: ISSUER

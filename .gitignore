@@ -8,3 +8,9 @@
 .tools/
 # Claude Code: agent worktrees and local settings.
 .claude/
+# Android release signing: the keystore stays outside the repository.
+key.properties
+*.jks
+*.keystore
+# The site's overlay with the real cluster values (site/README.md).
+/site/k8s/overlays/local/
